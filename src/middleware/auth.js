@@ -4,6 +4,7 @@ const apiKeyService = require('../services/apiKeyService')
 const userService = require('../services/userService')
 const logger = require('../utils/logger')
 const redis = require('../models/redis')
+const { reserveRequest } = require('../models/apiKeyHotPath')
 // const { RateLimiterRedis } = require('rate-limiter-flexible') // 暂时未使用
 const ClientValidator = require('../validators/clientValidator')
 const ClaudeCodeValidator = require('../validators/clients/claudeCodeValidator')
@@ -199,6 +200,10 @@ function extractApiKey(req) {
   }
 
   return ''
+}
+
+function logPath(req) {
+  return (req.originalUrl || req.path || '/').split('?', 1)[0]
 }
 
 function normalizeRequestPath(value) {
@@ -444,7 +449,7 @@ const authenticateApiKey = async (req, res, next) => {
   let hasConcurrencySlot = false
 
   try {
-    // 安全提取API Key，支持多种格式（包括Gemini CLI支持）
+    // 安全提取 API Key
     const apiKey = extractApiKey(req)
 
     if (apiKey) {
@@ -469,7 +474,7 @@ const authenticateApiKey = async (req, res, next) => {
       })
     }
 
-    // 验证API Key（带缓存优化）
+    // 每次请求都向 Redis 验证 API Key
     const validation = await apiKeyService.validateApiKey(apiKey)
 
     if (!validation.valid) {
@@ -1065,45 +1070,22 @@ const authenticateApiKey = async (req, res, next) => {
       (rateLimitRequests > 0 || validation.keyData.tokenLimit > 0 || rateLimitCost > 0)
 
     if (hasRateLimits) {
-      const windowStartKey = `rate_limit:window_start:${validation.keyData.id}`
-      const requestCountKey = `rate_limit:requests:${validation.keyData.id}`
-      const tokenCountKey = `rate_limit:tokens:${validation.keyData.id}`
-      const costCountKey = `rate_limit:cost:${validation.keyData.id}` // 新增：费用计数器
-
       const now = Date.now()
-      const windowDuration = rateLimitWindow * 60 * 1000 // 转换为毫秒
-
-      // 获取窗口开始时间
-      let windowStart = await redis.getClient().get(windowStartKey)
-
-      if (!windowStart) {
-        // 第一次请求，设置窗口开始时间
-        await redis.getClient().set(windowStartKey, now, 'PX', windowDuration)
-        await redis.getClient().set(requestCountKey, 0, 'PX', windowDuration)
-        await redis.getClient().set(tokenCountKey, 0, 'PX', windowDuration)
-        await redis.getClient().set(costCountKey, 0, 'PX', windowDuration) // 新增：重置费用
-        windowStart = now
-      } else {
-        windowStart = parseInt(windowStart)
-
-        // 检查窗口是否已过期
-        if (now - windowStart >= windowDuration) {
-          // 窗口已过期，重置
-          await redis.getClient().set(windowStartKey, now, 'PX', windowDuration)
-          await redis.getClient().set(requestCountKey, 0, 'PX', windowDuration)
-          await redis.getClient().set(tokenCountKey, 0, 'PX', windowDuration)
-          await redis.getClient().set(costCountKey, 0, 'PX', windowDuration) // 新增：重置费用
-          windowStart = now
-        }
-      }
-
-      // 获取当前计数
-      const currentRequests = parseInt((await redis.getClient().get(requestCountKey)) || '0')
-      const currentTokens = parseInt((await redis.getClient().get(tokenCountKey)) || '0')
-      const currentCost = parseFloat((await redis.getClient().get(costCountKey)) || '0') // 新增：当前费用
+      const windowDuration = rateLimitWindow * 60 * 1000
+      const tokenLimit = validation.keyData.tokenLimit || 0
+      const {
+        status,
+        windowStart,
+        requestCountKey,
+        tokenCountKey,
+        costCountKey,
+        currentRequests,
+        currentTokens,
+        currentCost
+      } = await reserveRequest(validation.keyData, now, windowDuration)
 
       // 检查请求次数限制
-      if (rateLimitRequests > 0 && currentRequests >= rateLimitRequests) {
+      if (status === 'requests') {
         const resetTime = new Date(windowStart + windowDuration)
         const remainingMinutes = Math.ceil((resetTime - now) / 60000)
 
@@ -1121,52 +1103,45 @@ const authenticateApiKey = async (req, res, next) => {
         })
       }
 
-      // 兼容性检查：优先使用Token限制（历史数据），否则使用费用限制
-      const tokenLimit = parseInt(validation.keyData.tokenLimit)
-      if (tokenLimit > 0) {
-        // 使用Token限制（向后兼容）
-        if (currentTokens >= tokenLimit) {
-          const resetTime = new Date(windowStart + windowDuration)
-          const remainingMinutes = Math.ceil((resetTime - now) / 60000)
+      if (status === 'tokens') {
+        const resetTime = new Date(windowStart + windowDuration)
+        const remainingMinutes = Math.ceil((resetTime - now) / 60000)
 
-          logger.security(
-            `🚦 Rate limit exceeded (tokens) for key: ${validation.keyData.id} (${validation.keyData.name}), tokens: ${currentTokens}/${tokenLimit}`
-          )
+        logger.security(
+          `🚦 Rate limit exceeded (tokens) for key: ${validation.keyData.id} (${validation.keyData.name}), tokens: ${currentTokens}/${tokenLimit}`
+        )
 
-          return res.status(429).json({
-            error: 'Rate limit exceeded',
-            message: `已达到 Token 使用限制 (${tokenLimit} tokens)，将在 ${remainingMinutes} 分钟后重置`,
-            currentTokens,
-            tokenLimit,
-            resetAt: resetTime.toISOString(),
-            remainingMinutes
-          })
-        }
-      } else if (rateLimitCost > 0) {
-        // 使用费用限制（新功能）
-        if (currentCost >= rateLimitCost) {
-          const resetTime = new Date(windowStart + windowDuration)
-          const remainingMinutes = Math.ceil((resetTime - now) / 60000)
-
-          logger.security(
-            `💰 Rate limit exceeded (cost) for key: ${validation.keyData.id} (${
-              validation.keyData.name
-            }), cost: $${currentCost.toFixed(2)}/$${rateLimitCost}`
-          )
-
-          return res.status(429).json({
-            error: 'Rate limit exceeded',
-            message: `已达到费用限制 ($${rateLimitCost})，将在 ${remainingMinutes} 分钟后重置`,
-            currentCost,
-            costLimit: rateLimitCost,
-            resetAt: resetTime.toISOString(),
-            remainingMinutes
-          })
-        }
+        return res.status(429).json({
+          error: 'Rate limit exceeded',
+          message: `已达到 Token 使用限制 (${tokenLimit} tokens)，将在 ${remainingMinutes} 分钟后重置`,
+          currentTokens,
+          tokenLimit,
+          resetAt: resetTime.toISOString(),
+          remainingMinutes
+        })
       }
+      if (status === 'cost') {
+        const resetTime = new Date(windowStart + windowDuration)
+        const remainingMinutes = Math.ceil((resetTime - now) / 60000)
 
-      // 增加请求计数
-      await redis.getClient().incr(requestCountKey)
+        logger.security(
+          `💰 Rate limit exceeded (cost) for key: ${validation.keyData.id} (${
+            validation.keyData.name
+          }), cost: $${currentCost.toFixed(2)}/$${rateLimitCost}`
+        )
+
+        return res.status(429).json({
+          error: 'Rate limit exceeded',
+          message: `已达到费用限制 ($${rateLimitCost})，将在 ${remainingMinutes} 分钟后重置`,
+          currentCost,
+          costLimit: rateLimitCost,
+          resetAt: resetTime.toISOString(),
+          remainingMinutes
+        })
+      }
+      if (status !== 'ok') {
+        throw new Error('Invalid rate limit reservation status')
+      }
 
       // 存储限流信息到请求对象
       req.rateLimitInfo = {
@@ -1300,10 +1275,10 @@ const authenticateApiKey = async (req, res, next) => {
       tokenLimit: validation.keyData.tokenLimit,
       claudeAccountId: validation.keyData.claudeAccountId,
       claudeConsoleAccountId: validation.keyData.claudeConsoleAccountId, // 添加 Claude Console 账号ID
-      geminiAccountId: validation.keyData.geminiAccountId,
       openaiAccountId: validation.keyData.openaiAccountId, // 添加 OpenAI 账号ID
-      bedrockAccountId: validation.keyData.bedrockAccountId, // 添加 Bedrock 账号ID
-      droidAccountId: validation.keyData.droidAccountId,
+      // 旧的专属绑定用于拒绝跨池回退。
+      bedrockAccountId: validation.keyData.bedrockAccountId,
+      ccrAccountId: validation.keyData.ccrAccountId,
       permissions: validation.keyData.permissions,
       concurrencyLimit: validation.keyData.concurrencyLimit,
       rateLimitWindow: validation.keyData.rateLimitWindow,
@@ -1322,12 +1297,7 @@ const authenticateApiKey = async (req, res, next) => {
       openaiResponsesPayloadRules: validation.keyData.openaiResponsesPayloadRules
     }
 
-    const authDuration = Date.now() - startTime
-    const userAgent = req.headers['user-agent'] || 'No User-Agent'
-    logger.api(
-      `🔓 Authenticated request from key: ${validation.keyData.name} (${validation.keyData.id}) in ${authDuration}ms`
-    )
-    logger.api(`   User-Agent: "${userAgent}"`)
+    req._authInfo = `${Date.now() - startTime}ms`
 
     return next()
   } catch (error) {
@@ -1338,7 +1308,7 @@ const authenticateApiKey = async (req, res, next) => {
       stack: error.stack,
       ip: req.ip,
       userAgent: req.get('User-Agent'),
-      url: req.originalUrl
+      url: logPath(req)
     })
 
     return res.status(500).json({
@@ -1461,7 +1431,7 @@ const authenticateAdmin = async (req, res, next) => {
       error: error.message,
       ip: req.ip,
       userAgent: req.get('User-Agent'),
-      url: req.originalUrl
+      url: logPath(req)
     })
 
     return res.status(500).json({
@@ -1546,7 +1516,7 @@ const authenticateUser = async (req, res, next) => {
       error: error.message,
       ip: req.ip,
       userAgent: req.get('User-Agent'),
-      url: req.originalUrl
+      url: logPath(req)
     })
 
     return res.status(500).json({
@@ -1647,7 +1617,7 @@ const authenticateUserOrAdmin = async (req, res, next) => {
       error: error.message,
       ip: req.ip,
       userAgent: req.get('User-Agent'),
-      url: req.originalUrl
+      url: logPath(req)
     })
 
     return res.status(500).json({
@@ -1673,7 +1643,7 @@ const requireRole = (allowedRoles) => (req, res, next) => {
       return next()
     } else {
       logger.security(
-        `🚫 Access denied for user ${req.user.username} (role: ${userRole}) to ${req.originalUrl}`
+        `🚫 Access denied for user ${req.user.username} (role: ${userRole}) to ${logPath(req)}`
       )
       return res.status(403).json({
         error: 'Insufficient permissions',
@@ -1771,85 +1741,39 @@ const requestLogger = (req, res, next) => {
   req.requestStartedAt = start
   res.setHeader('X-Request-ID', requestId)
 
-  // 获取客户端信息
-  const clientIP = req.ip || req.connection?.remoteAddress || req.socket?.remoteAddress || 'unknown'
-  const userAgent = req.get('User-Agent') || 'unknown'
-  const referer = req.get('Referer') || 'none'
-
-  // 请求开始 → debug 级别（减少正常请求的日志量）
-  const isDebugRoute = req.originalUrl.includes('event_logging')
-  if (req.originalUrl !== '/health') {
-    logger.debug(`▶ [${requestId}] ${req.method} ${req.originalUrl}`, {
-      ip: clientIP,
-      body: req.body && Object.keys(req.body).length > 0 ? req.body : undefined
-    })
-  }
-
-  // 拦截 res.json() 捕获响应体
-  const originalJson = res.json.bind(res)
-  res.json = (body) => {
-    res._responseBody = body
-    return originalJson(body)
-  }
+  // 请求明细由 requestDetailService 按设置采集。访问日志不持有或序列化
+  // 请求/响应体、查询串和 Referer，避免长上下文重复拷贝及敏感信息落盘。
+  const path = logPath(req)
+  const isDebugRoute = path.includes('event_logging')
 
   res.on('finish', () => {
-    if (req.originalUrl === '/health') {
+    if (path === '/health') {
       return
     }
     const duration = Date.now() - start
     const contentLength = res.get('Content-Length') || '0'
     const status = res.statusCode
-
-    // 状态 emoji
     const emoji = status >= 500 ? '❌' : status >= 400 ? '⚠️ ' : '🟢'
     const level = status >= 500 ? 'error' : status >= 400 ? 'warn' : 'info'
-
-    // 主消息行
-    const msg = `${emoji} ${status} ${req.method} ${req.originalUrl}  ${duration}ms ${contentLength}B`
-
-    // 构建树形 metadata
-    const meta = { requestId }
-
-    // 请求体（非 GET 且有内容时显示）
-    if (req.method !== 'GET' && req.body && Object.keys(req.body).length > 0) {
-      meta.req = req.body
+    const msg = `${emoji} ${status} ${req.method} ${path}  ${duration}ms ${contentLength}B`
+    const meta = {
+      requestId,
+      ip: req.ip || req.connection?.remoteAddress || req.socket?.remoteAddress || 'unknown',
+      ua: req.get('User-Agent') || 'unknown',
+      requestBytes: req.get('Content-Length') || undefined
     }
 
-    // 查询参数（GET 请求且有查询参数时单独显示）
-    const queryIdx = req.originalUrl.indexOf('?')
-    if (queryIdx > -1) {
-      meta.query = req.originalUrl.substring(queryIdx + 1)
-    }
-
-    // 响应体
-    if (res._responseBody) {
-      meta.res = res._responseBody
-    }
-
-    // API Key 信息（合并到同一条日志）
     if (req.apiKey) {
       meta.key = `${req.apiKey.name} (${req.apiKey.id})`
     }
-
-    // 认证信息
     if (req._authInfo) {
       meta.auth = req._authInfo
     }
 
-    // 完整信息写入文件
-    meta.ip = clientIP
-    meta.ua = userAgent
-    meta.referer = referer
+    logger[isDebugRoute ? 'debug' : level](msg, meta)
 
-    if (isDebugRoute) {
-      logger.debug(msg, meta)
-    } else {
-      logger[level](msg, meta)
-    }
-
-    // 慢请求警告
     if (duration > 5000) {
-      logger.warn(`🐌 Slow request: ${duration}ms ${req.method} ${req.originalUrl}`)
+      logger.warn(`🐌 Slow request: ${duration}ms ${req.method} ${path}`)
     }
   })
 
@@ -1930,7 +1854,7 @@ const errorHandler = (error, req, res, _next) => {
   logger.error(`💥 [${requestId}] Unhandled error:`, {
     error: error.message,
     stack: error.stack,
-    url: req.originalUrl,
+    url: logPath(req),
     method: req.method,
     ip: req.ip || 'unknown',
     userAgent: req.get('User-Agent') || 'unknown',

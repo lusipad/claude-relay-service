@@ -16,8 +16,7 @@ const claudeCodeHeadersService = require('../services/claudeCodeHeadersService')
 const { getSafeMessage } = require('../utils/errorSanitizer')
 const sessionHelper = require('../utils/sessionHelper')
 const { updateRateLimitCounters } = require('../utils/rateLimitHelper')
-const pricingService = require('../services/pricingService')
-const { getEffectiveModel } = require('../utils/modelHelper')
+const modelService = require('../services/modelService')
 const { createRequestDetailMeta } = require('../utils/requestDetailHelper')
 
 // 🔧 辅助函数：检查 API Key 权限
@@ -70,26 +69,7 @@ router.get('/v1/models', authenticateApiKey, async (req, res) => {
       })
     }
 
-    // Claude 模型列表 - 只返回 opus-4 和 sonnet-4
-    let models = [
-      {
-        id: 'claude-opus-4-20250514',
-        object: 'model',
-        created: 1736726400, // 2025-01-13
-        owned_by: 'anthropic'
-      },
-      {
-        id: 'claude-sonnet-4-20250514',
-        object: 'model',
-        created: 1736726400, // 2025-01-13
-        owned_by: 'anthropic'
-      }
-    ]
-
-    // 如果启用了模型限制，视为黑名单：过滤掉受限模型
-    if (apiKeyData.enableModelRestriction && apiKeyData.restrictedModels?.length > 0) {
-      models = models.filter((model) => !apiKeyData.restrictedModels.includes(model.id))
-    }
+    const models = modelService.getVisibleModels(apiKeyData, { anthropic: true })
 
     res.json({
       object: 'list',
@@ -125,50 +105,27 @@ router.get('/v1/models/:model', authenticateApiKey, async (req, res) => {
       })
     }
 
-    // 模型限制（黑名单）：命中则直接拒绝
-    if (apiKeyData.enableModelRestriction && apiKeyData.restrictedModels?.length > 0) {
-      if (apiKeyData.restrictedModels.includes(modelId)) {
-        return res.status(404).json({
-          error: {
-            message: `Model '${modelId}' not found`,
-            type: 'invalid_request_error',
-            code: 'model_not_found'
-          }
-        })
-      }
+    if (
+      modelService.detectBackendFromModel(modelId) !== 'claude' ||
+      modelService.isRestricted(apiKeyData, modelId)
+    ) {
+      return res.status(404).json({
+        error: {
+          message: `Model '${modelId}' not found`,
+          type: 'invalid_request_error',
+          code: 'model_not_found'
+        }
+      })
     }
-
-    // 从 model_pricing.json 获取模型信息
-    const modelData = pricingService.getModelPricing(modelId)
-
-    // 构建标准 OpenAI 格式的模型响应
-    let modelInfo
-
-    if (modelData) {
-      // 如果在 pricing 文件中找到了模型
-      modelInfo = {
-        id: modelId,
-        object: 'model',
-        created: 1736726400, // 2025-01-13
-        owned_by: 'anthropic',
-        permission: [],
-        root: modelId,
-        parent: null
-      }
-    } else {
-      // 如果没找到，返回默认信息（但仍保持正确格式）
-      modelInfo = {
-        id: modelId,
-        object: 'model',
-        created: Math.floor(Date.now() / 1000),
-        owned_by: 'anthropic',
-        permission: [],
-        root: modelId,
-        parent: null
-      }
-    }
-
-    res.json(modelInfo)
+    res.json({
+      id: modelId,
+      object: 'model',
+      created: Math.floor(Date.now() / 1000),
+      owned_by: 'anthropic',
+      permission: [],
+      root: modelId,
+      parent: null
+    })
   } catch (error) {
     logger.error('❌ Failed to get model details:', error)
     res.status(500).json({
@@ -185,7 +142,6 @@ router.get('/v1/models/:model', authenticateApiKey, async (req, res) => {
 // 🔧 处理聊天完成请求的核心函数
 async function handleChatCompletion(req, res, apiKeyData) {
   const startTime = Date.now()
-  let abortController = null
 
   try {
     // 检查权限
@@ -199,31 +155,26 @@ async function handleChatCompletion(req, res, apiKeyData) {
       })
     }
 
-    // 记录原始请求
-    logger.debug('📥 Received OpenAI format request:', {
-      model: req.body.model,
-      messageCount: req.body.messages?.length,
-      stream: req.body.stream,
-      maxTokens: req.body.max_tokens
-    })
-
-    // 转换 OpenAI 请求为 Claude 格式
-    const claudeRequest = openaiToClaude.convertRequest(req.body)
-
-    // 模型限制（黑名单）：命中受限模型则拒绝
-    if (apiKeyData.enableModelRestriction && apiKeyData.restrictedModels?.length > 0) {
-      const effectiveModel = getEffectiveModel(claudeRequest.model || '')
-      if (apiKeyData.restrictedModels.includes(effectiveModel)) {
-        return res.status(403).json({
-          error: {
-            message: `Model ${req.body.model} is not allowed for this API key`,
-            type: 'invalid_request_error',
-            code: 'model_not_allowed'
-          }
-        })
-      }
+    if (modelService.detectBackendFromModel(req.body?.model) !== 'claude') {
+      return res.status(400).json({
+        error: {
+          message: 'A Claude model is required',
+          type: 'invalid_request_error',
+          code: 'unsupported_model'
+        }
+      })
+    }
+    if (modelService.isRestricted(apiKeyData, req.body.model)) {
+      return res.status(403).json({
+        error: {
+          message: `Model ${req.body.model} is not allowed for this API key`,
+          type: 'invalid_request_error',
+          code: 'model_not_allowed'
+        }
+      })
     }
 
+    const claudeRequest = openaiToClaude.convertRequest(req.body)
     // 生成会话哈希用于sticky会话
     const sessionHash = sessionHelper.generateSessionHash(claudeRequest)
 
@@ -246,6 +197,12 @@ async function handleChatCompletion(req, res, apiKeyData) {
       throw error
     }
     const { accountId, accountType } = accountSelection
+    if (accountType !== 'claude-console' && accountType !== 'claude-official') {
+      return res
+        .status(503)
+        .json({ error: { type: 'service_unavailable', message: 'Claude account unavailable' } })
+    }
+    const preselectedAccount = { accountId, accountType, sessionHash }
 
     // 获取该账号存储的 Claude Code headers
     const claudeCodeHeaders = await claudeCodeHeadersService.getAccountHeaders(accountId)
@@ -258,22 +215,15 @@ async function handleChatCompletion(req, res, apiKeyData) {
     if (claudeRequest.stream) {
       logger.info(`🌊 Processing OpenAI stream request for model: ${req.body.model}`)
 
-      // 设置 SSE 响应头
-      res.setHeader('Content-Type', 'text/event-stream')
-      res.setHeader('Cache-Control', 'no-cache')
-      res.setHeader('Connection', 'keep-alive')
-      res.setHeader('X-Accel-Buffering', 'no')
-
-      // 创建中止控制器
-      abortController = new AbortController()
-
-      // 处理客户端断开
-      req.on('close', () => {
-        if (abortController && !abortController.signal.aborted) {
-          logger.info('🔌 Client disconnected, aborting Claude request')
-          abortController.abort()
+      // 鉴权队列可能已发送心跳或设置 Connection，实际断开由转发层监听响应 close。
+      if (!res.headersSent) {
+        res.setHeader('Content-Type', 'text/event-stream')
+        res.setHeader('Cache-Control', 'no-cache')
+        if (!res.getHeader('Connection')) {
+          res.setHeader('Connection', 'keep-alive')
         }
-      })
+        res.setHeader('X-Accel-Buffering', 'no')
+      }
 
       // 使用转换后的响应流 (根据账户类型选择转发服务)
       // 创建 usage 回调函数
@@ -375,6 +325,7 @@ async function handleChatCompletion(req, res, apiKeyData) {
           usageCallback,
           streamTransformer,
           {
+            preselectedAccount,
             betaHeader:
               'oauth-2025-04-20,claude-code-20250219,interleaved-thinking-2025-05-14,fine-grained-tool-streaming-2025-05-14'
           }
@@ -404,7 +355,7 @@ async function handleChatCompletion(req, res, apiKeyData) {
           req,
           res,
           claudeCodeHeaders,
-          { betaHeader: 'oauth-2025-04-20' }
+          { preselectedAccount, betaHeader: 'oauth-2025-04-20' }
         )
       }
 
@@ -521,11 +472,23 @@ async function handleChatCompletion(req, res, apiKeyData) {
 
     // 检查响应是否已发送（流式响应场景），避免 ERR_HTTP_HEADERS_SENT
     if (!res.headersSent) {
+      if (error.code === 'CLAUDE_MODEL_NOT_ALLOWED') {
+        return res
+          .status(403)
+          .type('application/json')
+          .json({
+            error: {
+              type: 'permission_denied',
+              code: 'model_not_allowed',
+              message: 'Model not allowed'
+            }
+          })
+      }
       // 客户端断开使用 499 状态码 (Client Closed Request)
       if (error.message === 'Client disconnected') {
         res.status(499).end()
       } else {
-        const status = error.status || 500
+        const status = error.code === 'CLAUDE_DEDICATED_UNAVAILABLE' ? 503 : error.status || 500
         res.status(status).json({
           error: {
             message: getSafeMessage(error),
@@ -534,11 +497,6 @@ async function handleChatCompletion(req, res, apiKeyData) {
           }
         })
       }
-    }
-  } finally {
-    // 清理资源
-    if (abortController) {
-      abortController = null
     }
   }
   return undefined

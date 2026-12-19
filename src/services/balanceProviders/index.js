@@ -2,7 +2,6 @@ const ClaudeBalanceProvider = require('./claudeBalanceProvider')
 const ClaudeConsoleBalanceProvider = require('./claudeConsoleBalanceProvider')
 const OpenAIResponsesBalanceProvider = require('./openaiResponsesBalanceProvider')
 const GenericBalanceProvider = require('./genericBalanceProvider')
-const GeminiBalanceProvider = require('./geminiBalanceProvider')
 
 function registerAllProviders(balanceService) {
   // Claude
@@ -12,14 +11,6 @@ function registerAllProviders(balanceService) {
   // OpenAI / Codex
   balanceService.registerProvider('openai-responses', new OpenAIResponsesBalanceProvider())
   balanceService.registerProvider('openai', new GenericBalanceProvider('openai'))
-  balanceService.registerProvider('azure_openai', new GenericBalanceProvider('azure_openai'))
-
-  // 其他平台（降级）
-  balanceService.registerProvider('gemini', new GeminiBalanceProvider())
-  balanceService.registerProvider('gemini-api', new GenericBalanceProvider('gemini-api'))
-  balanceService.registerProvider('bedrock', new GenericBalanceProvider('bedrock'))
-  balanceService.registerProvider('droid', new GenericBalanceProvider('droid'))
-  balanceService.registerProvider('ccr', new GenericBalanceProvider('ccr'))
 }
 
 module.exports = { registerAllProviders }

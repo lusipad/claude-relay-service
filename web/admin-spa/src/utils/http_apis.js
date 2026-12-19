@@ -144,33 +144,6 @@ export const createClaudeConsoleAccountApi = (data) =>
 export const updateClaudeConsoleAccountApi = (id, data) =>
   request({ url: `/admin/claude-console-accounts/${id}`, method: 'PUT', data })
 
-// Bedrock 账户
-export const getBedrockAccountsApi = () =>
-  request({ url: '/admin/bedrock-accounts', method: 'GET' })
-export const createBedrockAccountApi = (data) =>
-  request({ url: '/admin/bedrock-accounts', method: 'POST', data })
-export const updateBedrockAccountApi = (id, data) =>
-  request({ url: `/admin/bedrock-accounts/${id}`, method: 'PUT', data })
-
-// Gemini 账户
-export const getGeminiAccountsApi = () => request({ url: '/admin/gemini-accounts', method: 'GET' })
-export const createGeminiAccountApi = (data) =>
-  request({ url: '/admin/gemini-accounts', method: 'POST', data })
-export const updateGeminiAccountApi = (id, data) =>
-  request({ url: `/admin/gemini-accounts/${id}`, method: 'PUT', data })
-export const generateGeminiAuthUrlApi = (data) =>
-  request({ url: '/admin/gemini-accounts/generate-auth-url', method: 'POST', data })
-export const exchangeGeminiCodeApi = (data) =>
-  request({ url: '/admin/gemini-accounts/exchange-code', method: 'POST', data })
-
-// Gemini API 账户
-export const getGeminiApiAccountsApi = () =>
-  request({ url: '/admin/gemini-api-accounts', method: 'GET' })
-export const createGeminiApiAccountApi = (data) =>
-  request({ url: '/admin/gemini-api-accounts', method: 'POST', data })
-export const updateGeminiApiAccountApi = (id, data) =>
-  request({ url: `/admin/gemini-api-accounts/${id}`, method: 'PUT', data })
-
 // OpenAI 账户
 export const getOpenAIAccountsApi = () => request({ url: '/admin/openai-accounts', method: 'GET' })
 export const createOpenAIAccountApi = (data) =>
@@ -189,45 +162,6 @@ export const createOpenAIResponsesAccountApi = (data) =>
   request({ url: '/admin/openai-responses-accounts', method: 'POST', data })
 export const updateOpenAIResponsesAccountApi = (id, data) =>
   request({ url: `/admin/openai-responses-accounts/${id}`, method: 'PUT', data })
-
-// Azure OpenAI 账户
-export const getAzureOpenAIAccountsApi = () =>
-  request({ url: '/admin/azure-openai-accounts', method: 'GET' })
-export const createAzureOpenAIAccountApi = (data) =>
-  request({ url: '/admin/azure-openai-accounts', method: 'POST', data })
-export const updateAzureOpenAIAccountApi = (id, data) =>
-  request({ url: `/admin/azure-openai-accounts/${id}`, method: 'PUT', data })
-
-// Droid 账户
-export const getDroidAccountsApi = () => request({ url: '/admin/droid-accounts', method: 'GET' })
-export const createDroidAccountApi = (data) =>
-  request({ url: '/admin/droid-accounts', method: 'POST', data })
-export const updateDroidAccountApi = (id, data) =>
-  request({ url: `/admin/droid-accounts/${id}`, method: 'PUT', data })
-export const generateDroidAuthUrlApi = (data) =>
-  request({ url: '/admin/droid-accounts/generate-auth-url', method: 'POST', data })
-export const exchangeDroidCodeApi = (data) =>
-  request({ url: '/admin/droid-accounts/exchange-code', method: 'POST', data })
-export const getDroidAccountByIdApi = (id) =>
-  request({ url: `/admin/droid-accounts/${id}`, method: 'GET' })
-
-// Grok 账户
-export const getGrokAccountsApi = () => request({ url: '/admin/grok-accounts', method: 'GET' })
-export const createGrokAccountApi = (data) =>
-  request({ url: '/admin/grok-accounts', method: 'POST', data })
-export const updateGrokAccountApi = (id, data) =>
-  request({ url: `/admin/grok-accounts/${id}`, method: 'PUT', data })
-export const generateGrokAuthUrlApi = (data) =>
-  request({ url: '/admin/grok-accounts/generate-auth-url', method: 'POST', data })
-export const exchangeGrokCodeApi = (data) =>
-  request({ url: '/admin/grok-accounts/exchange-code', method: 'POST', data })
-
-// CCR 账户
-export const getCcrAccountsApi = () => request({ url: '/admin/ccr-accounts', method: 'GET' })
-export const createCcrAccountApi = (data) =>
-  request({ url: '/admin/ccr-accounts', method: 'POST', data })
-export const updateCcrAccountApi = (id, data) =>
-  request({ url: `/admin/ccr-accounts/${id}`, method: 'PUT', data })
 
 // 账户通用操作
 export const toggleAccountStatusApi = (endpoint) => request({ url: endpoint, method: 'PUT' })

@@ -1,16 +1,3 @@
-const mockRouter = {
-  get: jest.fn(),
-  post: jest.fn()
-}
-
-jest.mock(
-  'express',
-  () => ({
-    Router: () => mockRouter
-  }),
-  { virtual: true }
-)
-
 jest.mock('../src/middleware/auth', () => ({
   authenticateAdmin: jest.fn((_req, _res, next) => next())
 }))
@@ -31,7 +18,14 @@ jest.mock('../src/utils/logger', () => ({
 }))
 
 const requestDetailService = require('../src/services/requestDetailService')
-require('../src/routes/admin/requestDetails')
+const router = require('../src/routes/admin/requestDetails')
+
+function handlers(method, path) {
+  const match = router.stack.find(
+    (layer) => layer.route?.path === path && layer.route.methods[method]
+  )
+  return match.route.stack.map((layer) => layer.handle)
+}
 
 function createResponse() {
   const res = {
@@ -50,13 +44,11 @@ function createResponse() {
 }
 
 function findGetHandler(path) {
-  const route = mockRouter.get.mock.calls.find((call) => call[0] === path)
-  return route?.[2]
+  return handlers('get', path).at(-1)
 }
 
 function findPostHandler(path) {
-  const route = mockRouter.post.mock.calls.find((call) => call[0] === path)
-  return route?.[2]
+  return handlers('post', path).at(-1)
 }
 
 describe('requestDetails admin routes', () => {

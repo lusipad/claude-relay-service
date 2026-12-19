@@ -17,16 +17,10 @@ jest.mock('../src/utils/logger', () => ({
 
 jest.mock('../src/services/account/claudeAccountService', () => ({ getAccount: jest.fn() }))
 jest.mock('../src/services/account/claudeConsoleAccountService', () => ({ getAccount: jest.fn() }))
-jest.mock('../src/services/account/ccrAccountService', () => ({ getAccount: jest.fn() }))
-jest.mock('../src/services/account/geminiAccountService', () => ({ getAccount: jest.fn() }))
-jest.mock('../src/services/account/geminiApiAccountService', () => ({ getAccount: jest.fn() }))
 jest.mock('../src/services/account/openaiAccountService', () => ({ getAccount: jest.fn() }))
 jest.mock('../src/services/account/openaiResponsesAccountService', () => ({
   getAccount: jest.fn()
 }))
-jest.mock('../src/services/account/azureOpenaiAccountService', () => ({ getAccount: jest.fn() }))
-jest.mock('../src/services/account/droidAccountService', () => ({ getAccount: jest.fn() }))
-jest.mock('../src/services/account/bedrockAccountService', () => ({ getAccount: jest.fn() }))
 jest.mock('../src/utils/costCalculator', () => ({
   calculateCost: jest.fn()
 }))
@@ -36,7 +30,6 @@ const claudeRelayConfigService = require('../src/services/claudeRelayConfigServi
 const claudeAccountService = require('../src/services/account/claudeAccountService')
 const claudeConsoleAccountService = require('../src/services/account/claudeConsoleAccountService')
 const openaiAccountService = require('../src/services/account/openaiAccountService')
-const bedrockAccountService = require('../src/services/account/bedrockAccountService')
 const CostCalculator = require('../src/utils/costCalculator')
 const requestDetailService = require('../src/services/requestDetailService')
 
@@ -686,7 +679,7 @@ describe('requestDetailService', () => {
     expect(result.record).toBeNull()
   })
 
-  test('resolves bedrock account name from { success, data } wrapper', async () => {
+  test('retired platform keeps its label and does not query unrelated accounts', async () => {
     claudeRelayConfigService.getConfig.mockResolvedValue({
       requestDetailCaptureEnabled: true,
       requestDetailRetentionHours: 6,
@@ -694,10 +687,6 @@ describe('requestDetailService', () => {
     })
 
     redis.getApiKey.mockResolvedValue({ name: 'Bedrock Key' })
-    bedrockAccountService.getAccount.mockResolvedValue({
-      success: true,
-      data: { name: 'My Bedrock Account' }
-    })
 
     redis.getClient.mockReturnValue({
       zrangebyscore: jest.fn().mockResolvedValue(['req_bedrock', '1775563200000']),
@@ -725,11 +714,13 @@ describe('requestDetailService', () => {
     })
 
     expect(result.records).toHaveLength(1)
-    expect(result.records[0].accountName).toBe('My Bedrock Account')
+    expect(result.records[0].accountName).toBe('acct_bedrock')
+    expect(claudeAccountService.getAccount).not.toHaveBeenCalled()
+    expect(openaiAccountService.getAccount).not.toHaveBeenCalled()
     expect(result.records[0].accountTypeName).toBe('AWS Bedrock')
   })
 
-  test('handles bedrock { success: false } wrapper gracefully', async () => {
+  test('keeps historic account IDs when there is no active provider', async () => {
     claudeRelayConfigService.getConfig.mockResolvedValue({
       requestDetailCaptureEnabled: true,
       requestDetailRetentionHours: 6,
@@ -739,10 +730,6 @@ describe('requestDetailService', () => {
     redis.getApiKey.mockResolvedValue({ name: 'Some Key' })
     claudeAccountService.getAccount.mockResolvedValue(null)
     openaiAccountService.getAccount.mockResolvedValue(null)
-    bedrockAccountService.getAccount.mockResolvedValue({
-      success: false,
-      error: 'Account not found'
-    })
 
     redis.getClient.mockReturnValue({
       zrangebyscore: jest.fn().mockResolvedValue(['req_missing', '1775563200000']),

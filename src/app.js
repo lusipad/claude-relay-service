@@ -19,15 +19,9 @@ const unifiedRoutes = require('./routes/unified')
 const adminRoutes = require('./routes/admin')
 const webRoutes = require('./routes/web')
 const apiStatsRoutes = require('./routes/apiStats')
-const geminiRoutes = require('./routes/geminiRoutes')
-const openaiGeminiRoutes = require('./routes/openaiGeminiRoutes')
-const standardGeminiRoutes = require('./routes/standardGeminiRoutes')
 const openaiClaudeRoutes = require('./routes/openaiClaudeRoutes')
 const openaiRoutes = require('./routes/openaiRoutes')
-const droidRoutes = require('./routes/droidRoutes')
-const grokRoutes = require('./routes/grokRoutes')
 const userRoutes = require('./routes/userRoutes')
-const azureOpenaiRoutes = require('./routes/azureOpenaiRoutes')
 const webhookRoutes = require('./routes/webhook')
 
 // Import middleware
@@ -158,24 +152,6 @@ class Application {
         logger.error('📁 Account group reverse index migration failed:', err)
       })
 
-      // 超早期拦截 /admin-next/ 请求 - 在所有中间件之前
-      this.app.use((req, res, next) => {
-        if (req.path === '/admin-next/' && req.method === 'GET') {
-          logger.warn('🚨 INTERCEPTING /admin-next/ request at the very beginning!')
-          const adminSpaPath = path.join(__dirname, '..', 'web', 'admin-spa', 'dist')
-          const indexPath = path.join(adminSpaPath, 'index.html')
-
-          if (fs.existsSync(indexPath)) {
-            res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate')
-            return res.sendFile(indexPath)
-          } else {
-            logger.error('❌ index.html not found at:', indexPath)
-            return res.status(404).send('index.html not found')
-          }
-        }
-        next()
-      })
-
       // 🛡️ 安全中间件
       this.app.use(
         helmet({
@@ -199,7 +175,7 @@ class Application {
         compression({
           filter: (req, res) => {
             // 不压缩 Server-Sent Events
-            if (res.getHeader('Content-Type') === 'text/event-stream') {
+            if (/^text\/event-stream(?:\s*;|$)/i.test(res.getHeader('Content-Type'))) {
               return false
             }
             // 使用默认的压缩判断
@@ -231,17 +207,8 @@ class Application {
       }
 
       // 🔧 基础中间件
-      this.app.use(
-        express.json({
-          limit: '100mb',
-          verify: (req, res, buf, encoding) => {
-            // 验证JSON格式
-            if (buf && buf.length && !buf.toString(encoding || 'utf8').trim()) {
-              throw new Error('Invalid JSON: empty body')
-            }
-          }
-        })
-      )
+      // express.json already checks syntax. Avoid a second complete UTF-8 decode for large prompts.
+      this.app.use(express.json({ limit: '100mb' }))
       this.app.use(express.urlencoded({ extended: true, limit: '100mb' }))
       this.app.use(securityMiddleware)
 
@@ -250,77 +217,31 @@ class Application {
         this.app.set('trust proxy', 1)
       }
 
-      // 调试中间件 - 拦截所有 /admin-next 请求
-      this.app.use((req, res, next) => {
-        if (req.path.startsWith('/admin-next')) {
-          logger.info(
-            `🔍 DEBUG: Incoming request - method: ${req.method}, path: ${req.path}, originalUrl: ${req.originalUrl}`
-          )
-        }
-        next()
-      })
-
       // 🎨 新版管理界面静态文件服务（必须在其他路由之前）
       const adminSpaPath = path.join(__dirname, '..', 'web', 'admin-spa', 'dist')
       if (fs.existsSync(adminSpaPath)) {
-        // 处理不带斜杠的路径，重定向到带斜杠的路径
-        this.app.get('/admin-next', (req, res) => {
-          res.redirect(301, '/admin-next/')
-        })
-
-        // 使用 all 方法确保捕获所有 HTTP 方法
-        this.app.all('/admin-next/', (req, res) => {
-          logger.info('🎯 HIT: /admin-next/ route handler triggered!')
-          logger.info(`Method: ${req.method}, Path: ${req.path}, URL: ${req.url}`)
-
-          if (req.method !== 'GET' && req.method !== 'HEAD') {
-            return res.status(405).send('Method Not Allowed')
-          }
-
-          res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate')
-          res.sendFile(path.join(adminSpaPath, 'index.html'))
-        })
-
-        // 处理所有其他 /admin-next/* 路径（但排除根路径）
-        this.app.get('/admin-next/*', (req, res) => {
-          // 如果是根路径，跳过（应该由上面的路由处理）
-          if (req.path === '/admin-next/') {
-            logger.error('❌ ERROR: /admin-next/ should not reach here!')
-            return res.status(500).send('Route configuration error')
-          }
-
-          const requestPath = req.path.replace('/admin-next/', '')
-
-          // 安全检查
-          if (
-            requestPath.includes('..') ||
-            requestPath.includes('//') ||
-            requestPath.includes('\\')
-          ) {
-            return res.status(400).json({ error: 'Invalid path' })
-          }
-
-          // 检查是否为静态资源
-          const filePath = path.join(adminSpaPath, requestPath)
-
-          // 如果文件存在且是静态资源
-          if (fs.existsSync(filePath) && fs.statSync(filePath).isFile()) {
-            // 设置缓存头
-            if (filePath.endsWith('.js') || filePath.endsWith('.css')) {
-              res.setHeader('Cache-Control', 'public, max-age=31536000, immutable')
-            } else if (filePath.endsWith('.html')) {
-              res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate')
+        // The literal Express route also matches a trailing slash. Redirect only the bare prefix.
+        this.app.get(/^\/admin-next$/, (_req, res) => res.redirect(301, '/admin-next/'))
+        this.app.use(
+          '/admin-next',
+          express.static(adminSpaPath, {
+            index: false,
+            redirect: false,
+            setHeaders: (res, filename) => {
+              if (/\.(js|css)$/.test(filename)) {
+                res.setHeader('Cache-Control', 'public, max-age=31536000, immutable')
+              } else if (filename.endsWith('.html')) {
+                res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate')
+              }
             }
-            return res.sendFile(filePath)
-          }
-
-          // 如果是静态资源但文件不存在
-          if (requestPath.match(/\.(js|css|png|jpg|jpeg|gif|svg|ico|woff|woff2|ttf)$/i)) {
+          })
+        )
+        this.app.get('/admin-next/*', (req, res) => {
+          if (/\.(js|css|png|jpe?g|gif|svg|ico|woff2?|ttf)$/i.test(req.path)) {
             return res.status(404).send('Not found')
           }
-
-          // 其他所有路径返回 index.html（SPA 路由）
-          res.sendFile(path.join(adminSpaPath, 'index.html'))
+          res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate')
+          return res.sendFile(path.join(adminSpaPath, 'index.html'))
         })
 
         logger.info('✅ Admin SPA (next) static files mounted at /admin-next/')
@@ -332,41 +253,15 @@ class Application {
       this.app.use('/api', apiRoutes)
       this.app.use('/api', unifiedRoutes) // 统一智能路由（支持 /v1/chat/completions 等）
       this.app.use('/claude', apiRoutes) // /claude 路由别名，与 /api 功能相同
-      // Anthropic (Claude Code) 路由：按路径强制分流到 Gemini OAuth 账户
-      // - /antigravity/api/v1/messages -> Antigravity OAuth
-      // - /gemini-cli/api/v1/messages -> Gemini CLI OAuth
-      this.app.use(
-        '/antigravity/api',
-        (req, res, next) => {
-          req._anthropicVendor = 'antigravity'
-          next()
-        },
-        apiRoutes
-      )
-      this.app.use(
-        '/gemini-cli/api',
-        (req, res, next) => {
-          req._anthropicVendor = 'gemini-cli'
-          next()
-        },
-        apiRoutes
-      )
+      this.app.use('/api', openaiRoutes)
       this.app.use('/admin', adminRoutes)
       this.app.use('/users', userRoutes)
       // 使用 web 路由（包含 auth 和页面重定向）
       this.app.use('/web', webRoutes)
       this.app.use('/apiStats', apiStatsRoutes)
-      // Gemini 路由：同时支持标准格式和原有格式
-      this.app.use('/gemini', standardGeminiRoutes) // 标准 Gemini API 格式路由
-      this.app.use('/gemini', geminiRoutes) // 保留原有路径以保持向后兼容
-      this.app.use('/openai/gemini', openaiGeminiRoutes)
       this.app.use('/openai/claude', openaiClaudeRoutes)
       this.app.use('/openai', unifiedRoutes) // 复用统一智能路由，支持 /openai/v1/chat/completions
       this.app.use('/openai', openaiRoutes) // Codex API 路由（/openai/responses, /openai/v1/responses）
-      // Droid 路由：支持多种 Factory.ai 端点
-      this.app.use('/droid', droidRoutes) // Droid (Factory.ai) API 转发
-      this.app.use('/grok', grokRoutes) // Grok / xAI API 转发
-      this.app.use('/azure', azureOpenaiRoutes)
       this.app.use('/admin/webhook', webhookRoutes)
 
       // 🏠 根路径重定向到新版管理界面
@@ -645,8 +540,7 @@ class Application {
         {
           name: 'claudeConsole',
           service: require('./services/account/claudeConsoleAccountService')
-        },
-        { name: 'bedrockAccount', service: require('./services/account/bedrockAccountService') }
+        }
       ]
 
       // 注册已加载的服务缓存

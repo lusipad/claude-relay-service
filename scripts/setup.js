@@ -91,7 +91,7 @@ async function setup() {
     console.log('   npm run cli admin      - 管理员CLI工具\n')
 
     console.log(chalk.blue('🌐 访问地址：\n'))
-    console.log(`   Web管理界面: http://localhost:${config.server.port}/web`)
+    console.log(`   Web管理界面: http://localhost:${config.server.port}/admin-next/`)
     console.log(`   API端点:     http://localhost:${config.server.port}/api/v1/messages`)
     console.log(`   健康检查:    http://localhost:${config.server.port}/health\n`)
   } catch (error) {

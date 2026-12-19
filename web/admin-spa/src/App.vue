@@ -1,6 +1,6 @@
 <template>
   <div id="app">
-    <router-view />
+    <el-config-provider :locale="zhCn"><router-view /></el-config-provider>
 
     <!-- 全局组件 -->
     <ToastNotification ref="toastRef" />
@@ -8,6 +8,7 @@
 </template>
 
 <script setup>
+import zhCn from 'element-plus/es/locale/lang/zh-cn.mjs'
 import { onMounted, ref } from 'vue'
 import { useAuthStore } from '@/stores/auth'
 import { useThemeStore } from '@/stores/theme'

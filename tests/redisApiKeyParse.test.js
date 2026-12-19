@@ -1,12 +1,8 @@
-jest.mock(
-  '../config/config',
-  () => ({
-    system: {
-      timezoneOffset: 8
-    }
-  }),
-  { virtual: true }
-)
+jest.mock('../config/config', () => ({
+  system: {
+    timezoneOffset: 8
+  }
+}))
 
 jest.mock('../src/utils/logger', () => ({
   info: jest.fn(),

@@ -1,25 +1,8 @@
 const crypto = require('crypto')
 
-const mockRouter = {
-  get: jest.fn(),
-  post: jest.fn()
-}
-
-jest.mock(
-  'express',
-  () => ({
-    Router: () => mockRouter
-  }),
-  { virtual: true }
-)
-
-jest.mock(
-  '../config/config',
-  () => ({
-    requestTimeout: 1000
-  }),
-  { virtual: true }
-)
+jest.mock('../config/config', () => ({
+  requestTimeout: 1000
+}))
 
 jest.mock('../src/middleware/auth', () => ({
   authenticateApiKey: jest.fn((_req, _res, next) => next())

@@ -1,19 +1,3 @@
-const mockRouter = {
-  get: jest.fn(),
-  post: jest.fn(),
-  put: jest.fn(),
-  patch: jest.fn(),
-  delete: jest.fn()
-}
-
-jest.mock(
-  'express',
-  () => ({
-    Router: () => mockRouter
-  }),
-  { virtual: true }
-)
-
 jest.mock('../src/middleware/auth', () => ({
   authenticateAdmin: jest.fn((_req, _res, next) => next())
 }))
@@ -37,15 +21,11 @@ jest.mock('../src/utils/costCalculator', () => ({
   formatCost: jest.fn()
 }))
 
-jest.mock(
-  '../config/config',
-  () => ({
-    system: {
-      timezoneOffset: 8
-    }
-  }),
-  { virtual: true }
-)
+jest.mock('../config/config', () => ({
+  system: {
+    timezoneOffset: 8
+  }
+}))
 
 jest.mock('../src/services/requestBodyRuleService', () => ({
   validateAndNormalizeRules: jest.fn()
@@ -53,7 +33,14 @@ jest.mock('../src/services/requestBodyRuleService', () => ({
 
 const apiKeyService = require('../src/services/apiKeyService')
 const requestBodyRuleService = require('../src/services/requestBodyRuleService')
-require('../src/routes/admin/apiKeys')
+const router = require('../src/routes/admin/apiKeys')
+
+function handlers(method, path) {
+  const match = router.stack.find(
+    (layer) => layer.route?.path === path && layer.route.methods[method]
+  )
+  return match.route.stack.map((layer) => layer.handle)
+}
 
 function createResponse() {
   const res = {
@@ -73,8 +60,7 @@ function createResponse() {
 }
 
 function findPutHandler(path) {
-  const route = mockRouter.put.mock.calls.find((call) => call[0] === path)
-  return route?.[2]
+  return handlers('put', path).at(-1)
 }
 
 describe('admin api keys route payload rule updates', () => {
@@ -169,3 +155,22 @@ describe('admin api keys route payload rule updates', () => {
     expect(res.body.success).toBe(true)
   })
 })
+
+test.each([
+  ['post', '/api-keys', { bedrockAccountId: 'retired' }],
+  ['post', '/api-keys/batch', { geminiAccountId: 'retired' }],
+  ['put', '/api-keys/batch', { updates: { azureOpenaiAccountId: 'retired' } }],
+  ['put', '/api-keys/:keyId', { ccrAccountId: 'retired' }]
+])(
+  'rejects retired bindings for %s %s before an unintended shared key can be saved',
+  (verb, path, body) => {
+    const check = handlers(verb, path)[1]
+    const response = createResponse()
+    const next = jest.fn()
+    check({ body }, response, next)
+    expect(response.statusCode).toBe(400)
+    expect(next).not.toHaveBeenCalled()
+    check({ body: { openaiAccountId: 'responses:live' } }, createResponse(), next)
+    expect(next).toHaveBeenCalledTimes(1)
+  }
+)

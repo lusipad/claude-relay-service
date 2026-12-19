@@ -1615,10 +1615,10 @@ class ClaudeAccountService {
   }
 
   // 🔍 检查账号在某个模型家族上是否处于限流状态（自动清理过期标记）
-  async isAccountModelRateLimited(accountId, family) {
+  async isAccountModelRateLimited(accountId, family, snapshot = null) {
     try {
       const { endField } = this._modelRateLimitFields(family)
-      const accountData = await redis.getClaudeAccount(accountId)
+      const accountData = snapshot || (await redis.getClaudeAccount(accountId))
       if (!accountData || Object.keys(accountData).length === 0 || !accountData[endField]) {
         return false
       }
@@ -1772,9 +1772,9 @@ class ClaudeAccountService {
   }
 
   // 🔍 检查账号是否处于限流状态
-  async isAccountRateLimited(accountId) {
+  async isAccountRateLimited(accountId, snapshot = null) {
     try {
-      const accountData = await redis.getClaudeAccount(accountId)
+      const accountData = snapshot || (await redis.getClaudeAccount(accountId))
       if (!accountData || Object.keys(accountData).length === 0) {
         return false
       }
@@ -1820,9 +1820,9 @@ class ClaudeAccountService {
   }
 
   // 📊 获取账号的限流信息
-  async getAccountRateLimitInfo(accountId) {
+  async getAccountRateLimitInfo(accountId, snapshot = null) {
     try {
-      const accountData = await redis.getClaudeAccount(accountId)
+      const accountData = snapshot || (await redis.getClaudeAccount(accountId))
       if (!accountData || Object.keys(accountData).length === 0) {
         return null
       }

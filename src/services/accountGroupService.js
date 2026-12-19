@@ -69,7 +69,7 @@ class AccountGroupService {
    * 创建账户分组
    * @param {Object} groupData - 分组数据
    * @param {string} groupData.name - 分组名称
-   * @param {string} groupData.platform - 平台类型 (claude/gemini/openai)
+   * @param {string} groupData.platform - 平台类型 (claude/openai)
    * @param {string} groupData.description - 分组描述
    * @returns {Object} 创建的分组
    */
@@ -83,8 +83,8 @@ class AccountGroupService {
       }
 
       // 验证平台类型
-      if (!['claude', 'gemini', 'openai', 'droid', 'grok'].includes(platform)) {
-        throw new Error('平台类型必须是 claude、gemini、openai、droid 或 grok')
+      if (!['claude', 'openai'].includes(platform)) {
+        throw new Error('平台类型必须是 claude 或 openai')
       }
 
       const client = redis.getClientSafe()
@@ -216,7 +216,7 @@ class AccountGroupService {
       const client = redis.getClientSafe()
       const groupData = await client.hgetall(`${this.GROUP_PREFIX}${groupId}`)
 
-      if (!groupData || Object.keys(groupData).length === 0) {
+      if (!['claude', 'openai'].includes(groupData?.platform)) {
         return null
       }
 
@@ -244,12 +244,25 @@ class AccountGroupService {
       const groupIds = await client.smembers(this.GROUPS_KEY)
 
       const groups = []
-      for (const groupId of groupIds) {
-        const group = await this.getGroup(groupId)
-        if (group) {
-          // 如果指定了平台，进行筛选
-          if (!platform || group.platform === platform) {
-            groups.push(group)
+      for (let offset = 0; offset < groupIds.length; offset += 256) {
+        const batch = groupIds.slice(offset, offset + 256)
+        const pipeline = client.pipeline()
+        for (const id of batch) {
+          pipeline.hgetall(`${this.GROUP_PREFIX}${id}`)
+          pipeline.scard(`${this.GROUP_MEMBERS_PREFIX}${id}`)
+        }
+        const rows = await pipeline.exec()
+        for (let i = 0; i < rows.length; i += 2) {
+          const [groupError, group] = rows[i]
+          const [sizeError, memberCount] = rows[i + 1]
+          if (groupError || sizeError) {
+            throw groupError || sizeError
+          }
+          if (
+            ['claude', 'openai'].includes(group?.platform) &&
+            (!platform || platform === group.platform)
+          ) {
+            groups.push({ ...group, memberCount })
           }
         }
       }
@@ -282,7 +295,8 @@ class AccountGroupService {
 
       // 验证平台一致性 (Claude和Claude Console视为同一平台)
       const normalizedAccountPlatform =
-        accountPlatform === 'claude-console' ? 'claude' : accountPlatform
+        { 'claude-console': 'claude', 'openai-responses': 'openai' }[accountPlatform] ||
+        accountPlatform
       if (normalizedAccountPlatform !== group.platform) {
         throw new Error('账户平台与分组平台不匹配')
       }
@@ -495,7 +509,7 @@ class AccountGroupService {
         await client.del(`account_groups_reverse:${platform}:${accountId}`)
       } else {
         // 如果没有指定平台，清理所有可能的平台
-        const platforms = ['claude', 'gemini', 'openai', 'droid', 'grok']
+        const platforms = ['claude', 'openai']
         const pipeline = client.pipeline()
         for (const p of platforms) {
           pipeline.del(`account_groups_reverse:${p}:${accountId}`)

@@ -52,8 +52,8 @@ class CodexCliValidator {
       }
 
       // 2. 对于特定路径，进行额外的严格验证
-      // 对于 /openai 和 /azure 路径需要完整验证
-      const strictValidationPaths = ['/openai', '/azure']
+      // 对于 /openai 路径需要完整验证
+      const strictValidationPaths = ['/openai']
       const needsStrictValidation =
         req.path && strictValidationPaths.some((path) => req.path.startsWith(path))
 
@@ -78,11 +78,8 @@ class CodexCliValidator {
         return false
       }
 
-      // 5. 对于 /openai/responses 和 /azure/response 路径，额外检查 body 中的 instructions 字段
-      if (
-        req.path &&
-        (req.path.includes('/openai/responses') || req.path.includes('/azure/response'))
-      ) {
+      // 5. 对于 /openai/responses 路径，额外检查 body 中的 instructions 字段
+      if (req.path && req.path.includes('/openai/responses')) {
         if (!req.body || !req.body.instructions) {
           logger.debug(`Codex CLI validation failed - missing instructions in body for ${req.path}`)
           return false

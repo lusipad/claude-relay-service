@@ -3,14 +3,8 @@ const logger = require('../utils/logger')
 const claudeRelayConfigService = require('./claudeRelayConfigService')
 const claudeAccountService = require('./account/claudeAccountService')
 const claudeConsoleAccountService = require('./account/claudeConsoleAccountService')
-const ccrAccountService = require('./account/ccrAccountService')
-const geminiAccountService = require('./account/geminiAccountService')
-const geminiApiAccountService = require('./account/geminiApiAccountService')
 const openaiAccountService = require('./account/openaiAccountService')
 const openaiResponsesAccountService = require('./account/openaiResponsesAccountService')
-const azureOpenaiAccountService = require('./account/azureOpenaiAccountService')
-const droidAccountService = require('./account/droidAccountService')
-const bedrockAccountService = require('./account/bedrockAccountService')
 const CostCalculator = require('../utils/costCalculator')
 const {
   sanitizeRequestBodySnapshot,
@@ -49,14 +43,8 @@ const accountTypeNames = {
 const accountServices = {
   claude: claudeAccountService,
   'claude-console': claudeConsoleAccountService,
-  ccr: ccrAccountService,
   openai: openaiAccountService,
-  'openai-responses': openaiResponsesAccountService,
-  'azure-openai': azureOpenaiAccountService,
-  gemini: geminiAccountService,
-  'gemini-api': geminiApiAccountService,
-  droid: droidAccountService,
-  bedrock: bedrockAccountService
+  'openai-responses': openaiResponsesAccountService
 }
 
 function clampRetentionHours(value) {
@@ -936,6 +924,23 @@ class RequestDetailService {
       return cache.get(cacheKey)
     }
 
+    // Historical records may belong to a retired provider. Preserve the recorded
+    // platform and ID, without querying unrelated live accounts with the same ID.
+    if (
+      accountTypeNames[normalizedType] &&
+      !accountServices[normalizedType] &&
+      normalizedType !== 'unknown' &&
+      normalizedType !== 'claude-official'
+    ) {
+      const info = {
+        accountId,
+        accountName: accountId,
+        accountType: normalizedType,
+        accountTypeName: accountTypeNames[normalizedType]
+      }
+      cache.set(cacheKey, info)
+      return info
+    }
     const preferredService = accountServices[normalizedType]
     const servicesToTry = preferredService
       ? [

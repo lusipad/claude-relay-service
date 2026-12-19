@@ -14,7 +14,10 @@ export const useClientsStore = defineStore('clients', {
 
       this.loading = true
       const res = await getSupportedClientsApi()
-      if (res.success) this.supportedClients = res.data || []
+      if (res.success)
+        this.supportedClients = (res.data || []).filter((client) =>
+          ['claude_code', 'codex_cli'].includes(client.id)
+        )
       else this.error = res.message
       this.loading = false
       return this.supportedClients

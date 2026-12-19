@@ -10,7 +10,24 @@ const requestBodyRuleService = require('../../services/requestBodyRuleService')
 const router = express.Router()
 
 // 有效的权限值列表
-const VALID_PERMISSIONS = ['claude', 'gemini', 'openai', 'droid', 'grok']
+const VALID_PERMISSIONS = ['claude', 'openai']
+
+// Reject an explicit unsupported binding instead of silently making the new key use the shared pool.
+const retiredBindings = [
+  'geminiAccountId',
+  'azureOpenaiAccountId',
+  'bedrockAccountId',
+  'droidAccountId',
+  'grokAccountId',
+  'ccrAccountId'
+]
+function checkBindings(req, res, next) {
+  const invalid = retiredBindings.find((field) => req.body?.[field] || req.body?.updates?.[field])
+  if (invalid) {
+    return res.status(400).json({ error: `Unsupported account binding: ${invalid}` })
+  }
+  return next()
+}
 
 /**
  * 验证权限数组格式
@@ -859,26 +876,13 @@ router.put('/api-keys/tags/:tagName', authenticateAdmin, async (req, res) => {
  */
 router.get('/accounts/binding-counts', authenticateAdmin, async (req, res) => {
   try {
-    // 使用优化的分页方法获取所有非删除的 API Keys（只需要绑定字段）
-    const result = await redis.getApiKeysPaginated({
-      page: 1,
-      pageSize: 10000, // 获取所有
-      excludeDeleted: true
-    })
-
-    const apiKeys = result.items
+    const apiKeys = await apiKeyService.getAllApiKeysLite()
 
     // 初始化统计对象
     const bindingCounts = {
       claudeAccountId: {},
       claudeConsoleAccountId: {},
-      geminiAccountId: {},
-      openaiAccountId: {},
-      azureOpenaiAccountId: {},
-      bedrockAccountId: {},
-      droidAccountId: {},
-      grokAccountId: {},
-      ccrAccountId: {}
+      openaiAccountId: {}
     }
 
     // 遍历一次，统计每个账户的绑定数量
@@ -896,46 +900,10 @@ router.get('/accounts/binding-counts', authenticateAdmin, async (req, res) => {
           (bindingCounts.claudeConsoleAccountId[id] || 0) + 1
       }
 
-      // Gemini 账户（包括 api: 前缀的 Gemini-API 账户）
-      if (key.geminiAccountId) {
-        const id = key.geminiAccountId
-        bindingCounts.geminiAccountId[id] = (bindingCounts.geminiAccountId[id] || 0) + 1
-      }
-
       // OpenAI 账户（包括 responses: 前缀的 OpenAI-Responses 账户）
       if (key.openaiAccountId) {
         const id = key.openaiAccountId
         bindingCounts.openaiAccountId[id] = (bindingCounts.openaiAccountId[id] || 0) + 1
-      }
-
-      // Azure OpenAI 账户
-      if (key.azureOpenaiAccountId) {
-        const id = key.azureOpenaiAccountId
-        bindingCounts.azureOpenaiAccountId[id] = (bindingCounts.azureOpenaiAccountId[id] || 0) + 1
-      }
-
-      // Bedrock 账户
-      if (key.bedrockAccountId) {
-        const id = key.bedrockAccountId
-        bindingCounts.bedrockAccountId[id] = (bindingCounts.bedrockAccountId[id] || 0) + 1
-      }
-
-      // Droid 账户
-      if (key.droidAccountId) {
-        const id = key.droidAccountId
-        bindingCounts.droidAccountId[id] = (bindingCounts.droidAccountId[id] || 0) + 1
-      }
-
-      // Grok 账户
-      if (key.grokAccountId) {
-        const id = key.grokAccountId
-        bindingCounts.grokAccountId[id] = (bindingCounts.grokAccountId[id] || 0) + 1
-      }
-
-      // CCR 账户
-      if (key.ccrAccountId) {
-        const id = key.ccrAccountId
-        bindingCounts.ccrAccountId[id] = (bindingCounts.ccrAccountId[id] || 0) + 1
       }
     }
 
@@ -1469,7 +1437,7 @@ router.post('/api-keys/batch-last-usage', authenticateAdmin, async (req, res) =>
 })
 
 // 创建新的API Key
-router.post('/api-keys', authenticateAdmin, async (req, res) => {
+router.post('/api-keys', authenticateAdmin, checkBindings, async (req, res) => {
   try {
     const {
       name,
@@ -1478,11 +1446,7 @@ router.post('/api-keys', authenticateAdmin, async (req, res) => {
       expiresAt,
       claudeAccountId,
       claudeConsoleAccountId,
-      geminiAccountId,
       openaiAccountId,
-      bedrockAccountId,
-      droidAccountId,
-      grokAccountId,
       permissions,
       concurrencyLimit,
       rateLimitWindow,
@@ -1684,11 +1648,7 @@ router.post('/api-keys', authenticateAdmin, async (req, res) => {
       expiresAt,
       claudeAccountId,
       claudeConsoleAccountId,
-      geminiAccountId,
       openaiAccountId,
-      bedrockAccountId,
-      droidAccountId,
-      grokAccountId,
       permissions,
       concurrencyLimit,
       rateLimitWindow,
@@ -1733,7 +1693,7 @@ router.post('/api-keys', authenticateAdmin, async (req, res) => {
 })
 
 // 批量创建API Keys
-router.post('/api-keys/batch', authenticateAdmin, async (req, res) => {
+router.post('/api-keys/batch', authenticateAdmin, checkBindings, async (req, res) => {
   try {
     const {
       baseName,
@@ -1743,11 +1703,7 @@ router.post('/api-keys/batch', authenticateAdmin, async (req, res) => {
       expiresAt,
       claudeAccountId,
       claudeConsoleAccountId,
-      geminiAccountId,
       openaiAccountId,
-      bedrockAccountId,
-      droidAccountId,
-      grokAccountId,
       permissions,
       concurrencyLimit,
       rateLimitWindow,
@@ -1809,11 +1765,7 @@ router.post('/api-keys/batch', authenticateAdmin, async (req, res) => {
           expiresAt,
           claudeAccountId,
           claudeConsoleAccountId,
-          geminiAccountId,
           openaiAccountId,
-          bedrockAccountId,
-          droidAccountId,
-          grokAccountId,
           permissions,
           concurrencyLimit,
           rateLimitWindow,
@@ -1879,7 +1831,7 @@ router.post('/api-keys/batch', authenticateAdmin, async (req, res) => {
 })
 
 // 批量编辑API Keys
-router.put('/api-keys/batch', authenticateAdmin, async (req, res) => {
+router.put('/api-keys/batch', authenticateAdmin, checkBindings, async (req, res) => {
   try {
     const { keyIds, updates } = req.body
 
@@ -2004,20 +1956,8 @@ router.put('/api-keys/batch', authenticateAdmin, async (req, res) => {
         if (updates.claudeConsoleAccountId !== undefined) {
           finalUpdates.claudeConsoleAccountId = updates.claudeConsoleAccountId
         }
-        if (updates.geminiAccountId !== undefined) {
-          finalUpdates.geminiAccountId = updates.geminiAccountId
-        }
         if (updates.openaiAccountId !== undefined) {
           finalUpdates.openaiAccountId = updates.openaiAccountId
-        }
-        if (updates.bedrockAccountId !== undefined) {
-          finalUpdates.bedrockAccountId = updates.bedrockAccountId
-        }
-        if (updates.droidAccountId !== undefined) {
-          finalUpdates.droidAccountId = updates.droidAccountId || ''
-        }
-        if (updates.grokAccountId !== undefined) {
-          finalUpdates.grokAccountId = updates.grokAccountId || ''
         }
 
         // 处理标签操作
@@ -2105,7 +2045,7 @@ router.put('/api-keys/batch', authenticateAdmin, async (req, res) => {
 })
 
 // 更新API Key
-router.put('/api-keys/:keyId', authenticateAdmin, async (req, res) => {
+router.put('/api-keys/:keyId', authenticateAdmin, checkBindings, async (req, res) => {
   try {
     const { keyId } = req.params
     const {
@@ -2118,11 +2058,7 @@ router.put('/api-keys/:keyId', authenticateAdmin, async (req, res) => {
       isActive,
       claudeAccountId,
       claudeConsoleAccountId,
-      geminiAccountId,
       openaiAccountId,
-      bedrockAccountId,
-      droidAccountId,
-      grokAccountId,
       permissions,
       enableModelRestriction,
       restrictedModels,
@@ -2205,28 +2141,9 @@ router.put('/api-keys/:keyId', authenticateAdmin, async (req, res) => {
       updates.claudeConsoleAccountId = claudeConsoleAccountId || ''
     }
 
-    if (geminiAccountId !== undefined) {
-      // 空字符串表示解绑，null或空字符串都设置为空字符串
-      updates.geminiAccountId = geminiAccountId || ''
-    }
-
     if (openaiAccountId !== undefined) {
       // 空字符串表示解绑，null或空字符串都设置为空字符串
       updates.openaiAccountId = openaiAccountId || ''
-    }
-
-    if (bedrockAccountId !== undefined) {
-      // 空字符串表示解绑，null或空字符串都设置为空字符串
-      updates.bedrockAccountId = bedrockAccountId || ''
-    }
-
-    if (droidAccountId !== undefined) {
-      // 空字符串表示解绑，null或空字符串都设置为空字符串
-      updates.droidAccountId = droidAccountId || ''
-    }
-
-    if (grokAccountId !== undefined) {
-      updates.grokAccountId = grokAccountId || ''
     }
 
     if (permissions !== undefined) {

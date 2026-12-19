@@ -177,14 +177,6 @@
                       Claude
                     </button>
                     <button
-                      v-if="canTestGemini"
-                      class="flex w-full items-center gap-2 px-4 py-2 text-left text-sm text-gray-700 hover:bg-gray-100 dark:text-gray-200 dark:hover:bg-gray-700"
-                      @click="openTestModal('gemini')"
-                    >
-                      <i class="fas fa-gem text-blue-500" />
-                      Gemini
-                    </button>
-                    <button
                       v-if="canTestOpenAI"
                       class="flex w-full items-center gap-2 px-4 py-2 text-left text-sm text-gray-700 hover:bg-gray-100 dark:text-gray-200 dark:hover:bg-gray-700"
                       @click="openTestModal('openai')"
@@ -469,6 +461,7 @@
 
     <!-- API Key 测试弹窗 -->
     <UnifiedTestModal
+      v-if="showTestModal"
       :api-key-name="statsData?.name || ''"
       :api-key-value="apiKey"
       mode="apikey"
@@ -526,7 +519,7 @@
 </template>
 
 <script setup>
-import { ref, onMounted, onUnmounted, watch, computed } from 'vue'
+import { defineAsyncComponent, ref, onMounted, onUnmounted, watch, computed } from 'vue'
 import { useRoute } from 'vue-router'
 import { storeToRefs } from 'pinia'
 import { useApiStatsStore } from '@/stores/apistats'
@@ -542,8 +535,11 @@ import LimitConfig from '@/components/apistats/LimitConfig.vue'
 import AggregatedStatsCard from '@/components/apistats/AggregatedStatsCard.vue'
 import ModelUsageStats from '@/components/apistats/ModelUsageStats.vue'
 import ServiceCostCards from '@/components/apistats/ServiceCostCards.vue'
-import TutorialView from './TutorialView.vue'
-import UnifiedTestModal from '@/components/common/UnifiedTestModal.vue'
+
+const TutorialView = defineAsyncComponent(() => import('./TutorialView.vue'))
+const UnifiedTestModal = defineAsyncComponent(
+  () => import('@/components/common/UnifiedTestModal.vue')
+)
 
 const route = useRoute()
 const apiStatsStore = useApiStatsStore()
@@ -685,13 +681,6 @@ const canTestClaude = computed(() => {
   return permissions.includes('claude')
 })
 
-// 检查是否可以测试 Gemini
-const canTestGemini = computed(() => {
-  const permissions = parsePermissions(statsData.value?.permissions)
-  if (permissions.length === 0) return true
-  return permissions.includes('gemini')
-})
-
 // 检查是否可以测试 OpenAI
 const canTestOpenAI = computed(() => {
   const permissions = parsePermissions(statsData.value?.permissions)
@@ -701,7 +690,7 @@ const canTestOpenAI = computed(() => {
 
 // 检查是否有任何测试权限
 const hasAnyTestPermission = computed(() => {
-  return canTestClaude.value || canTestGemini.value || canTestOpenAI.value
+  return canTestClaude.value || canTestOpenAI.value
 })
 
 // 可用服务文本
@@ -710,11 +699,14 @@ const availableServicesText = computed(() => {
   if (permissions.length === 0) return '全部服务'
   const serviceNames = {
     claude: 'Claude',
-    gemini: 'Gemini',
-    openai: 'OpenAI',
-    droid: 'Droid'
+    openai: 'Codex'
   }
-  return permissions.map((s) => serviceNames[s] || s).join(', ')
+  return (
+    permissions
+      .map((s) => serviceNames[s])
+      .filter(Boolean)
+      .join(', ') || '无可用服务'
+  )
 })
 
 // 切换测试菜单

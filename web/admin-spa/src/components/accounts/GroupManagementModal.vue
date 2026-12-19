@@ -33,13 +33,7 @@
               activeTab === tab.key
                 ? tab.key === 'claude'
                   ? 'bg-purple-100 text-purple-700 dark:bg-purple-900/30 dark:text-purple-300'
-                  : tab.key === 'gemini'
-                    ? 'bg-blue-100 text-blue-700 dark:bg-blue-900/30 dark:text-blue-300'
-                    : tab.key === 'droid'
-                      ? 'bg-cyan-100 text-cyan-700 dark:bg-cyan-900/30 dark:text-cyan-300'
-                      : tab.key === 'grok'
-                        ? 'bg-zinc-200 text-zinc-800 dark:bg-zinc-800 dark:text-zinc-200'
-                        : 'bg-gray-200 text-gray-700 dark:bg-gray-700 dark:text-gray-200'
+                  : 'bg-gray-200 text-gray-700 dark:bg-gray-700 dark:text-gray-200'
                 : 'bg-gray-100 text-gray-600 hover:bg-gray-200 dark:bg-gray-800 dark:text-gray-400 dark:hover:bg-gray-700'
             ]"
             @click="activeTab = tab.key"
@@ -93,26 +87,10 @@
                       'rounded-full px-2 py-1 text-xs font-medium',
                       group.platform === 'claude'
                         ? 'bg-purple-100 text-purple-700'
-                        : group.platform === 'gemini'
-                          ? 'bg-blue-100 text-blue-700'
-                          : group.platform === 'openai'
-                            ? 'bg-gray-100 text-gray-700'
-                            : group.platform === 'grok'
-                              ? 'bg-zinc-200 text-zinc-800'
-                              : 'bg-cyan-100 text-cyan-700'
+                        : 'bg-gray-100 text-gray-700'
                     ]"
                   >
-                    {{
-                      group.platform === 'claude'
-                        ? 'Claude'
-                        : group.platform === 'gemini'
-                          ? 'Gemini'
-                          : group.platform === 'openai'
-                            ? 'OpenAI'
-                            : group.platform === 'grok'
-                              ? 'Grok'
-                              : 'Droid'
-                    }}
+                    {{ group.platform === 'claude' ? 'Claude' : 'Codex / OpenAI' }}
                   </span>
                 </div>
               </div>
@@ -179,13 +157,7 @@
           <div>
             <label class="mb-2 block text-sm font-semibold text-gray-700">平台类型</label>
             <div class="rounded-lg bg-gray-100 px-3 py-2 text-sm text-gray-600">
-              {{
-                editForm.platform === 'claude'
-                  ? 'Claude'
-                  : editForm.platform === 'gemini'
-                    ? 'Gemini'
-                    : 'OpenAI'
-              }}
+              {{ editForm.platform === 'claude' ? 'Claude' : 'OpenAI' }}
               <span class="ml-2 text-xs text-gray-500">(不可修改)</span>
             </div>
           </div>
@@ -254,20 +226,8 @@
                 <span class="text-sm text-gray-700 dark:text-gray-300">Claude</span>
               </label>
               <label class="flex cursor-pointer items-center">
-                <input v-model="createForm.platform" class="mr-2" type="radio" value="gemini" />
-                <span class="text-sm text-gray-700 dark:text-gray-300">Gemini</span>
-              </label>
-              <label class="flex cursor-pointer items-center">
                 <input v-model="createForm.platform" class="mr-2" type="radio" value="openai" />
                 <span class="text-sm text-gray-700 dark:text-gray-300">OpenAI</span>
-              </label>
-              <label class="flex cursor-pointer items-center">
-                <input v-model="createForm.platform" class="mr-2" type="radio" value="droid" />
-                <span class="text-sm text-gray-700 dark:text-gray-300">Droid</span>
-              </label>
-              <label class="flex cursor-pointer items-center">
-                <input v-model="createForm.platform" class="mr-2" type="radio" value="grok" />
-                <span class="text-sm text-gray-700 dark:text-gray-300">Grok</span>
               </label>
             </div>
           </div>
@@ -331,10 +291,7 @@ const activeTab = ref('all')
 const platformTabs = [
   { key: 'all', label: '全部', color: 'gray' },
   { key: 'claude', label: 'Claude', color: 'purple' },
-  { key: 'gemini', label: 'Gemini', color: 'blue' },
-  { key: 'openai', label: 'OpenAI', color: 'gray' },
-  { key: 'droid', label: 'Droid', color: 'cyan' },
-  { key: 'grok', label: 'Grok', color: 'zinc' }
+  { key: 'openai', label: 'OpenAI', color: 'gray' }
 ]
 
 // 各平台分组数量
@@ -382,7 +339,9 @@ const loadGroups = async () => {
   loading.value = true
   try {
     const response = await httpApis.getAccountGroupsApi()
-    groups.value = response.data || []
+    groups.value = (response.data || []).filter((group) =>
+      ['claude', 'openai'].includes(group.platform)
+    )
   } catch (error) {
     showToast('加载分组列表失败', 'error')
   } finally {

@@ -1,15 +1,9 @@
 const express = require('express')
 const apiKeyService = require('../../services/apiKeyService')
-const ccrAccountService = require('../../services/account/ccrAccountService')
 const claudeAccountService = require('../../services/account/claudeAccountService')
 const claudeConsoleAccountService = require('../../services/account/claudeConsoleAccountService')
-const geminiAccountService = require('../../services/account/geminiAccountService')
-const geminiApiAccountService = require('../../services/account/geminiApiAccountService')
 const openaiAccountService = require('../../services/account/openaiAccountService')
 const openaiResponsesAccountService = require('../../services/account/openaiResponsesAccountService')
-const droidAccountService = require('../../services/account/droidAccountService')
-const grokAccountService = require('../../services/account/grokAccountService')
-const bedrockAccountService = require('../../services/account/bedrockAccountService')
 const redis = require('../../models/redis')
 const { authenticateAdmin } = require('../../middleware/auth')
 const logger = require('../../utils/logger')
@@ -108,14 +102,8 @@ const accountTypeNames = {
   claude: 'Claude官方',
   'claude-official': 'Claude官方',
   'claude-console': 'Claude Console',
-  ccr: 'Claude Console Relay',
   openai: 'OpenAI',
   'openai-responses': 'OpenAI Responses',
-  gemini: 'Gemini',
-  'gemini-api': 'Gemini API',
-  droid: 'Droid',
-  grok: 'Grok',
-  bedrock: 'AWS Bedrock',
   unknown: '未知渠道'
 }
 
@@ -123,16 +111,8 @@ const resolveAccountByPlatform = async (accountId, platform) => {
   const serviceMap = {
     claude: claudeAccountService,
     'claude-console': claudeConsoleAccountService,
-    gemini: geminiAccountService,
-    'gemini-api': geminiApiAccountService,
     openai: openaiAccountService,
-    'openai-responses': openaiResponsesAccountService,
-    droid: droidAccountService,
-    grok: {
-      getAccount: (id) => grokAccountService.getAccount(id, { includeSecrets: false })
-    },
-    ccr: ccrAccountService,
-    bedrock: bedrockAccountService
+    'openai-responses': openaiResponsesAccountService
   }
 
   if (platform && serviceMap[platform]) {
@@ -249,17 +229,7 @@ router.get('/accounts/:accountId/usage-history', authenticateAdmin, async (req, 
     const { accountId } = req.params
     const { platform = 'claude', days = 30 } = req.query
 
-    const allowedPlatforms = [
-      'claude',
-      'claude-console',
-      'openai',
-      'openai-responses',
-      'gemini',
-      'gemini-api',
-      'droid',
-      'grok',
-      'bedrock'
-    ]
+    const allowedPlatforms = ['claude', 'claude-console', 'openai', 'openai-responses']
     if (!allowedPlatforms.includes(platform)) {
       return res.status(400).json({
         success: false,
@@ -269,23 +239,14 @@ router.get('/accounts/:accountId/usage-history', authenticateAdmin, async (req, 
 
     const accountTypeMap = {
       openai: 'openai',
-      'openai-responses': 'openai-responses',
-      'gemini-api': 'gemini-api',
-      droid: 'droid',
-      grok: 'grok',
-      bedrock: 'bedrock'
+      'openai-responses': 'openai-responses'
     }
 
     const fallbackModelMap = {
       claude: 'claude-3-5-sonnet-20241022',
       'claude-console': 'claude-3-5-sonnet-20241022',
       openai: 'gpt-4o-mini-2024-07-18',
-      'openai-responses': 'gpt-4o-mini-2024-07-18',
-      gemini: 'gemini-1.5-flash',
-      'gemini-api': 'gemini-2.0-flash',
-      droid: 'unknown',
-      grok: 'grok-4.6',
-      bedrock: 'us.anthropic.claude-3-5-sonnet-20241022-v2:0'
+      'openai-responses': 'gpt-4o-mini-2024-07-18'
     }
 
     // 获取账户信息以获取创建时间
@@ -306,24 +267,6 @@ router.get('/accounts/:accountId/usage-history', authenticateAdmin, async (req, 
         case 'openai-responses':
           accountData = await openaiResponsesAccountService.getAccount(accountId)
           break
-        case 'gemini':
-          accountData = await geminiAccountService.getAccount(accountId)
-          break
-        case 'gemini-api': {
-          accountData = await geminiApiAccountService.getAccount(accountId)
-          break
-        }
-        case 'droid':
-          accountData = await droidAccountService.getAccount(accountId)
-          break
-        case 'grok':
-          accountData = await grokAccountService.getAccount(accountId, { includeSecrets: false })
-          break
-        case 'bedrock': {
-          const result = await bedrockAccountService.getAccount(accountId)
-          accountData = result?.success ? result.data : null
-          break
-        }
       }
 
       if (accountData && accountData.createdAt) {
@@ -1248,7 +1191,7 @@ router.get('/account-usage-trend', authenticateAdmin, async (req, res) => {
   try {
     const { granularity = 'day', group = 'claude', days = 7, startDate, endDate } = req.query
 
-    const allowedGroups = ['claude', 'openai', 'gemini', 'droid', 'grok', 'bedrock']
+    const allowedGroups = ['claude', 'openai']
     if (!allowedGroups.includes(group)) {
       return res.status(400).json({
         success: false,
@@ -1258,11 +1201,7 @@ router.get('/account-usage-trend', authenticateAdmin, async (req, res) => {
 
     const groupLabels = {
       claude: 'Claude账户',
-      openai: 'OpenAI账户',
-      gemini: 'Gemini账户',
-      droid: 'Droid账户',
-      grok: 'Grok账户',
-      bedrock: 'Bedrock账户'
+      openai: 'OpenAI账户'
     }
 
     // 拉取各平台账号列表
@@ -1319,66 +1258,6 @@ router.get('/account-usage-trend', authenticateAdmin, async (req, res) => {
           }
         })
       ]
-    } else if (group === 'gemini') {
-      const [geminiAccounts, geminiApiAccounts] = await Promise.all([
-        geminiAccountService.getAllAccounts(),
-        geminiApiAccountService.getAllAccounts(true)
-      ])
-
-      accounts = [
-        ...geminiAccounts.map((account) => {
-          const id = String(account.id || '')
-          const shortId = id ? id.slice(0, 8) : '未知'
-          return {
-            id,
-            name: account.name || account.email || `Gemini账号 ${shortId}`,
-            platform: 'gemini'
-          }
-        }),
-        ...geminiApiAccounts.map((account) => {
-          const id = String(account.id || '')
-          const shortId = id ? id.slice(0, 8) : '未知'
-          return {
-            id,
-            name: account.name || `Gemini-API账号 ${shortId}`,
-            platform: 'gemini-api'
-          }
-        })
-      ]
-    } else if (group === 'droid') {
-      const droidAccounts = await droidAccountService.getAllAccounts()
-      accounts = droidAccounts.map((account) => {
-        const id = String(account.id || '')
-        const shortId = id ? id.slice(0, 8) : '未知'
-        return {
-          id,
-          name: account.name || account.ownerEmail || account.ownerName || `Droid账号 ${shortId}`,
-          platform: 'droid'
-        }
-      })
-    } else if (group === 'grok') {
-      const grokAccounts = await grokAccountService.getAllAccounts(true)
-      accounts = grokAccounts.map((account) => {
-        const id = String(account.id || '')
-        const shortId = id ? id.slice(0, 8) : '未知'
-        return {
-          id,
-          name: account.name || account.email || `Grok账号 ${shortId}`,
-          platform: 'grok'
-        }
-      })
-    } else if (group === 'bedrock') {
-      const result = await bedrockAccountService.getAllAccounts()
-      const bedrockAccounts = result?.success ? result.data : []
-      accounts = bedrockAccounts.map((account) => {
-        const id = String(account.id || '')
-        const shortId = id ? id.slice(0, 8) : '未知'
-        return {
-          id,
-          name: account.name || `Bedrock账号 ${shortId}`,
-          platform: 'bedrock'
-        }
-      })
     }
 
     if (!accounts || accounts.length === 0) {
@@ -1405,8 +1284,7 @@ router.get('/account-usage-trend', authenticateAdmin, async (req, res) => {
 
     const fallbackModelByGroup = {
       claude: 'claude-3-5-sonnet-20241022',
-      openai: 'gpt-4o-mini-2024-07-18',
-      gemini: 'gemini-1.5-flash'
+      openai: 'gpt-4o-mini-2024-07-18'
     }
     const fallbackModel = fallbackModelByGroup[group] || 'unknown'
 
@@ -2748,13 +2626,8 @@ router.get('/api-keys/:keyId/usage-records', authenticateAdmin, async (req, res)
     const accountServices = [
       { type: 'claude', getter: (id) => claudeAccountService.getAccount(id) },
       { type: 'claude-console', getter: (id) => claudeConsoleAccountService.getAccount(id) },
-      { type: 'ccr', getter: (id) => ccrAccountService.getAccount(id) },
       { type: 'openai', getter: (id) => openaiAccountService.getAccount(id) },
-      { type: 'openai-responses', getter: (id) => openaiResponsesAccountService.getAccount(id) },
-      { type: 'gemini', getter: (id) => geminiAccountService.getAccount(id) },
-      { type: 'gemini-api', getter: (id) => geminiApiAccountService.getAccount(id) },
-      { type: 'droid', getter: (id) => droidAccountService.getAccount(id) },
-      { type: 'grok', getter: (id) => grokAccountService.getAccount(id, { includeSecrets: false }) }
+      { type: 'openai-responses', getter: (id) => openaiResponsesAccountService.getAccount(id) }
     ]
 
     const accountCache = new Map()

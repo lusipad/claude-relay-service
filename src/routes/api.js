@@ -1,14 +1,11 @@
 const express = require('express')
 const claudeRelayService = require('../services/relay/claudeRelayService')
 const claudeConsoleRelayService = require('../services/relay/claudeConsoleRelayService')
-const bedrockRelayService = require('../services/relay/bedrockRelayService')
-const ccrRelayService = require('../services/relay/ccrRelayService')
-const bedrockAccountService = require('../services/account/bedrockAccountService')
 const unifiedClaudeScheduler = require('../services/scheduler/unifiedClaudeScheduler')
 const apiKeyService = require('../services/apiKeyService')
 const { authenticateApiKey } = require('../middleware/auth')
 const logger = require('../utils/logger')
-const { getEffectiveModel, parseVendorPrefixedModel } = require('../utils/modelHelper')
+const modelService = require('../services/modelService')
 const sessionHelper = require('../utils/sessionHelper')
 const { updateRateLimitCounters } = require('../utils/rateLimitHelper')
 const claudeRelayConfigService = require('../services/claudeRelayConfigService')
@@ -22,10 +19,6 @@ const {
 const { sanitizeUpstreamError } = require('../utils/errorSanitizer')
 const { dumpAnthropicMessagesRequest } = require('../utils/anthropicRequestDump')
 const { createRequestDetailMeta } = require('../utils/requestDetailHelper')
-const {
-  handleAnthropicMessagesToGemini,
-  handleAnthropicCountTokensToGemini
-} = require('../services/anthropicGeminiBridgeService')
 const router = express.Router()
 
 function queueRateLimitUpdate(
@@ -133,25 +126,122 @@ function isOldSession(body) {
   return false
 }
 
+function checkClaudeRequest(req, res) {
+  if (!apiKeyService.hasPermission(req.apiKey?.permissions, 'claude')) {
+    res
+      .status(403)
+      .json({ error: { type: 'permission_error', message: '此 API Key 无权访问 Claude 服务' } })
+    return false
+  }
+  if (modelService.detectBackendFromModel(req.body?.model) !== 'claude') {
+    res.status(400).json({
+      error: {
+        type: 'invalid_request_error',
+        code: 'unsupported_model',
+        message: 'A Claude model is required'
+      }
+    })
+    return false
+  }
+  if (modelService.isRestricted(req.apiKey, req.body.model)) {
+    res.status(403).json({ error: { type: 'forbidden', message: '暂无该模型访问权限' } })
+    return false
+  }
+  return true
+}
+
+function checkClaudeAccount(accountType) {
+  if (accountType !== 'claude-official' && accountType !== 'claude-console') {
+    throw Object.assign(new Error('Unsupported Claude account type'), {
+      code: 'CLAUDE_DEDICATED_UNAVAILABLE'
+    })
+  }
+}
+
+// 普通消息不需要为预热开关再次查询并解密账户。
+async function shouldInterceptWarmup(body, accountId, accountType) {
+  if (!isWarmupRequest(body)) {
+    return false
+  }
+  const service =
+    accountType === 'claude-official' ? claudeAccountService : claudeConsoleAccountService
+  const account = await service.getAccount(accountId)
+  return account?.interceptWarmup === 'true'
+}
+
+// 两种账户共用同一套缓存计费。流式回调不阻塞上游，非流式仍在返回前完成计费。
+async function recordClaudeUsage(req, res, usage, model, accountId, accountType) {
+  if (usage?.input_tokens === undefined || usage.output_tokens === undefined) {
+    logger.warn('Incomplete Claude usage data, skipping accounting')
+    return
+  }
+  const inputTokens = usage.input_tokens || 0
+  const outputTokens = usage.output_tokens || 0
+  const cacheReadTokens = usage.cache_read_input_tokens || 0
+  const shortCache = usage.cache_creation?.ephemeral_5m_input_tokens || 0
+  const longCache = usage.cache_creation?.ephemeral_1h_input_tokens || 0
+  const cacheCreateTokens =
+    usage.cache_creation && typeof usage.cache_creation === 'object'
+      ? shortCache + longCache
+      : usage.cache_creation_input_tokens || 0
+  const usageObject = {
+    input_tokens: inputTokens,
+    output_tokens: outputTokens,
+    cache_creation_input_tokens: cacheCreateTokens,
+    cache_read_input_tokens: cacheReadTokens
+  }
+  if (shortCache > 0 || longCache > 0) {
+    usageObject.cache_creation = {
+      ephemeral_5m_input_tokens: shortCache,
+      ephemeral_1h_input_tokens: longCache
+    }
+  }
+  const beta =
+    req.headers['anthropic-beta'] || req.headers['Anthropic-Beta'] || req.headers['ANTHROPIC-BETA']
+  if (beta) {
+    usageObject.request_anthropic_beta = beta
+  }
+  if (typeof req.body.speed === 'string' && req.body.speed.trim()) {
+    usageObject.request_speed = req.body.speed.trim().toLowerCase()
+  }
+  if (typeof usage.speed === 'string' && usage.speed.trim()) {
+    usageObject.speed = usage.speed.trim().toLowerCase()
+  }
+  const stream = req.body.stream === true
+  const { id } = req.apiKey
+  const { rateLimitInfo } = req
+  let costs = null
+  try {
+    costs = await apiKeyService.recordUsageWithDetails(
+      id,
+      usageObject,
+      model,
+      accountId,
+      accountType,
+      createRequestDetailMeta(req, { requestBody: req.body, stream, statusCode: res.statusCode })
+    )
+  } catch (error) {
+    // 即使统计写入失败，仍使用原有限流计算更新计数。
+    logger.error('Failed to record Claude usage:', error)
+  }
+  await queueRateLimitUpdate(
+    rateLimitInfo,
+    { inputTokens, outputTokens, cacheCreateTokens, cacheReadTokens },
+    model,
+    stream ? 'claude-stream' : 'claude-non-stream',
+    id,
+    accountType,
+    costs
+  )
+}
+
 // 🔧 共享的消息处理函数
 async function handleMessagesRequest(req, res) {
   try {
     const startTime = Date.now()
 
-    const forcedVendor = req._anthropicVendor || null
-    const requiredService =
-      forcedVendor === 'gemini-cli' || forcedVendor === 'antigravity' ? 'gemini' : 'claude'
-
-    if (!apiKeyService.hasPermission(req.apiKey?.permissions, requiredService)) {
-      return res.status(403).json({
-        error: {
-          type: 'permission_error',
-          message:
-            requiredService === 'gemini'
-              ? '此 API Key 无权访问 Gemini 服务'
-              : '此 API Key 无权访问 Claude 服务'
-        }
-      })
+    if (!checkClaudeRequest(req, res)) {
+      return
     }
 
     // 🔄 并发满额重试标志：最多重试一次（使用req对象存储状态）
@@ -181,78 +271,147 @@ async function handleMessagesRequest(req, res) {
       })
     }
 
-    // 模型限制（黑名单）校验：统一在此处处理（去除供应商前缀）
-    if (
-      req.apiKey.enableModelRestriction &&
-      Array.isArray(req.apiKey.restrictedModels) &&
-      req.apiKey.restrictedModels.length > 0
-    ) {
-      const effectiveModel = getEffectiveModel(req.body.model || '')
-      if (req.apiKey.restrictedModels.includes(effectiveModel)) {
-        return res.status(403).json({
-          error: {
-            type: 'forbidden',
-            message: '暂无该模型访问权限'
-          }
-        })
-      }
-    }
-
     logger.api('📥 /v1/messages request received', {
       model: req.body.model || null,
-      forcedVendor,
       stream: req.body.stream === true
     })
 
     dumpAnthropicMessagesRequest(req, {
       route: '/v1/messages',
-      forcedVendor,
       model: req.body?.model || null,
       stream: req.body?.stream === true
     })
 
-    // /v1/messages 的扩展：按路径强制分流到 Gemini OAuth 账户（避免 model 前缀混乱）
-    if (forcedVendor === 'gemini-cli' || forcedVendor === 'antigravity') {
-      const baseModel = (req.body.model || '').trim()
-      return await handleAnthropicMessagesToGemini(req, res, { vendor: forcedVendor, baseModel })
-    }
-
     // 检查是否为流式请求
     const isStream = req.body.stream === true
-
-    // 临时修复新版本客户端，删除context_management字段，避免报错
-    // if (req.body.context_management) {
-    //   delete req.body.context_management
-    // }
-
-    // 遍历tools数组，删除input_examples字段
-    // if (req.body.tools && Array.isArray(req.body.tools)) {
-    //   req.body.tools.forEach((tool) => {
-    //     if (tool && typeof tool === 'object' && tool.input_examples) {
-    //       delete tool.input_examples
-    //     }
-    //   })
-    // }
 
     logger.api(
       `🚀 Processing ${isStream ? 'stream' : 'non-stream'} request for key: ${req.apiKey.name}`
     )
 
-    if (isStream) {
-      // 🔍 检查客户端连接是否仍然有效（可能在并发排队等待期间断开）
-      if (res.destroyed || res.socket?.destroyed || res.writableEnded) {
-        logger.warn(
-          `⚠️ Client disconnected before stream response could start for key: ${req.apiKey?.name || 'unknown'}`
-        )
-        return undefined
-      }
+    if (res.destroyed || res.socket?.destroyed || res.writableEnded) {
+      return
+    }
 
-      // 流式响应 - 只使用官方真实usage数据
-      res.setHeader('Content-Type', 'text/event-stream')
-      res.setHeader('Cache-Control', 'no-cache')
-      res.setHeader('Connection', 'keep-alive')
-      res.setHeader('Access-Control-Allow-Origin', '*')
-      res.setHeader('X-Accel-Buffering', 'no') // 禁用 Nginx 缓冲
+    // 生成会话哈希用于sticky会话
+    const sessionHash = sessionHelper.generateSessionHash(req.body)
+
+    // 🔒 全局会话绑定验证
+    let forcedAccount = null
+    let needSessionBinding = false
+    let originalSessionIdForBinding = null
+
+    try {
+      const globalBindingEnabled = await claudeRelayConfigService.isGlobalSessionBindingEnabled()
+
+      if (globalBindingEnabled) {
+        const originalSessionId = claudeRelayConfigService.extractOriginalSessionId(req.body)
+
+        if (originalSessionId) {
+          const validation = await claudeRelayConfigService.validateNewSession(
+            req.body,
+            originalSessionId
+          )
+
+          if (!validation.valid) {
+            logger.api(
+              `❌ Session binding validation failed: ${validation.code} for session ${originalSessionId}`
+            )
+            return res.status(403).json({
+              error: {
+                type: 'session_binding_error',
+                message: validation.error
+              }
+            })
+          }
+
+          // 如果已有绑定，使用绑定的账户
+          if (validation.binding) {
+            forcedAccount = validation.binding
+            logger.api(
+              `🔗 Using bound account for session ${originalSessionId}: ${forcedAccount.accountId}`
+            )
+          }
+
+          // 标记需要在调度成功后建立绑定
+          if (validation.isNewSession) {
+            needSessionBinding = true
+            originalSessionIdForBinding = originalSessionId
+            logger.api(`📝 New session detected, will create binding: ${originalSessionId}`)
+          }
+        }
+      }
+    } catch (error) {
+      logger.error('❌ Error in global session binding check:', error)
+      // 配置服务出错时不阻断请求
+    }
+
+    // 使用统一调度选择账号（传递请求的模型）
+    const requestedModel = req.body.model
+    let accountId
+    let accountType
+    try {
+      const selection = await unifiedClaudeScheduler.selectAccountForApiKey(
+        req.apiKey,
+        sessionHash,
+        requestedModel,
+        forcedAccount
+      )
+      ;({ accountId, accountType } = selection)
+    } catch (error) {
+      // 处理会话绑定账户不可用的错误
+      if (error.code === 'SESSION_BINDING_ACCOUNT_UNAVAILABLE') {
+        const errorMessage = await claudeRelayConfigService.getSessionBindingErrorMessage()
+        return res.status(403).json({
+          error: {
+            type: 'session_binding_error',
+            message: errorMessage
+          }
+        })
+      }
+      if (error.code === 'CLAUDE_DEDICATED_RATE_LIMITED') {
+        const limitMessage = claudeRelayService._buildStandardRateLimitMessage(error.rateLimitEndAt)
+        return res.status(403).json({ error: 'upstream_rate_limited', message: limitMessage })
+      }
+      throw error
+    }
+
+    checkClaudeAccount(accountType)
+    // 🔗 在成功调度后建立会话绑定（仅 claude-official 类型）
+    // claude-official 只接受：1) 新会话 2) 已绑定的会话
+    if (
+      needSessionBinding &&
+      originalSessionIdForBinding &&
+      accountId &&
+      accountType === 'claude-official'
+    ) {
+      // 🆕 允许新 session ID 创建绑定（支持 Claude Code /clear 等场景）
+      // 信任客户端的 session ID 作为新会话的标识，不再检查请求内容
+      logger.info(
+        `🔗 Creating new session binding: sessionId=${originalSessionIdForBinding}, ` +
+          `messages.length=${req.body?.messages?.length}, tools.length=${req.body?.tools?.length || 0}, ` +
+          `accountId=${accountId}, accountType=${accountType}`
+      )
+
+      // 创建绑定
+      try {
+        await claudeRelayConfigService.setOriginalSessionBinding(
+          originalSessionIdForBinding,
+          accountId,
+          accountType
+        )
+      } catch (bindingError) {
+        logger.warn(`⚠️ Failed to create session binding:`, bindingError)
+      }
+    }
+
+    const preselectedAccount = { accountId, accountType, sessionHash }
+    const interceptWarmup = await shouldInterceptWarmup(req.body, accountId, accountType)
+    if (res.destroyed || res.socket?.destroyed || res.writableEnded) {
+      return
+    }
+
+    if (isStream) {
       // ⚠️ 检查 headers 是否已发送（可能在排队心跳时已设置）
       if (!res.headersSent) {
         res.setHeader('Content-Type', 'text/event-stream')
@@ -281,935 +440,57 @@ async function handleMessagesRequest(req, res) {
         res.socket.setNoDelay(true)
       }
 
-      // 流式响应不需要额外处理，中间件已经设置了监听器
-
-      let usageDataCaptured = false
-
-      // 生成会话哈希用于sticky会话
-      const sessionHash = sessionHelper.generateSessionHash(req.body)
-
-      // 🔒 全局会话绑定验证
-      let forcedAccount = null
-      let needSessionBinding = false
-      let originalSessionIdForBinding = null
-
-      try {
-        const globalBindingEnabled = await claudeRelayConfigService.isGlobalSessionBindingEnabled()
-
-        if (globalBindingEnabled) {
-          const originalSessionId = claudeRelayConfigService.extractOriginalSessionId(req.body)
-
-          if (originalSessionId) {
-            const validation = await claudeRelayConfigService.validateNewSession(
-              req.body,
-              originalSessionId
-            )
-
-            if (!validation.valid) {
-              logger.api(
-                `❌ Session binding validation failed: ${validation.code} for session ${originalSessionId}`
-              )
-              return res.status(403).json({
-                error: {
-                  type: 'session_binding_error',
-                  message: validation.error
-                }
-              })
-            }
-
-            // 如果已有绑定，使用绑定的账户
-            if (validation.binding) {
-              forcedAccount = validation.binding
-              logger.api(
-                `🔗 Using bound account for session ${originalSessionId}: ${forcedAccount.accountId}`
-              )
-            }
-
-            // 标记需要在调度成功后建立绑定
-            if (validation.isNewSession) {
-              needSessionBinding = true
-              originalSessionIdForBinding = originalSessionId
-              logger.api(`📝 New session detected, will create binding: ${originalSessionId}`)
-            }
-          }
-        }
-      } catch (error) {
-        logger.error('❌ Error in global session binding check:', error)
-        // 配置服务出错时不阻断请求
+      if (interceptWarmup) {
+        return sendMockWarmupStream(res, requestedModel)
       }
 
-      // 使用统一调度选择账号（传递请求的模型）
-      const requestedModel = req.body.model
-      let accountId
-      let accountType
-      try {
-        const selection = await unifiedClaudeScheduler.selectAccountForApiKey(
-          req.apiKey,
-          sessionHash,
-          requestedModel,
-          forcedAccount
-        )
-        ;({ accountId, accountType } = selection)
-      } catch (error) {
-        // 处理会话绑定账户不可用的错误
-        if (error.code === 'SESSION_BINDING_ACCOUNT_UNAVAILABLE') {
-          const errorMessage = await claudeRelayConfigService.getSessionBindingErrorMessage()
-          return res.status(403).json({
-            error: {
-              type: 'session_binding_error',
-              message: errorMessage
-            }
-          })
-        }
-        if (error.code === 'CLAUDE_DEDICATED_RATE_LIMITED') {
-          const limitMessage = claudeRelayService._buildStandardRateLimitMessage(
-            error.rateLimitEndAt
-          )
-          res.status(403)
-          res.setHeader('Content-Type', 'application/json')
-          res.end(
-            JSON.stringify({
-              error: 'upstream_rate_limited',
-              message: limitMessage
-            })
-          )
-          return
-        }
-        throw error
+      const usageCallback = (usage) => {
+        recordClaudeUsage(
+          req,
+          res,
+          usage,
+          usage?.model || requestedModel,
+          usage?.accountId || accountId,
+          accountType
+        ).catch((error) => logger.error('Failed to process Claude stream usage:', error))
       }
-
-      // 🔗 在成功调度后建立会话绑定（仅 claude-official 类型）
-      // claude-official 只接受：1) 新会话 2) 已绑定的会话
-      if (
-        needSessionBinding &&
-        originalSessionIdForBinding &&
-        accountId &&
-        accountType === 'claude-official'
-      ) {
-        // 🆕 允许新 session ID 创建绑定（支持 Claude Code /clear 等场景）
-        // 信任客户端的 session ID 作为新会话的标识，不再检查请求内容
-        logger.info(
-          `🔗 Creating new session binding: sessionId=${originalSessionIdForBinding}, ` +
-            `messages.length=${req.body?.messages?.length}, tools.length=${req.body?.tools?.length || 0}, ` +
-            `accountId=${accountId}, accountType=${accountType}`
-        )
-
-        // 创建绑定
-        try {
-          await claudeRelayConfigService.setOriginalSessionBinding(
-            originalSessionIdForBinding,
-            accountId,
-            accountType
-          )
-        } catch (bindingError) {
-          logger.warn(`⚠️ Failed to create session binding:`, bindingError)
-        }
-      }
-
-      // 🔥 预热请求拦截检查（在转发之前）
-      if (accountType === 'claude-official' || accountType === 'claude-console') {
-        const account =
-          accountType === 'claude-official'
-            ? await claudeAccountService.getAccount(accountId)
-            : await claudeConsoleAccountService.getAccount(accountId)
-
-        if (account?.interceptWarmup === 'true' && isWarmupRequest(req.body)) {
-          logger.api(`🔥 Warmup request intercepted for account: ${account.name} (${accountId})`)
-          if (isStream) {
-            return sendMockWarmupStream(res, req.body.model)
-          } else {
-            return res.json(buildMockWarmupResponse(req.body.model))
-          }
-        }
-      }
-
-      // 根据账号类型选择对应的转发服务并调用
       if (accountType === 'claude-official') {
-        // 官方Claude账号使用原有的转发服务（会自己选择账号）
-        // 🧹 内存优化：提取需要的值，避免闭包捕获整个 req 对象
-        const _apiKeyId = req.apiKey.id
-        const _rateLimitInfo = req.rateLimitInfo
-        const _requestBody = req.body // 传递后清除引用
-        const _apiKey = req.apiKey
-        const _headers = req.headers
-
         await claudeRelayService.relayStreamRequestWithUsageCapture(
-          _requestBody,
-          _apiKey,
-          res,
-          _headers,
-          (usageData) => {
-            // 回调函数：当检测到完整usage数据时记录真实token使用量
-            logger.info(
-              '🎯 Usage callback triggered with complete data:',
-              JSON.stringify(usageData, null, 2)
-            )
-
-            if (
-              usageData &&
-              usageData.input_tokens !== undefined &&
-              usageData.output_tokens !== undefined
-            ) {
-              const inputTokens = usageData.input_tokens || 0
-              const outputTokens = usageData.output_tokens || 0
-              // 兼容处理：如果有详细的 cache_creation 对象，使用它；否则使用总的 cache_creation_input_tokens
-              let cacheCreateTokens = usageData.cache_creation_input_tokens || 0
-              let ephemeral5mTokens = 0
-              let ephemeral1hTokens = 0
-
-              if (usageData.cache_creation && typeof usageData.cache_creation === 'object') {
-                ephemeral5mTokens = usageData.cache_creation.ephemeral_5m_input_tokens || 0
-                ephemeral1hTokens = usageData.cache_creation.ephemeral_1h_input_tokens || 0
-                // 总的缓存创建 tokens 是两者之和
-                cacheCreateTokens = ephemeral5mTokens + ephemeral1hTokens
-              }
-
-              const cacheReadTokens = usageData.cache_read_input_tokens || 0
-              const model = usageData.model || 'unknown'
-
-              // 记录真实的token使用量（包含模型信息和所有4种token以及账户ID）
-              const { accountId: usageAccountId } = usageData
-
-              // 构建 usage 对象以传递给 recordUsage
-              const usageObject = {
-                input_tokens: inputTokens,
-                output_tokens: outputTokens,
-                cache_creation_input_tokens: cacheCreateTokens,
-                cache_read_input_tokens: cacheReadTokens
-              }
-              const requestBetaHeader =
-                _headers['anthropic-beta'] ||
-                _headers['Anthropic-Beta'] ||
-                _headers['ANTHROPIC-BETA']
-              if (requestBetaHeader) {
-                usageObject.request_anthropic_beta = requestBetaHeader
-              }
-              if (typeof _requestBody?.speed === 'string' && _requestBody.speed.trim()) {
-                usageObject.request_speed = _requestBody.speed.trim().toLowerCase()
-              }
-              if (typeof usageData.speed === 'string' && usageData.speed.trim()) {
-                usageObject.speed = usageData.speed.trim().toLowerCase()
-              }
-
-              // 如果有详细的缓存创建数据，添加到 usage 对象中
-              if (ephemeral5mTokens > 0 || ephemeral1hTokens > 0) {
-                usageObject.cache_creation = {
-                  ephemeral_5m_input_tokens: ephemeral5mTokens,
-                  ephemeral_1h_input_tokens: ephemeral1hTokens
-                }
-              }
-
-              apiKeyService
-                .recordUsageWithDetails(
-                  _apiKeyId,
-                  usageObject,
-                  model,
-                  usageAccountId,
-                  accountType,
-                  createRequestDetailMeta(req, {
-                    requestBody: _requestBody,
-                    stream: true,
-                    statusCode: res.statusCode
-                  })
-                )
-                .then((costs) => {
-                  queueRateLimitUpdate(
-                    _rateLimitInfo,
-                    {
-                      inputTokens,
-                      outputTokens,
-                      cacheCreateTokens,
-                      cacheReadTokens
-                    },
-                    model,
-                    'claude-stream',
-                    _apiKeyId,
-                    accountType,
-                    costs
-                  )
-                })
-                .catch((error) => {
-                  logger.error('❌ Failed to record stream usage:', error)
-                  // Fallback: 仍然更新限流计数（使用 legacy 计算）
-                  queueRateLimitUpdate(
-                    _rateLimitInfo,
-                    {
-                      inputTokens,
-                      outputTokens,
-                      cacheCreateTokens,
-                      cacheReadTokens
-                    },
-                    model,
-                    'claude-stream',
-                    _apiKeyId,
-                    accountType
-                  )
-                })
-
-              usageDataCaptured = true
-              logger.api(
-                `📊 Stream usage recorded (real) - Model: ${model}, Input: ${inputTokens}, Output: ${outputTokens}, Cache Create: ${cacheCreateTokens}, Cache Read: ${cacheReadTokens}, Total: ${inputTokens + outputTokens + cacheCreateTokens + cacheReadTokens} tokens`
-              )
-            } else {
-              logger.warn(
-                '⚠️ Usage callback triggered but data is incomplete:',
-                JSON.stringify(usageData)
-              )
-            }
-          }
-        )
-      } else if (accountType === 'claude-console') {
-        // Claude Console账号使用Console转发服务（需要传递accountId）
-        // 🧹 内存优化：提取需要的值
-        const _apiKeyIdConsole = req.apiKey.id
-        const _rateLimitInfoConsole = req.rateLimitInfo
-        const _requestBodyConsole = req.body
-        const _apiKeyConsole = req.apiKey
-        const _headersConsole = req.headers
-
-        await claudeConsoleRelayService.relayStreamRequestWithUsageCapture(
-          _requestBodyConsole,
-          _apiKeyConsole,
-          res,
-          _headersConsole,
-          (usageData) => {
-            // 回调函数：当检测到完整usage数据时记录真实token使用量
-            logger.info(
-              '🎯 Usage callback triggered with complete data:',
-              JSON.stringify(usageData, null, 2)
-            )
-
-            if (
-              usageData &&
-              usageData.input_tokens !== undefined &&
-              usageData.output_tokens !== undefined
-            ) {
-              const inputTokens = usageData.input_tokens || 0
-              const outputTokens = usageData.output_tokens || 0
-              // 兼容处理：如果有详细的 cache_creation 对象，使用它；否则使用总的 cache_creation_input_tokens
-              let cacheCreateTokens = usageData.cache_creation_input_tokens || 0
-              let ephemeral5mTokens = 0
-              let ephemeral1hTokens = 0
-
-              if (usageData.cache_creation && typeof usageData.cache_creation === 'object') {
-                ephemeral5mTokens = usageData.cache_creation.ephemeral_5m_input_tokens || 0
-                ephemeral1hTokens = usageData.cache_creation.ephemeral_1h_input_tokens || 0
-                // 总的缓存创建 tokens 是两者之和
-                cacheCreateTokens = ephemeral5mTokens + ephemeral1hTokens
-              }
-
-              const cacheReadTokens = usageData.cache_read_input_tokens || 0
-              const model = usageData.model || 'unknown'
-
-              // 记录真实的token使用量（包含模型信息和所有4种token以及账户ID）
-              const usageAccountId = usageData.accountId
-
-              // 构建 usage 对象以传递给 recordUsage
-              const usageObject = {
-                input_tokens: inputTokens,
-                output_tokens: outputTokens,
-                cache_creation_input_tokens: cacheCreateTokens,
-                cache_read_input_tokens: cacheReadTokens
-              }
-              const requestBetaHeader =
-                _headersConsole['anthropic-beta'] ||
-                _headersConsole['Anthropic-Beta'] ||
-                _headersConsole['ANTHROPIC-BETA']
-              if (requestBetaHeader) {
-                usageObject.request_anthropic_beta = requestBetaHeader
-              }
-              if (
-                typeof _requestBodyConsole?.speed === 'string' &&
-                _requestBodyConsole.speed.trim()
-              ) {
-                usageObject.request_speed = _requestBodyConsole.speed.trim().toLowerCase()
-              }
-              if (typeof usageData.speed === 'string' && usageData.speed.trim()) {
-                usageObject.speed = usageData.speed.trim().toLowerCase()
-              }
-
-              // 如果有详细的缓存创建数据，添加到 usage 对象中
-              if (ephemeral5mTokens > 0 || ephemeral1hTokens > 0) {
-                usageObject.cache_creation = {
-                  ephemeral_5m_input_tokens: ephemeral5mTokens,
-                  ephemeral_1h_input_tokens: ephemeral1hTokens
-                }
-              }
-
-              apiKeyService
-                .recordUsageWithDetails(
-                  _apiKeyIdConsole,
-                  usageObject,
-                  model,
-                  usageAccountId,
-                  'claude-console',
-                  createRequestDetailMeta(req, {
-                    requestBody: _requestBodyConsole,
-                    stream: true,
-                    statusCode: res.statusCode
-                  })
-                )
-                .then((costs) => {
-                  queueRateLimitUpdate(
-                    _rateLimitInfoConsole,
-                    {
-                      inputTokens,
-                      outputTokens,
-                      cacheCreateTokens,
-                      cacheReadTokens
-                    },
-                    model,
-                    'claude-console-stream',
-                    _apiKeyIdConsole,
-                    accountType,
-                    costs
-                  )
-                })
-                .catch((error) => {
-                  logger.error('❌ Failed to record stream usage:', error)
-                  queueRateLimitUpdate(
-                    _rateLimitInfoConsole,
-                    {
-                      inputTokens,
-                      outputTokens,
-                      cacheCreateTokens,
-                      cacheReadTokens
-                    },
-                    model,
-                    'claude-console-stream',
-                    _apiKeyIdConsole,
-                    accountType
-                  )
-                })
-
-              usageDataCaptured = true
-              logger.api(
-                `📊 Stream usage recorded (real) - Model: ${model}, Input: ${inputTokens}, Output: ${outputTokens}, Cache Create: ${cacheCreateTokens}, Cache Read: ${cacheReadTokens}, Total: ${inputTokens + outputTokens + cacheCreateTokens + cacheReadTokens} tokens`
-              )
-            } else {
-              logger.warn(
-                '⚠️ Usage callback triggered but data is incomplete:',
-                JSON.stringify(usageData)
-              )
-            }
-          },
-          accountId
-        )
-      } else if (accountType === 'bedrock') {
-        // Bedrock账号使用Bedrock转发服务
-        // 🧹 内存优化：提取需要的值
-        const _apiKeyIdBedrock = req.apiKey.id
-        const _rateLimitInfoBedrock = req.rateLimitInfo
-        const _requestBodyBedrock = req.body
-
-        try {
-          const bedrockAccountResult = await bedrockAccountService.getAccount(accountId)
-          if (!bedrockAccountResult.success) {
-            throw new Error('Failed to get Bedrock account details')
-          }
-
-          const result = await bedrockRelayService.handleStreamRequest(
-            _requestBodyBedrock,
-            bedrockAccountResult.data,
-            res,
-            req
-          )
-
-          // 记录Bedrock使用统计
-          if (result.usage) {
-            const inputTokens = result.usage.input_tokens || 0
-            const outputTokens = result.usage.output_tokens || 0
-
-            apiKeyService
-              .recordUsage(
-                _apiKeyIdBedrock,
-                inputTokens,
-                outputTokens,
-                0,
-                0,
-                result.model,
-                accountId,
-                'bedrock',
-                null,
-                createRequestDetailMeta(req, {
-                  requestBody: _requestBodyBedrock,
-                  stream: true,
-                  statusCode: res.statusCode
-                })
-              )
-              .then((costs) => {
-                queueRateLimitUpdate(
-                  _rateLimitInfoBedrock,
-                  {
-                    inputTokens,
-                    outputTokens,
-                    cacheCreateTokens: 0,
-                    cacheReadTokens: 0
-                  },
-                  result.model,
-                  'bedrock-stream',
-                  _apiKeyIdBedrock,
-                  'bedrock',
-                  costs
-                )
-              })
-              .catch((error) => {
-                logger.error('❌ Failed to record Bedrock stream usage:', error)
-                queueRateLimitUpdate(
-                  _rateLimitInfoBedrock,
-                  {
-                    inputTokens,
-                    outputTokens,
-                    cacheCreateTokens: 0,
-                    cacheReadTokens: 0
-                  },
-                  result.model,
-                  'bedrock-stream',
-                  _apiKeyIdBedrock,
-                  'bedrock'
-                )
-              })
-
-            usageDataCaptured = true
-            logger.api(
-              `📊 Bedrock stream usage recorded - Model: ${result.model}, Input: ${inputTokens}, Output: ${outputTokens}, Total: ${inputTokens + outputTokens} tokens`
-            )
-          }
-        } catch (error) {
-          logger.error('❌ Bedrock stream request failed:', error)
-          if (!res.headersSent) {
-            const statusCode = error.$metadata?.httpStatusCode || 500
-            return res
-              .status(statusCode)
-              .json({ error: 'Bedrock service error', message: error.message })
-          }
-          // SSE 流已开始但出错：确保连接被关闭，防止客户端 pending
-          if (!res.writableEnded) {
-            res.end()
-          }
-          return undefined
-        }
-      } else if (accountType === 'ccr') {
-        // CCR账号使用CCR转发服务（需要传递accountId）
-        // 🧹 内存优化：提取需要的值
-        const _apiKeyIdCcr = req.apiKey.id
-        const _rateLimitInfoCcr = req.rateLimitInfo
-        const _requestBodyCcr = req.body
-        const _apiKeyCcr = req.apiKey
-        const _headersCcr = req.headers
-
-        await ccrRelayService.relayStreamRequestWithUsageCapture(
-          _requestBodyCcr,
-          _apiKeyCcr,
-          res,
-          _headersCcr,
-          (usageData) => {
-            // 回调函数：当检测到完整usage数据时记录真实token使用量
-            logger.info(
-              '🎯 CCR usage callback triggered with complete data:',
-              JSON.stringify(usageData, null, 2)
-            )
-
-            if (
-              usageData &&
-              usageData.input_tokens !== undefined &&
-              usageData.output_tokens !== undefined
-            ) {
-              const inputTokens = usageData.input_tokens || 0
-              const outputTokens = usageData.output_tokens || 0
-              // 兼容处理：如果有详细的 cache_creation 对象，使用它；否则使用总的 cache_creation_input_tokens
-              let cacheCreateTokens = usageData.cache_creation_input_tokens || 0
-              let ephemeral5mTokens = 0
-              let ephemeral1hTokens = 0
-
-              if (usageData.cache_creation && typeof usageData.cache_creation === 'object') {
-                ephemeral5mTokens = usageData.cache_creation.ephemeral_5m_input_tokens || 0
-                ephemeral1hTokens = usageData.cache_creation.ephemeral_1h_input_tokens || 0
-                // 总的缓存创建 tokens 是两者之和
-                cacheCreateTokens = ephemeral5mTokens + ephemeral1hTokens
-              }
-
-              const cacheReadTokens = usageData.cache_read_input_tokens || 0
-              const model = usageData.model || 'unknown'
-
-              // 记录真实的token使用量（包含模型信息和所有4种token以及账户ID）
-              const usageAccountId = usageData.accountId
-
-              // 构建 usage 对象以传递给 recordUsage
-              const usageObject = {
-                input_tokens: inputTokens,
-                output_tokens: outputTokens,
-                cache_creation_input_tokens: cacheCreateTokens,
-                cache_read_input_tokens: cacheReadTokens
-              }
-              const requestBetaHeader =
-                _headersCcr['anthropic-beta'] ||
-                _headersCcr['Anthropic-Beta'] ||
-                _headersCcr['ANTHROPIC-BETA']
-              if (requestBetaHeader) {
-                usageObject.request_anthropic_beta = requestBetaHeader
-              }
-              if (typeof _requestBodyCcr?.speed === 'string' && _requestBodyCcr.speed.trim()) {
-                usageObject.request_speed = _requestBodyCcr.speed.trim().toLowerCase()
-              }
-              if (typeof usageData.speed === 'string' && usageData.speed.trim()) {
-                usageObject.speed = usageData.speed.trim().toLowerCase()
-              }
-
-              // 如果有详细的缓存创建数据，添加到 usage 对象中
-              if (ephemeral5mTokens > 0 || ephemeral1hTokens > 0) {
-                usageObject.cache_creation = {
-                  ephemeral_5m_input_tokens: ephemeral5mTokens,
-                  ephemeral_1h_input_tokens: ephemeral1hTokens
-                }
-              }
-
-              apiKeyService
-                .recordUsageWithDetails(
-                  _apiKeyIdCcr,
-                  usageObject,
-                  model,
-                  usageAccountId,
-                  'ccr',
-                  createRequestDetailMeta(req, {
-                    requestBody: _requestBodyCcr,
-                    stream: true,
-                    statusCode: res.statusCode
-                  })
-                )
-                .then((costs) => {
-                  queueRateLimitUpdate(
-                    _rateLimitInfoCcr,
-                    {
-                      inputTokens,
-                      outputTokens,
-                      cacheCreateTokens,
-                      cacheReadTokens
-                    },
-                    model,
-                    'ccr-stream',
-                    _apiKeyIdCcr,
-                    'ccr',
-                    costs
-                  )
-                })
-                .catch((error) => {
-                  logger.error('❌ Failed to record CCR stream usage:', error)
-                  queueRateLimitUpdate(
-                    _rateLimitInfoCcr,
-                    {
-                      inputTokens,
-                      outputTokens,
-                      cacheCreateTokens,
-                      cacheReadTokens
-                    },
-                    model,
-                    'ccr-stream',
-                    _apiKeyIdCcr,
-                    'ccr'
-                  )
-                })
-
-              usageDataCaptured = true
-              logger.api(
-                `📊 CCR stream usage recorded (real) - Model: ${model}, Input: ${inputTokens}, Output: ${outputTokens}, Cache Create: ${cacheCreateTokens}, Cache Read: ${cacheReadTokens}, Total: ${inputTokens + outputTokens + cacheCreateTokens + cacheReadTokens} tokens`
-              )
-            } else {
-              logger.warn(
-                '⚠️ CCR usage callback triggered but data is incomplete:',
-                JSON.stringify(usageData)
-              )
-            }
-          },
-          accountId
-        )
-      }
-
-      // 流式请求完成后 - 如果没有捕获到usage数据，记录警告但不进行估算
-      setTimeout(() => {
-        if (!usageDataCaptured) {
-          logger.warn(
-            '⚠️ No usage data captured from SSE stream - no statistics recorded (official data only)'
-          )
-        }
-      }, 1000) // 1秒后检查
-    } else {
-      // 🧹 内存优化：提取需要的值，避免后续回调捕获整个 req
-      const _apiKeyIdNonStream = req.apiKey.id
-      const _apiKeyNameNonStream = req.apiKey.name
-      const _rateLimitInfoNonStream = req.rateLimitInfo
-      const _requestBodyNonStream = req.body
-      const _apiKeyNonStream = req.apiKey
-      const _headersNonStream = req.headers
-
-      // 🔍 检查客户端连接是否仍然有效（可能在并发排队等待期间断开）
-      if (res.destroyed || res.socket?.destroyed || res.writableEnded) {
-        logger.warn(
-          `⚠️ Client disconnected before non-stream request could start for key: ${_apiKeyNameNonStream || 'unknown'}`
-        )
-        return undefined
-      }
-
-      // 非流式响应 - 只使用官方真实usage数据
-      logger.info('📄 Starting non-streaming request', {
-        apiKeyId: _apiKeyIdNonStream,
-        apiKeyName: _apiKeyNameNonStream
-      })
-
-      // 📊 监听 socket 事件以追踪连接状态变化
-      const nonStreamSocket = res.socket
-      let _clientClosedConnection = false
-      let _socketCloseTime = null
-
-      if (nonStreamSocket) {
-        const onSocketEnd = () => {
-          _clientClosedConnection = true
-          _socketCloseTime = Date.now()
-          logger.warn(
-            `⚠️ [NON-STREAM] Socket 'end' event - client sent FIN | key: ${req.apiKey?.name}, ` +
-              `requestId: ${req.requestId}, elapsed: ${Date.now() - startTime}ms`
-          )
-        }
-        const onSocketClose = () => {
-          _clientClosedConnection = true
-          logger.warn(
-            `⚠️ [NON-STREAM] Socket 'close' event | key: ${req.apiKey?.name}, ` +
-              `requestId: ${req.requestId}, elapsed: ${Date.now() - startTime}ms, ` +
-              `hadError: ${nonStreamSocket.destroyed}`
-          )
-        }
-        const onSocketError = (err) => {
-          logger.error(
-            `❌ [NON-STREAM] Socket error | key: ${req.apiKey?.name}, ` +
-              `requestId: ${req.requestId}, error: ${err.message}`
-          )
-        }
-
-        nonStreamSocket.once('end', onSocketEnd)
-        nonStreamSocket.once('close', onSocketClose)
-        nonStreamSocket.once('error', onSocketError)
-
-        // 清理监听器（在响应结束后）
-        res.once('finish', () => {
-          nonStreamSocket.removeListener('end', onSocketEnd)
-          nonStreamSocket.removeListener('close', onSocketClose)
-          nonStreamSocket.removeListener('error', onSocketError)
-        })
-      }
-
-      // 生成会话哈希用于sticky会话
-      const sessionHash = sessionHelper.generateSessionHash(req.body)
-
-      // 🔒 全局会话绑定验证（非流式）
-      let forcedAccountNonStream = null
-      let needSessionBindingNonStream = false
-      let originalSessionIdForBindingNonStream = null
-
-      try {
-        const globalBindingEnabled = await claudeRelayConfigService.isGlobalSessionBindingEnabled()
-
-        if (globalBindingEnabled) {
-          const originalSessionId = claudeRelayConfigService.extractOriginalSessionId(req.body)
-
-          if (originalSessionId) {
-            const validation = await claudeRelayConfigService.validateNewSession(
-              req.body,
-              originalSessionId
-            )
-
-            if (!validation.valid) {
-              logger.api(
-                `❌ Session binding validation failed (non-stream): ${validation.code} for session ${originalSessionId}`
-              )
-              return res.status(403).json({
-                error: {
-                  type: 'session_binding_error',
-                  message: validation.error
-                }
-              })
-            }
-
-            if (validation.binding) {
-              forcedAccountNonStream = validation.binding
-              logger.api(
-                `🔗 Using bound account for session (non-stream) ${originalSessionId}: ${forcedAccountNonStream.accountId}`
-              )
-            }
-
-            if (validation.isNewSession) {
-              needSessionBindingNonStream = true
-              originalSessionIdForBindingNonStream = originalSessionId
-              logger.api(
-                `📝 New session detected (non-stream), will create binding: ${originalSessionId}`
-              )
-            }
-          }
-        }
-      } catch (error) {
-        logger.error('❌ Error in global session binding check (non-stream):', error)
-      }
-
-      // 使用统一调度选择账号（传递请求的模型）
-      const requestedModel = req.body.model
-      let accountId
-      let accountType
-      try {
-        const selection = await unifiedClaudeScheduler.selectAccountForApiKey(
+          req.body,
           req.apiKey,
-          sessionHash,
-          requestedModel,
-          forcedAccountNonStream
+          res,
+          req.headers,
+          usageCallback,
+          null,
+          { preselectedAccount }
         )
-        ;({ accountId, accountType } = selection)
-      } catch (error) {
-        if (error.code === 'SESSION_BINDING_ACCOUNT_UNAVAILABLE') {
-          const errorMessage = await claudeRelayConfigService.getSessionBindingErrorMessage()
-          return res.status(403).json({
-            error: {
-              type: 'session_binding_error',
-              message: errorMessage
-            }
-          })
-        }
-        if (error.code === 'CLAUDE_DEDICATED_RATE_LIMITED') {
-          const limitMessage = claudeRelayService._buildStandardRateLimitMessage(
-            error.rateLimitEndAt
-          )
-          return res.status(403).json({
-            error: 'upstream_rate_limited',
-            message: limitMessage
-          })
-        }
-        throw error
+      } else {
+        await claudeConsoleRelayService.relayStreamRequestWithUsageCapture(
+          req.body,
+          req.apiKey,
+          res,
+          req.headers,
+          usageCallback,
+          accountId
+        )
       }
-
-      // 🔗 在成功调度后建立会话绑定（非流式，仅 claude-official 类型）
-      // claude-official 只接受：1) 新会话 2) 已绑定的会话
-      if (
-        needSessionBindingNonStream &&
-        originalSessionIdForBindingNonStream &&
-        accountId &&
+    } else {
+      if (interceptWarmup) {
+        return res.json(buildMockWarmupResponse(requestedModel))
+      }
+      const response =
         accountType === 'claude-official'
-      ) {
-        // 🆕 允许新 session ID 创建绑定（支持 Claude Code /clear 等场景）
-        // 信任客户端的 session ID 作为新会话的标识，不再检查请求内容
-        logger.info(
-          `🔗 Creating new session binding (non-stream): sessionId=${originalSessionIdForBindingNonStream}, ` +
-            `messages.length=${req.body?.messages?.length}, tools.length=${req.body?.tools?.length || 0}, ` +
-            `accountId=${accountId}, accountType=${accountType}`
-        )
-
-        // 创建绑定
-        try {
-          await claudeRelayConfigService.setOriginalSessionBinding(
-            originalSessionIdForBindingNonStream,
-            accountId,
-            accountType
-          )
-        } catch (bindingError) {
-          logger.warn(`⚠️ Failed to create session binding (non-stream):`, bindingError)
-        }
-      }
-
-      // 🔥 预热请求拦截检查（非流式，在转发之前）
-      if (accountType === 'claude-official' || accountType === 'claude-console') {
-        const account =
-          accountType === 'claude-official'
-            ? await claudeAccountService.getAccount(accountId)
-            : await claudeConsoleAccountService.getAccount(accountId)
-
-        if (account?.interceptWarmup === 'true' && isWarmupRequest(_requestBodyNonStream)) {
-          logger.api(
-            `🔥 Warmup request intercepted (non-stream) for account: ${account.name} (${accountId})`
-          )
-          return res.json(buildMockWarmupResponse(_requestBodyNonStream.model))
-        }
-      }
-
-      // 根据账号类型选择对应的转发服务
-      let response
-      logger.debug(`[DEBUG] Request query params: ${JSON.stringify(req.query)}`)
-      logger.debug(`[DEBUG] Request URL: ${req.url}`)
-      logger.debug(`[DEBUG] Request path: ${req.path}`)
-
-      if (accountType === 'claude-official') {
-        // 官方Claude账号使用原有的转发服务
-        response = await claudeRelayService.relayRequest(
-          _requestBodyNonStream,
-          _apiKeyNonStream,
-          req, // clientRequest 用于断开检测，保留但服务层已优化
-          res,
-          _headersNonStream
-        )
-      } else if (accountType === 'claude-console') {
-        // Claude Console账号使用Console转发服务
-        logger.debug(
-          `[DEBUG] Calling claudeConsoleRelayService.relayRequest with accountId: ${accountId}`
-        )
-        response = await claudeConsoleRelayService.relayRequest(
-          _requestBodyNonStream,
-          _apiKeyNonStream,
-          req, // clientRequest 保留用于断开检测
-          res,
-          _headersNonStream,
-          accountId
-        )
-      } else if (accountType === 'bedrock') {
-        // Bedrock账号使用Bedrock转发服务
-        try {
-          const bedrockAccountResult = await bedrockAccountService.getAccount(accountId)
-          if (!bedrockAccountResult.success) {
-            throw new Error('Failed to get Bedrock account details')
-          }
-
-          const result = await bedrockRelayService.handleNonStreamRequest(
-            _requestBodyNonStream,
-            bedrockAccountResult.data,
-            _headersNonStream
-          )
-
-          // 构建标准响应格式
-          response = {
-            statusCode: result.success ? 200 : 500,
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(result.success ? result.data : { error: result.error }),
-            accountId
-          }
-
-          // 如果成功，添加使用统计到响应数据中
-          if (result.success && result.usage) {
-            const responseData = JSON.parse(response.body)
-            responseData.usage = result.usage
-            response.body = JSON.stringify(responseData)
-          }
-        } catch (error) {
-          logger.error('❌ Bedrock non-stream request failed:', error)
-          const statusCode = error.$metadata?.httpStatusCode || 500
-          response = {
-            statusCode,
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ error: 'Bedrock service error', message: error.message }),
-            accountId
-          }
-        }
-      } else if (accountType === 'ccr') {
-        // CCR账号使用CCR转发服务
-        logger.debug(`[DEBUG] Calling ccrRelayService.relayRequest with accountId: ${accountId}`)
-        response = await ccrRelayService.relayRequest(
-          _requestBodyNonStream,
-          _apiKeyNonStream,
-          req, // clientRequest 保留用于断开检测
-          res,
-          _headersNonStream,
-          accountId
-        )
-      }
-
-      logger.info('📡 Claude API response received', {
-        statusCode: response.statusCode,
-        headers: JSON.stringify(response.headers),
-        bodyLength: response.body ? response.body.length : 0
-      })
+          ? await claudeRelayService.relayRequest(req.body, req.apiKey, req, res, req.headers, {
+              preselectedAccount
+            })
+          : await claudeConsoleRelayService.relayRequest(
+              req.body,
+              req.apiKey,
+              req,
+              res,
+              req.headers,
+              accountId
+            )
 
       // 🔍 检查客户端连接是否仍然有效
       // 在长时间请求过程中，客户端可能已经断开连接（超时、用户取消等）
@@ -1230,125 +511,25 @@ async function handleMessagesRequest(req, res) {
         }
       })
 
-      let usageRecorded = false
-
-      // 尝试解析JSON响应并提取usage信息
+      // 原始 JSON 仅解析一次提取 usage，避免重新序列化响应内容及全量写日志。
+      let jsonData
       try {
-        const jsonData = JSON.parse(response.body)
-
-        logger.info('📊 Parsed Claude API response:', JSON.stringify(jsonData, null, 2))
-
-        // 从Claude API响应中提取usage信息（完整的token分类体系）
-        if (
-          jsonData.usage &&
-          jsonData.usage.input_tokens !== undefined &&
-          jsonData.usage.output_tokens !== undefined
-        ) {
-          const inputTokens = jsonData.usage.input_tokens || 0
-          const outputTokens = jsonData.usage.output_tokens || 0
-          let cacheCreateTokens = jsonData.usage.cache_creation_input_tokens || 0
-          let ephemeral5mTokens = 0
-          let ephemeral1hTokens = 0
-
-          if (jsonData.usage.cache_creation && typeof jsonData.usage.cache_creation === 'object') {
-            ephemeral5mTokens = jsonData.usage.cache_creation.ephemeral_5m_input_tokens || 0
-            ephemeral1hTokens = jsonData.usage.cache_creation.ephemeral_1h_input_tokens || 0
-            cacheCreateTokens = ephemeral5mTokens + ephemeral1hTokens
-          }
-
-          const cacheReadTokens = jsonData.usage.cache_read_input_tokens || 0
-          // Parse the model to remove vendor prefix if present (e.g., "ccr,gemini-2.5-pro" -> "gemini-2.5-pro")
-          const rawModel = jsonData.model || _requestBodyNonStream.model || 'unknown'
-          const { baseModel: usageBaseModel } = parseVendorPrefixedModel(rawModel)
-          const model = usageBaseModel || rawModel
-
-          // 构建 usage 对象以传递给 recordUsageWithDetails
-          const usageObject = {
-            input_tokens: inputTokens,
-            output_tokens: outputTokens,
-            cache_creation_input_tokens: cacheCreateTokens,
-            cache_read_input_tokens: cacheReadTokens
-          }
-
-          // 添加请求元信息
-          const requestBetaHeader =
-            _headersNonStream['anthropic-beta'] ||
-            _headersNonStream['Anthropic-Beta'] ||
-            _headersNonStream['ANTHROPIC-BETA']
-          if (requestBetaHeader) {
-            usageObject.request_anthropic_beta = requestBetaHeader
-          }
-          if (
-            typeof _requestBodyNonStream?.speed === 'string' &&
-            _requestBodyNonStream.speed.trim()
-          ) {
-            usageObject.request_speed = _requestBodyNonStream.speed.trim().toLowerCase()
-          }
-          if (typeof jsonData.usage.speed === 'string' && jsonData.usage.speed.trim()) {
-            usageObject.speed = jsonData.usage.speed.trim().toLowerCase()
-          }
-
-          // 添加 cache_creation 子对象
-          if (ephemeral5mTokens > 0 || ephemeral1hTokens > 0) {
-            usageObject.cache_creation = {
-              ephemeral_5m_input_tokens: ephemeral5mTokens,
-              ephemeral_1h_input_tokens: ephemeral1hTokens
-            }
-          }
-
-          // 记录真实的token使用量（包含模型信息和所有4种token以及账户ID）
-          const { accountId: responseAccountId } = response
-          const nonStreamCosts = await apiKeyService.recordUsageWithDetails(
-            _apiKeyIdNonStream,
-            usageObject,
-            model,
-            responseAccountId,
-            accountType,
-            createRequestDetailMeta(req, {
-              requestBody: _requestBodyNonStream,
-              stream: false,
-              statusCode: response.statusCode
-            })
-          )
-
-          await queueRateLimitUpdate(
-            _rateLimitInfoNonStream,
-            {
-              inputTokens,
-              outputTokens,
-              cacheCreateTokens,
-              cacheReadTokens
-            },
-            model,
-            'claude-non-stream',
-            _apiKeyIdNonStream,
-            accountType,
-            nonStreamCosts
-          )
-
-          usageRecorded = true
-          logger.api(
-            `📊 Non-stream usage recorded (real) - Model: ${model}, Input: ${inputTokens}, Output: ${outputTokens}, Cache Create: ${cacheCreateTokens} (5m: ${ephemeral5mTokens}, 1h: ${ephemeral1hTokens}), Cache Read: ${cacheReadTokens}, Total: ${inputTokens + outputTokens + cacheCreateTokens + cacheReadTokens} tokens`
-          )
-        } else {
-          logger.warn('⚠️ No usage data found in Claude API JSON response')
-        }
-
-        // 使用 Express 内建的 res.json() 发送响应（简单可靠）
-        res.json(jsonData)
-      } catch (parseError) {
-        logger.warn('⚠️ Failed to parse Claude API response as JSON:', parseError.message)
-        logger.info('📄 Raw response body:', response.body)
-        // 使用 Express 内建的 res.send() 发送响应（简单可靠）
-        res.send(response.body)
+        jsonData = JSON.parse(response.body)
+      } catch (error) {
+        logger.warn('Failed to parse Claude API response as JSON:', error.message)
+        return res.send(response.body)
       }
-
-      // 如果没有记录usage，只记录警告，不进行估算
-      if (!usageRecorded) {
-        logger.warn(
-          '⚠️ No usage data recorded for non-stream request - no statistics recorded (official data only)'
+      if (jsonData?.usage) {
+        await recordClaudeUsage(
+          req,
+          res,
+          jsonData.usage,
+          jsonData.model || requestedModel,
+          response.accountId || accountId,
+          accountType
         )
       }
+      res.type('application/json').send(response.body)
     }
 
     const duration = Date.now() - startTime
@@ -1356,6 +537,18 @@ async function handleMessagesRequest(req, res) {
     return undefined
   } catch (error) {
     let handledError = error
+
+    if (handledError.code === 'CLAUDE_MODEL_NOT_ALLOWED' && !res.headersSent) {
+      return res
+        .status(403)
+        .type('application/json')
+        .json({ error: { type: 'forbidden', message: 'Model not allowed' } })
+    }
+    if (handledError.code === 'CLAUDE_DEDICATED_UNAVAILABLE' && !res.headersSent) {
+      return res
+        .status(503)
+        .json({ error: 'service_unavailable', message: 'Claude account unavailable' })
+    }
 
     // 🔄 并发满额降级处理：捕获CONSOLE_ACCOUNT_CONCURRENCY_FULL错误
     if (
@@ -1473,91 +666,14 @@ router.post('/v1/messages', authenticateApiKey, handleMessagesRequest)
 // 🚀 Claude API messages 端点 - /claude/v1/messages (别名)
 router.post('/claude/v1/messages', authenticateApiKey, handleMessagesRequest)
 
-// 📋 模型列表端点 - 支持 Claude, OpenAI, Gemini
-router.get('/v1/models', authenticateApiKey, async (req, res) => {
-  try {
-    // Claude Code / Anthropic baseUrl 的分流：/antigravity/api/v1/models 返回 Antigravity 实时模型列表
-    //（通过 v1internal:fetchAvailableModels），避免依赖静态 modelService 列表。
-    const forcedVendor = req._anthropicVendor || null
-    if (forcedVendor === 'antigravity') {
-      if (!apiKeyService.hasPermission(req.apiKey?.permissions, 'gemini')) {
-        return res.status(403).json({
-          error: {
-            type: 'permission_error',
-            message: '此 API Key 无权访问 Gemini 服务'
-          }
-        })
-      }
-
-      const unifiedGeminiScheduler = require('../services/scheduler/unifiedGeminiScheduler')
-      const geminiAccountService = require('../services/account/geminiAccountService')
-
-      let accountSelection
-      try {
-        accountSelection = await unifiedGeminiScheduler.selectAccountForApiKey(
-          req.apiKey,
-          null,
-          null,
-          { oauthProvider: 'antigravity' }
-        )
-      } catch (error) {
-        logger.error('Failed to select Gemini OAuth account (antigravity models):', error)
-        return res.status(503).json({ error: 'No available Gemini OAuth accounts' })
-      }
-
-      const account = await geminiAccountService.getAccount(accountSelection.accountId)
-      if (!account) {
-        return res.status(503).json({ error: 'Gemini OAuth account not found' })
-      }
-
-      let proxyConfig = null
-      if (account.proxy) {
-        try {
-          proxyConfig =
-            typeof account.proxy === 'string' ? JSON.parse(account.proxy) : account.proxy
-        } catch (e) {
-          logger.warn('Failed to parse proxy configuration:', e)
-        }
-      }
-
-      const models = await geminiAccountService.fetchAvailableModelsAntigravity(
-        account.accessToken,
-        proxyConfig,
-        account.refreshToken
-      )
-
-      // 可选：根据 API Key 的模型限制过滤（黑名单语义）
-      let filteredModels = models
-      if (req.apiKey.enableModelRestriction && req.apiKey.restrictedModels?.length > 0) {
-        filteredModels = models.filter((model) => !req.apiKey.restrictedModels.includes(model.id))
-      }
-
-      return res.json({ object: 'list', data: filteredModels })
-    }
-
-    const modelService = require('../services/modelService')
-
-    // 从 modelService 获取所有支持的模型
-    const models = modelService.getAllModels()
-
-    // 可选：根据 API Key 的模型限制过滤
-    let filteredModels = models
-    if (req.apiKey.enableModelRestriction && req.apiKey.restrictedModels?.length > 0) {
-      // 将 restrictedModels 视为黑名单：过滤掉受限模型
-      filteredModels = models.filter((model) => !req.apiKey.restrictedModels.includes(model.id))
-    }
-
-    res.json({
-      object: 'list',
-      data: filteredModels
-    })
-  } catch (error) {
-    logger.error('❌ Models list error:', error)
-    res.status(500).json({
-      error: 'Failed to get models list',
-      message: error.message
-    })
-  }
+router.get('/v1/models', authenticateApiKey, (req, res) => {
+  const { permissions } = req.apiKey
+  const models = modelService.getVisibleModels(req.apiKey, {
+    anthropic: apiKeyService.hasPermission(permissions, 'claude'),
+    openai:
+      req.baseUrl.toLowerCase() !== '/claude' && apiKeyService.hasPermission(permissions, 'openai')
+  })
+  res.json({ object: 'list', data: models })
 })
 
 // 🏥 健康检查端点
@@ -1670,26 +786,13 @@ router.get('/v1/organizations/:org_id/usage', authenticateApiKey, async (req, re
 })
 
 // 🔢 Token计数端点 - count_tokens beta API
-router.post('/v1/messages/count_tokens', authenticateApiKey, async (req, res) => {
-  // 按路径强制分流到 Gemini OAuth 账户（避免 model 前缀混乱）
-  const forcedVendor = req._anthropicVendor || null
-  const requiredService =
-    forcedVendor === 'gemini-cli' || forcedVendor === 'antigravity' ? 'gemini' : 'claude'
+router.post('/v1/messages/count_tokens', authenticateApiKey, (req, res, next) => {
+  handleCountTokens(req, res).catch(next)
+})
 
-  if (!apiKeyService.hasPermission(req.apiKey?.permissions, requiredService)) {
-    return res.status(403).json({
-      error: {
-        type: 'permission_error',
-        message:
-          requiredService === 'gemini'
-            ? 'This API key does not have permission to access Gemini'
-            : 'This API key does not have permission to access Claude'
-      }
-    })
-  }
-
-  if (requiredService === 'gemini') {
-    return await handleAnthropicCountTokensToGemini(req, res, { vendor: forcedVendor })
+async function handleCountTokens(req, res) {
+  if (!checkClaudeRequest(req, res)) {
+    return
   }
 
   // 🔗 会话绑定验证（与 messages 端点保持一致）
@@ -1738,32 +841,10 @@ router.post('/v1/messages/count_tokens', authenticateApiKey, async (req, res) =>
     const { accountId, accountType } = await unifiedClaudeScheduler.selectAccountForApiKey(
       req.apiKey,
       sessionHash,
-      requestedModel
+      requestedModel,
+      sessionValidation.binding || null
     )
-
-    if (accountType === 'ccr') {
-      throw Object.assign(new Error('Token counting is not supported for CCR accounts'), {
-        httpStatus: 501,
-        errorPayload: {
-          error: {
-            type: 'not_supported',
-            message: 'Token counting is not supported for CCR accounts'
-          }
-        }
-      })
-    }
-
-    if (accountType === 'bedrock') {
-      throw Object.assign(new Error('Token counting is not supported for Bedrock accounts'), {
-        httpStatus: 501,
-        errorPayload: {
-          error: {
-            type: 'not_supported',
-            message: 'Token counting is not supported for Bedrock accounts'
-          }
-        }
-      })
-    }
+    checkClaudeAccount(accountType)
 
     // 🔍 claude-console 账户特殊处理：检查 count_tokens 端点是否可用
     if (accountType === 'claude-console') {
@@ -1783,14 +864,10 @@ router.post('/v1/messages/count_tokens', authenticateApiKey, async (req, res) =>
 
     const response =
       accountType === 'claude-official'
-        ? await claudeRelayService.relayRequest(
-            req.body,
-            req.apiKey,
-            req,
-            res,
-            req.headers,
-            relayOptions
-          )
+        ? await claudeRelayService.relayRequest(req.body, req.apiKey, req, res, req.headers, {
+            ...relayOptions,
+            preselectedAccount: { accountId, accountType, sessionHash }
+          })
         : await claudeConsoleRelayService.relayRequest(
             req.body,
             req.apiKey,
@@ -1895,6 +972,20 @@ router.post('/v1/messages/count_tokens', authenticateApiKey, async (req, res) =>
         return
       }
 
+      if (error.code === 'CLAUDE_MODEL_NOT_ALLOWED' && !res.headersSent) {
+        return res.status(403).json({ error: { type: 'forbidden', message: 'Model not allowed' } })
+      }
+      if (error.code === 'SESSION_BINDING_ACCOUNT_UNAVAILABLE' && !res.headersSent) {
+        return res
+          .status(403)
+          .json({ error: { type: 'session_binding_error', message: 'Bound account unavailable' } })
+      }
+      if (error.code === 'CLAUDE_DEDICATED_UNAVAILABLE' && !res.headersSent) {
+        return res
+          .status(503)
+          .json({ error: 'service_unavailable', message: 'Claude account unavailable' })
+      }
+
       if (error.httpStatus) {
         return res.status(error.httpStatus).json(error.errorPayload)
       }
@@ -1927,7 +1018,7 @@ router.post('/v1/messages/count_tokens', authenticateApiKey, async (req, res) =>
       return
     }
   }
-})
+}
 
 // Claude Code 客户端遥测端点 - 返回成功响应避免 404 日志
 router.post('/api/event_logging/batch', (req, res) => {

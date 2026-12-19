@@ -24,8 +24,6 @@ const CLIENT_DEFINITIONS = {
       '/api/v1/organizations',
       '/claude/v1/messages',
       '/claude/v1/models',
-      '/antigravity/api/',
-      '/gemini-cli/api/',
       '/api/event_logging',
       '/v1/messages',
       '/v1/models',
@@ -36,43 +34,27 @@ const CLIENT_DEFINITIONS = {
     ]
   },
 
-  GEMINI_CLI: {
-    id: 'gemini_cli',
-    name: 'Gemini CLI',
-    displayName: 'Gemini Command Line Tool',
-    description: 'Google Gemini API command-line interface',
-    icon: '💎',
-    // Gemini CLI 仅允许访问 Gemini 端点
-    allowedPathPrefixes: ['/gemini/']
-  },
-
   CODEX_CLI: {
     id: 'codex_cli',
     name: 'Codex CLI',
     displayName: 'Codex Command Line Tool',
-    description: 'Cursor/Codex command-line interface',
+    description: 'Codex command-line interface',
     icon: '🔷',
-    // Codex CLI 仅允许访问 OpenAI Responses 和 Azure 端点
-    allowedPathPrefixes: ['/openai/responses', '/openai/v1/responses', '/azure/']
-  },
-
-  DROID_CLI: {
-    id: 'droid_cli',
-    name: 'Droid CLI',
-    displayName: 'Factory Droid CLI',
-    description: 'Factory Droid platform command-line interface',
-    icon: '🤖',
-    // Droid CLI 仅允许访问 Droid 端点
-    allowedPathPrefixes: ['/droid/']
+    // Codex CLI 仅允许访问 OpenAI Responses 端点
+    allowedPathPrefixes: [
+      '/openai/responses',
+      '/openai/v1/responses',
+      '/api/responses',
+      '/api/v1/responses',
+      '/openai/v1/models'
+    ]
   }
 }
 
 // 导出客户端ID枚举
 const CLIENT_IDS = {
   CLAUDE_CODE: 'claude_code',
-  GEMINI_CLI: 'gemini_cli',
-  CODEX_CLI: 'codex_cli',
-  DROID_CLI: 'droid_cli'
+  CODEX_CLI: 'codex_cli'
 }
 
 // 获取所有客户端定义

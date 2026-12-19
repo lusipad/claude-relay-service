@@ -191,7 +191,7 @@ router.post('/claude-console-accounts', authenticateAdmin, async (req, res) => {
       interceptWarmup: interceptWarmup === true || interceptWarmup === 'true'
     })
 
-    // 如果是分组类型，将账户添加到分组（CCR 归属 Claude 平台分组）
+    // 如果是分组类型，将账户添加到分组
     if (accountType === 'group' && groupId) {
       await accountGroupService.addAccountToGroup(newAccount.id, groupId, 'claude')
     }

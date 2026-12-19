@@ -20,19 +20,7 @@ class AccountBalanceService {
   }
 
   getSupportedPlatforms() {
-    return [
-      'claude',
-      'claude-console',
-      'gemini',
-      'gemini-api',
-      'openai',
-      'openai-responses',
-      'azure_openai',
-      'bedrock',
-      'droid',
-      'grok',
-      'ccr'
-    ]
+    return ['claude', 'claude-console', 'openai', 'openai-responses']
   }
 
   normalizePlatform(platform) {
@@ -212,15 +200,8 @@ class AccountBalanceService {
     const serviceMap = {
       claude: require('./claudeAccountService'),
       'claude-console': require('./claudeConsoleAccountService'),
-      gemini: require('./geminiAccountService'),
-      'gemini-api': require('./geminiApiAccountService'),
       openai: require('./openaiAccountService'),
-      'openai-responses': require('./openaiResponsesAccountService'),
-      azure_openai: require('./azureOpenaiAccountService'),
-      bedrock: require('./bedrockAccountService'),
-      droid: require('./droidAccountService'),
-      grok: require('./grokAccountService'),
-      ccr: require('./ccrAccountService')
+      'openai-responses': require('./openaiResponsesAccountService')
     }
 
     const service = serviceMap[platform]
@@ -231,7 +212,6 @@ class AccountBalanceService {
     const result = await service.getAccount(accountId)
 
     // 处理不同服务返回格式的差异
-    // Bedrock/CCR/Droid 等服务返回 { success, data } 格式
     if (result && typeof result === 'object' && 'success' in result && 'data' in result) {
       return result.success ? result.data : null
     }
@@ -247,26 +227,13 @@ class AccountBalanceService {
     const serviceMap = {
       claude: require('./claudeAccountService'),
       'claude-console': require('./claudeConsoleAccountService'),
-      gemini: require('./geminiAccountService'),
-      'gemini-api': require('./geminiApiAccountService'),
       openai: require('./openaiAccountService'),
-      'openai-responses': require('./openaiResponsesAccountService'),
-      azure_openai: require('./azureOpenaiAccountService'),
-      bedrock: require('./bedrockAccountService'),
-      droid: require('./droidAccountService'),
-      grok: require('./grokAccountService'),
-      ccr: require('./ccrAccountService')
+      'openai-responses': require('./openaiResponsesAccountService')
     }
 
     const service = serviceMap[platform]
     if (!service) {
       return []
-    }
-
-    // Bedrock 特殊：返回 { success, data }
-    if (platform === 'bedrock' && typeof service.getAllAccounts === 'function') {
-      const result = await service.getAllAccounts()
-      return result?.success ? result.data || [] : []
     }
 
     if (platform === 'openai-responses') {
@@ -325,13 +292,9 @@ class AccountBalanceService {
 
     const quotaFromLocal = this._buildQuotaFromLocal(account, localStatistics)
 
-    // 安全限制：queryApi=auto 仅用于 Antigravity（gemini + oauthProvider=antigravity）账户
-    const effectiveQueryMode =
-      queryMode === 'auto' && !(platform === 'gemini' && account?.oauthProvider === 'antigravity')
-        ? 'local'
-        : queryMode
+    // Only contact a remote provider on an explicit API query.
+    const effectiveQueryMode = queryMode === 'auto' ? 'local' : queryMode
 
-    // local: 仅本地统计/缓存；auto: 优先缓存，无缓存则尝试远程 Provider（并缓存结果）
     if (effectiveQueryMode !== 'api') {
       if (useCache) {
         const cached = await this.redis.getAccountBalance(platform, accountId)

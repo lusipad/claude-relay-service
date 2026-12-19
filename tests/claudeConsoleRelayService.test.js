@@ -10,9 +10,7 @@ jest.mock('../src/services/account/claudeConsoleAccountService', () => ({
   _createProxyAgent: jest.fn()
 }))
 
-jest.mock('../config/config', () => ({}), {
-  virtual: true
-})
+jest.mock('../config/config', () => ({}))
 jest.mock('../src/models/redis', () => ({}))
 
 jest.mock('../src/utils/testPayloadHelper', () => ({

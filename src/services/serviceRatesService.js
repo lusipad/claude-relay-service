@@ -22,13 +22,7 @@ class ServiceRatesService {
       baseService: 'claude',
       rates: {
         claude: 1.0, // 基准：1 USD = 1 CC额度
-        codex: 1.0,
-        gemini: 1.0,
-        droid: 1.0,
-        grok: 1.0,
-        bedrock: 1.0,
-        azure: 1.0,
-        ccr: 1.0
+        codex: 1.0
       },
       updatedAt: null,
       updatedBy: null
@@ -57,8 +51,8 @@ class ServiceRatesService {
       // 合并默认值，确保新增服务有默认倍率
       const defaultRates = this.getDefaultRates()
       storedConfig.rates = {
-        ...defaultRates.rates,
-        ...storedConfig.rates
+        claude: storedConfig.rates?.claude ?? defaultRates.rates.claude,
+        codex: storedConfig.rates?.codex ?? defaultRates.rates.codex
       }
 
       this.cachedRates = storedConfig
@@ -114,6 +108,9 @@ class ServiceRatesService {
 
     if (config.rates) {
       for (const [service, rate] of Object.entries(config.rates)) {
+        if (!['claude', 'codex'].includes(service)) {
+          throw new Error('仅支持 claude 和 codex')
+        }
         if (typeof rate !== 'number' || rate <= 0) {
           throw new Error(`服务 ${service} 的倍率必须是正数`)
         }

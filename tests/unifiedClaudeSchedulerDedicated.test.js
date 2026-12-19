@@ -6,9 +6,8 @@
 // logged "falling back to pool", so the CLAUDE_DEDICATED_RATE_LIMITED throw was dead code
 // and the dedicated key quietly used other accounts from the shared pool.
 
-const mockConfig = { claude: {} }
-
-jest.mock('../config/config', () => mockConfig)
+jest.mock('../config/config', () => ({ claude: {} }))
+const mockConfig = require('../config/config')
 jest.mock('../src/services/account/claudeAccountService', () => ({
   isAccountRateLimited: jest.fn(),
   getAccountRateLimitInfo: jest.fn(),
@@ -17,8 +16,6 @@ jest.mock('../src/services/account/claudeAccountService', () => ({
   clearExpiredModelRateLimit: jest.fn()
 }))
 jest.mock('../src/services/account/claudeConsoleAccountService', () => ({}))
-jest.mock('../src/services/account/bedrockAccountService', () => ({}))
-jest.mock('../src/services/account/ccrAccountService', () => ({}))
 jest.mock('../src/services/accountGroupService', () => ({}))
 jest.mock('../src/models/redis', () => ({ getClaudeAccount: jest.fn() }))
 jest.mock('../src/utils/logger', () => ({

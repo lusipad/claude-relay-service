@@ -1,3 +1,4 @@
+const { createClaudeSseReader } = require('./claudeSse')
 const https = require('https')
 const zlib = require('zlib')
 const path = require('path')
@@ -454,6 +455,9 @@ class ClaudeRelayService {
         return transformed
       }
 
+      if (!transformed.includes('"tool_use"') && !transformed.includes('\\u')) {
+        return transformed
+      }
       const lines = transformed.split('\n')
       const updated = lines.map((line) => {
         if (!line.startsWith('data:')) {
@@ -474,6 +478,26 @@ class ClaudeRelayService {
 
       return updated.join('\n')
     }
+  }
+
+  // 只复用路由在完成认证和调度后显式传入的结果，不从请求体或请求头读取账户。
+  async _resolveAccount(requestBody, apiKeyData, preselectedAccount) {
+    if (preselectedAccount) {
+      if (preselectedAccount.accountType !== 'claude-official' || !preselectedAccount.accountId) {
+        throw new Error('Invalid Claude official account selection')
+      }
+      return preselectedAccount
+    }
+    const sessionHash = sessionHelper.generateSessionHash(requestBody)
+    const selection = await unifiedClaudeScheduler.selectAccountForApiKey(
+      apiKeyData,
+      sessionHash,
+      requestBody.model
+    )
+    if (selection.accountType !== 'claude-official') {
+      throw new Error('Claude official relay cannot forward to another account type')
+    }
+    return { ...selection, sessionHash }
   }
 
   // 🚀 转发请求到Claude API
@@ -504,16 +528,12 @@ class ClaudeRelayService {
       const requestModelFamily = getRateLimitModelFamily(requestBody?.model)
       const isOpusModelRequest = requestModelFamily === 'opus'
 
-      // 生成会话哈希用于sticky会话
-      const sessionHash = sessionHelper.generateSessionHash(requestBody)
-
-      // 选择可用的Claude账户（支持专属绑定和sticky会话）
       let accountSelection
       try {
-        accountSelection = await unifiedClaudeScheduler.selectAccountForApiKey(
+        accountSelection = await this._resolveAccount(
+          requestBody,
           apiKeyData,
-          sessionHash,
-          requestBody.model
+          options.preselectedAccount
         )
       } catch (error) {
         if (error.code === 'CLAUDE_DEDICATED_RATE_LIMITED') {
@@ -547,8 +567,7 @@ class ClaudeRelayService {
         }
         throw error
       }
-      const { accountId } = accountSelection
-      const { accountType } = accountSelection
+      const { accountId, accountType, sessionHash } = accountSelection
       selectedAccountId = accountId
 
       logger.info(
@@ -624,12 +643,7 @@ class ClaudeRelayService {
       }
 
       // 获取账户信息
-      let account = await claudeAccountService.getAccount(accountId)
-
-      if (isOpusModelRequest) {
-        await claudeAccountService.clearExpiredOpusRateLimit(accountId)
-        account = await claudeAccountService.getAccount(accountId)
-      }
+      const account = await claudeAccountService.getAccount(accountId)
 
       const isDedicatedOfficialAccount =
         accountType === 'claude-official' &&
@@ -640,7 +654,11 @@ class ClaudeRelayService {
       let opusRateLimitActive = false
       let opusRateLimitEndAt = null
       if (isOpusModelRequest) {
-        opusRateLimitActive = await claudeAccountService.isAccountOpusRateLimited(accountId)
+        opusRateLimitActive = await claudeAccountService.isAccountModelRateLimited(
+          accountId,
+          'opus',
+          account
+        )
         opusRateLimitEndAt = account?.opusRateLimitEndAt || null
       }
 
@@ -671,7 +689,7 @@ class ClaudeRelayService {
       this.bodyStore.set(bodyStoreIdNonStream, originalBodyString)
 
       // 获取代理配置
-      const proxyAgent = await this._getProxyAgent(accountId)
+      const proxyAgent = await this._getProxyAgent(accountId, account)
 
       // 设置客户端断开监听器
       const handleClientDisconnect = () => {
@@ -683,12 +701,14 @@ class ClaudeRelayService {
 
       // 监听客户端断开事件
       if (clientRequest) {
-        clientRequest.once('close', handleClientDisconnect)
+        clientRequest.once('aborted', handleClientDisconnect)
       }
       if (clientResponse) {
         clientResponse.once('close', handleClientDisconnect)
       }
 
+      // 首次转发直接使用处理好的对象。只有重试才从初始快照恢复未变换的请求。
+      let firstAttempt = true
       const makeRequestWithRetries = async (requestOptions) => {
         const maxRetries = this._shouldRetryOn403(accountType) ? 2 : 0
         let retryCount = 0
@@ -696,14 +716,10 @@ class ClaudeRelayService {
         let shouldRetry = false
 
         do {
-          // 🧹 每次重试从 bodyStore 解析新对象，避免闭包捕获
-          let retryRequestBody
-          try {
-            retryRequestBody = JSON.parse(this.bodyStore.get(bodyStoreIdNonStream))
-          } catch (parseError) {
-            logger.error(`❌ Failed to parse body for retry: ${parseError.message}`)
-            throw new Error(`Request body parse failed: ${parseError.message}`)
-          }
+          const retryRequestBody = firstAttempt
+            ? processedBody
+            : JSON.parse(this.bodyStore.get(bodyStoreIdNonStream))
+          firstAttempt = false
           response = await this._makeClaudeRequest(
             retryRequestBody,
             accessToken,
@@ -716,7 +732,8 @@ class ClaudeRelayService {
             {
               ...requestOptions,
               isRealClaudeCodeRequest
-            }
+            },
+            account
           )
 
           shouldRetry = response.statusCode === 403 && retryCount < maxRetries
@@ -776,7 +793,7 @@ class ClaudeRelayService {
 
       // 移除监听器（请求成功完成）
       if (clientRequest) {
-        clientRequest.removeListener('close', handleClientDisconnect)
+        clientRequest.removeListener('aborted', handleClientDisconnect)
       }
       if (clientResponse) {
         clientResponse.removeListener('close', handleClientDisconnect)
@@ -1462,99 +1479,25 @@ class ClaudeRelayService {
     }
   }
 
-  // ⚖️ 限制带缓存控制的内容数量
+  // 优先删除 messages 中最早的标记，再删除 system 中最早的标记。
+  // 逆序遍历保留四个即可，避免大量标记时从头反复扫描。
   _enforceCacheControlLimit(body) {
-    const MAX_CACHE_CONTROL_BLOCKS = 4
-
-    if (!body || typeof body !== 'object') {
-      return
-    }
-
-    const countCacheControlBlocks = () => {
-      let total = 0
-
-      if (Array.isArray(body.messages)) {
-        body.messages.forEach((message) => {
-          if (!message || !Array.isArray(message.content)) {
-            return
-          }
-          message.content.forEach((item) => {
-            if (item && item.cache_control) {
-              total += 1
-            }
-          })
-        })
+    let remaining = 4
+    const retainLast = (items) => {
+      if (!Array.isArray(items)) {
+        return
       }
-
-      if (Array.isArray(body.system)) {
-        body.system.forEach((item) => {
-          if (item && item.cache_control) {
-            total += 1
-          }
-        })
-      }
-
-      return total
-    }
-
-    // 只移除 cache_control 属性，保留内容本身，避免丢失用户消息
-    const removeCacheControlFromMessages = () => {
-      if (!Array.isArray(body.messages)) {
-        return false
-      }
-
-      for (let messageIndex = 0; messageIndex < body.messages.length; messageIndex += 1) {
-        const message = body.messages[messageIndex]
-        if (!message || !Array.isArray(message.content)) {
-          continue
-        }
-
-        for (let contentIndex = 0; contentIndex < message.content.length; contentIndex += 1) {
-          const contentItem = message.content[contentIndex]
-          if (contentItem && contentItem.cache_control) {
-            // 只删除 cache_control 属性，保留内容
-            delete contentItem.cache_control
-            return true
-          }
+      for (let i = items.length - 1; i >= 0; i--) {
+        if (items[i]?.cache_control && remaining-- <= 0) {
+          delete items[i].cache_control
         }
       }
-
-      return false
     }
-
-    // 只移除 cache_control 属性，保留 system 内容
-    const removeCacheControlFromSystem = () => {
-      if (!Array.isArray(body.system)) {
-        return false
+    retainLast(body?.system)
+    if (Array.isArray(body?.messages)) {
+      for (let i = body.messages.length - 1; i >= 0; i--) {
+        retainLast(body.messages[i]?.content)
       }
-
-      for (let index = 0; index < body.system.length; index += 1) {
-        const systemItem = body.system[index]
-        if (systemItem && systemItem.cache_control) {
-          // 只删除 cache_control 属性，保留内容
-          delete systemItem.cache_control
-          return true
-        }
-      }
-
-      return false
-    }
-
-    let total = countCacheControlBlocks()
-
-    while (total > MAX_CACHE_CONTROL_BLOCKS) {
-      // 优先从 messages 中移除 cache_control，再从 system 中移除
-      if (removeCacheControlFromMessages()) {
-        total -= 1
-        continue
-      }
-
-      if (removeCacheControlFromSystem()) {
-        total -= 1
-        continue
-      }
-
-      break
     }
   }
 
@@ -1731,12 +1674,11 @@ class ClaudeRelayService {
     clientHeaders,
     accountId,
     onRequest,
-    requestOptions = {}
+    requestOptions = {},
+    accountSnapshot = null
   ) {
     const url = new URL(this.claudeApiUrl)
-
-    // 获取账户信息用于统一 User-Agent
-    const account = await claudeAccountService.getAccount(accountId)
+    const account = accountSnapshot || (await claudeAccountService.getAccount(accountId))
 
     // 使用公共方法准备请求头和 payload
     const prepared = await this._prepareRequestHeadersAndPayload(
@@ -1892,6 +1834,7 @@ class ClaudeRelayService {
     let queueLockAcquired = false
     let queueRequestId = null
     let selectedAccountId = null
+    let bodyStoreId = null
 
     try {
       // 调试日志：查看API Key数据（流式请求）
@@ -1905,16 +1848,12 @@ class ClaudeRelayService {
       const isOpusModelRequest =
         typeof requestBody?.model === 'string' && requestBody.model.toLowerCase().includes('opus')
 
-      // 生成会话哈希用于sticky会话
-      const sessionHash = sessionHelper.generateSessionHash(requestBody)
-
-      // 选择可用的Claude账户（支持专属绑定和sticky会话）
       let accountSelection
       try {
-        accountSelection = await unifiedClaudeScheduler.selectAccountForApiKey(
+        accountSelection = await this._resolveAccount(
+          requestBody,
           apiKeyData,
-          sessionHash,
-          requestBody.model
+          options.preselectedAccount
         )
       } catch (error) {
         if (error.code === 'CLAUDE_DEDICATED_RATE_LIMITED') {
@@ -1951,8 +1890,7 @@ class ClaudeRelayService {
         }
         throw error
       }
-      const { accountId } = accountSelection
-      const { accountType } = accountSelection
+      const { accountId, accountType, sessionHash } = accountSelection
       selectedAccountId = accountId
 
       // 📬 用户消息队列处理：如果是用户消息请求，需要获取队列锁
@@ -2036,12 +1974,7 @@ class ClaudeRelayService {
       )
 
       // 获取账户信息
-      let account = await claudeAccountService.getAccount(accountId)
-
-      if (isOpusModelRequest) {
-        await claudeAccountService.clearExpiredOpusRateLimit(accountId)
-        account = await claudeAccountService.getAccount(accountId)
-      }
+      const account = await claudeAccountService.getAccount(accountId)
 
       const isDedicatedOfficialAccount =
         accountType === 'claude-official' &&
@@ -2051,7 +1984,11 @@ class ClaudeRelayService {
 
       let opusRateLimitActive = false
       if (isOpusModelRequest) {
-        opusRateLimitActive = await claudeAccountService.isAccountOpusRateLimited(accountId)
+        opusRateLimitActive = await claudeAccountService.isAccountModelRateLimited(
+          accountId,
+          'opus',
+          account
+        )
       }
 
       if (isOpusModelRequest && isDedicatedOfficialAccount && opusRateLimitActive) {
@@ -2077,11 +2014,11 @@ class ClaudeRelayService {
       const processedBody = this._processRequestBody(requestBody, account, isRealClaudeCodeRequest)
       // 🧹 内存优化：存储到 bodyStore，不放入 requestOptions 避免闭包捕获
       const originalBodyString = JSON.stringify(processedBody)
-      const bodyStoreId = ++this._bodyStoreIdCounter
+      bodyStoreId = ++this._bodyStoreIdCounter
       this.bodyStore.set(bodyStoreId, originalBodyString)
 
       // 获取代理配置
-      const proxyAgent = await this._getProxyAgent(accountId)
+      const proxyAgent = await this._getProxyAgent(accountId, account)
 
       // 发送流式请求并捕获usage数据
       await this._makeClaudeStreamRequestWithUsageCapture(
@@ -2122,7 +2059,9 @@ class ClaudeRelayService {
               )
             }
           }
-        }
+        },
+        0,
+        account
       )
     } catch (error) {
       // 客户端主动断开连接是正常情况，使用 INFO 级别
@@ -2133,6 +2072,10 @@ class ClaudeRelayService {
       }
       throw error
     } finally {
+      // 非 200、转换器提前退出和请求构造失败也必须释放重试快照。
+      if (bodyStoreId !== null) {
+        this.bodyStore.delete(bodyStoreId)
+      }
       // 📬 释放用户消息队列锁（兜底，正常情况下已在收到响应头后提前释放）
       if (queueLockAcquired && queueRequestId && selectedAccountId) {
         try {
@@ -2165,11 +2108,11 @@ class ClaudeRelayService {
     requestOptions = {},
     isDedicatedOfficialAccount = false,
     onResponseStart = null, // 📬 新增：收到响应头时的回调，用于提前释放队列锁
-    retryCount = 0 // 🔄 403 重试计数器
+    retryCount = 0,
+    accountSnapshot = null
   ) {
     const maxRetries = 2 // 最大重试次数
-    // 获取账户信息用于统一 User-Agent
-    const account = await claudeAccountService.getAccount(accountId)
+    const account = accountSnapshot || (await claudeAccountService.getAccount(accountId))
 
     // 请求模型所属的限流家族（opus/sonnet/haiku/fable），决定 429 记入哪个限流桶
     const requestModelFamily = getRateLimitModelFamily(body?.model)
@@ -2214,6 +2157,7 @@ class ClaudeRelayService {
       }
 
       const req = https.request(options, async (res) => {
+        res.once('error', reject)
         logger.debug(`🌊 Claude stream response status: ${res.statusCode}`)
 
         // 错误响应处理
@@ -2677,7 +2621,6 @@ class ClaudeRelayService {
           }
         }
 
-        let buffer = ''
         const allUsageData = [] // 收集所有的usage事件
         let currentUsageData = {} // 当前正在收集的usage数据
         let rateLimitDetected = false // 限流检测标志
@@ -2695,6 +2638,7 @@ class ClaudeRelayService {
           dataSource = res.pipe(zlib.createGunzip())
           dataSource.on('error', (err) => {
             logger.error('❌ Gzip decompression error in stream:', err.message)
+            reject(err)
             if (isStreamWritable(responseStream)) {
               responseStream.end()
             }
@@ -2703,43 +2647,17 @@ class ClaudeRelayService {
           dataSource = res.pipe(zlib.createInflate())
           dataSource.on('error', (err) => {
             logger.error('❌ Deflate decompression error in stream:', err.message)
+            reject(err)
             if (isStreamWritable(responseStream)) {
               responseStream.end()
             }
           })
         }
 
-        dataSource.on('data', (chunk) => {
+        const readSse = createClaudeSseReader(dataSource, responseStream, toolNameStreamTransformer)
+        const processChunk = (chunk) => {
           try {
-            const chunkStr = chunk.toString()
-
-            buffer += chunkStr
-
-            // 处理完整的SSE行
-            const lines = buffer.split('\n')
-            buffer = lines.pop() || '' // 保留最后的不完整行
-
-            // 转发已处理的完整行到客户端
-            if (lines.length > 0) {
-              if (isStreamWritable(responseStream)) {
-                const linesToForward = lines.join('\n') + (lines.length > 0 ? '\n' : '')
-                // 如果有流转换器，应用转换
-                if (toolNameStreamTransformer) {
-                  const transformed = toolNameStreamTransformer(linesToForward)
-                  if (transformed) {
-                    responseStream.write(transformed)
-                  }
-                } else {
-                  responseStream.write(linesToForward)
-                }
-              } else {
-                // 客户端连接已断开，记录警告（但仍继续解析usage）
-                logger.warn(
-                  `⚠️ [Official] Client disconnected during stream, skipping ${lines.length} lines for account: ${accountId}`
-                )
-              }
-            }
-
+            const lines = readSse(chunk)
             for (const line of lines) {
               // 解析SSE数据寻找usage信息
               if (line.startsWith('data:')) {
@@ -2852,22 +2770,11 @@ class ClaudeRelayService {
               )
             }
           }
-        })
-
+        }
+        dataSource.on('data', processChunk)
         dataSource.on('end', async () => {
           try {
-            // 处理缓冲区中剩余的数据
-            if (buffer.trim() && isStreamWritable(responseStream)) {
-              if (toolNameStreamTransformer) {
-                const transformed = toolNameStreamTransformer(buffer)
-                if (transformed) {
-                  responseStream.write(transformed)
-                }
-              } else {
-                responseStream.write(buffer)
-              }
-            }
-
+            processChunk()
             // 确保流正确结束
             if (isStreamWritable(responseStream)) {
               responseStream.end()
@@ -3157,12 +3064,21 @@ class ClaudeRelayService {
       })
 
       // 处理客户端断开连接
-      responseStream.on('close', () => {
+      const cancel = () => {
+        if (responseStream.writableEnded) {
+          return
+        }
         logger.debug('🔌 Client disconnected, cleaning up stream')
         if (!req.destroyed) {
           req.destroy(new Error('Client disconnected'))
         }
-      })
+        reject(new Error('Client disconnected'))
+      }
+      responseStream.once('close', cancel)
+      if (responseStream.destroyed) {
+        cancel()
+        return
+      }
 
       // 写入请求体
       req.write(bodyString)

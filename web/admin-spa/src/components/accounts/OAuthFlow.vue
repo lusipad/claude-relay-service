@@ -286,164 +286,8 @@
       </div>
     </div>
 
-    <!-- Gemini OAuth流程 -->
-    <div v-else-if="platform === 'gemini' || platform === 'gemini-antigravity'">
-      <div
-        class="rounded-lg border border-green-200 bg-green-50 p-6 dark:border-green-700 dark:bg-green-900/30"
-      >
-        <div class="flex items-start gap-4">
-          <div
-            class="flex h-10 w-10 flex-shrink-0 items-center justify-center rounded-lg bg-green-500"
-          >
-            <i class="fas fa-robot text-white" />
-          </div>
-          <div class="flex-1">
-            <h4 class="mb-3 font-semibold text-green-900 dark:text-green-200">Gemini 账户授权</h4>
-            <p class="mb-4 text-sm text-green-800 dark:text-green-300">
-              请按照以下步骤完成 Gemini 账户的授权：
-            </p>
-
-            <!-- 授权来源显示（由平台类型决定） -->
-            <div class="mb-4">
-              <p class="text-sm text-green-800 dark:text-green-300">
-                <i class="fas fa-info-circle mr-1"></i>
-                授权类型：<span class="font-semibold">{{
-                  platform === 'gemini-antigravity' ? 'Antigravity OAuth' : 'Gemini CLI OAuth'
-                }}</span>
-              </p>
-            </div>
-
-            <div class="space-y-4">
-              <!-- 步骤1: 生成授权链接 -->
-              <div
-                class="rounded-lg border border-green-300 bg-white/80 p-4 dark:border-green-600 dark:bg-gray-800/80"
-              >
-                <div class="flex items-start gap-3">
-                  <div
-                    class="flex h-6 w-6 flex-shrink-0 items-center justify-center rounded-full bg-green-600 text-xs font-bold text-white"
-                  >
-                    1
-                  </div>
-                  <div class="flex-1">
-                    <p class="mb-2 font-medium text-green-900 dark:text-green-200">
-                      点击下方按钮生成授权链接
-                    </p>
-                    <button
-                      v-if="!authUrl"
-                      class="btn btn-primary px-4 py-2 text-sm"
-                      :disabled="loading"
-                      @click="generateAuthUrl"
-                    >
-                      <i v-if="!loading" class="fas fa-link mr-2" />
-                      <div v-else class="loading-spinner mr-2" />
-                      {{ loading ? '生成中...' : '生成授权链接' }}
-                    </button>
-                    <div v-else class="space-y-3">
-                      <div class="flex items-center gap-2">
-                        <input
-                          class="form-input flex-1 bg-gray-50 font-mono text-xs dark:bg-gray-700"
-                          readonly
-                          type="text"
-                          :value="authUrl"
-                        />
-                        <button
-                          class="rounded-lg bg-gray-100 px-3 py-2 transition-colors hover:bg-gray-200 dark:bg-gray-700 dark:hover:bg-gray-600"
-                          title="复制链接"
-                          @click="copyAuthUrl"
-                        >
-                          <i :class="copied ? 'fas fa-check text-green-500' : 'fas fa-copy'" />
-                        </button>
-                      </div>
-                      <button
-                        class="text-xs text-green-600 hover:text-green-700"
-                        @click="regenerateAuthUrl"
-                      >
-                        <i class="fas fa-sync-alt mr-1" />重新生成
-                      </button>
-                    </div>
-                  </div>
-                </div>
-              </div>
-
-              <!-- 步骤2: 操作说明 -->
-              <div
-                class="rounded-lg border border-green-300 bg-white/80 p-4 dark:border-green-600 dark:bg-gray-800/80"
-              >
-                <div class="flex items-start gap-3">
-                  <div
-                    class="flex h-6 w-6 flex-shrink-0 items-center justify-center rounded-full bg-green-600 text-xs font-bold text-white"
-                  >
-                    2
-                  </div>
-                  <div class="flex-1">
-                    <p class="mb-2 font-medium text-green-900 dark:text-green-200">
-                      在浏览器中打开链接并完成授权
-                    </p>
-                    <p class="mb-2 text-sm text-green-700 dark:text-green-300">
-                      请在新标签页中打开授权链接，登录您的 Gemini 账户并授权。
-                    </p>
-                    <div
-                      class="rounded border border-yellow-300 bg-yellow-50 p-3 dark:border-yellow-700 dark:bg-yellow-900/30"
-                    >
-                      <p class="text-xs text-yellow-800 dark:text-yellow-300">
-                        <i class="fas fa-exclamation-triangle mr-1" />
-                        <strong>注意：</strong
-                        >如果您设置了代理，请确保浏览器也使用相同的代理访问授权页面。
-                      </p>
-                    </div>
-                  </div>
-                </div>
-              </div>
-
-              <!-- 步骤3: 输入授权码 -->
-              <div
-                class="rounded-lg border border-green-300 bg-white/80 p-4 dark:border-green-600 dark:bg-gray-800/80"
-              >
-                <div class="flex items-start gap-3">
-                  <div
-                    class="flex h-6 w-6 flex-shrink-0 items-center justify-center rounded-full bg-green-600 text-xs font-bold text-white"
-                  >
-                    3
-                  </div>
-                  <div class="flex-1">
-                    <p class="mb-2 font-medium text-green-900 dark:text-green-200">
-                      输入 Authorization Code
-                    </p>
-                    <p class="mb-3 text-sm text-green-700 dark:text-green-300">
-                      授权完成后，页面会显示一个 Authorization Code，请将其复制并粘贴到下方输入框：
-                    </p>
-                    <div class="space-y-3">
-                      <div>
-                        <label
-                          class="mb-2 block text-sm font-semibold text-gray-700 dark:text-gray-300"
-                        >
-                          <i class="fas fa-key mr-2 text-green-500" />Authorization Code
-                        </label>
-                        <textarea
-                          v-model="authCode"
-                          class="form-input w-full resize-none font-mono text-sm"
-                          placeholder="粘贴从Gemini页面获取的Authorization Code..."
-                          rows="3"
-                        />
-                      </div>
-                      <div class="mt-2 space-y-1">
-                        <p class="text-xs text-gray-600 dark:text-gray-400">
-                          <i class="fas fa-check-circle mr-1 text-green-500" />
-                          请粘贴从Gemini页面复制的Authorization Code
-                        </p>
-                      </div>
-                    </div>
-                  </div>
-                </div>
-              </div>
-            </div>
-          </div>
-        </div>
-      </div>
-    </div>
-
-    <!-- OpenAI / Grok OAuth流程 -->
-    <div v-else-if="platform === 'openai' || platform === 'grok'">
+    <!-- Codex OAuth流程 -->
+    <div v-else-if="platform === 'openai'">
       <div
         class="rounded-lg border border-orange-200 bg-orange-50 p-6 dark:border-orange-700 dark:bg-orange-900/30"
       >
@@ -454,11 +298,9 @@
             <i class="fas fa-brain text-white" />
           </div>
           <div class="flex-1">
-            <h4 class="mb-3 font-semibold text-orange-900 dark:text-orange-200">
-              {{ platform === 'grok' ? 'Grok / xAI 账户授权' : 'OpenAI 账户授权' }}
-            </h4>
+            <h4 class="mb-3 font-semibold text-orange-900 dark:text-orange-200">OpenAI 账户授权</h4>
             <p class="mb-4 text-sm text-orange-800 dark:text-orange-300">
-              请按照以下步骤完成 {{ platform === 'grok' ? 'xAI / Grok' : 'OpenAI' }} 账户的授权：
+              请按照以下步骤完成 OpenAI 账户的授权：
             </p>
 
             <div class="space-y-4">
@@ -528,8 +370,7 @@
                       在浏览器中打开链接并完成授权
                     </p>
                     <p class="mb-2 text-sm text-orange-700 dark:text-orange-300">
-                      请在新标签页中打开授权链接，登录您的
-                      {{ platform === 'grok' ? 'xAI / Grok' : 'OpenAI' }} 账户并授权。
+                      请在新标签页中打开授权链接，登录您的 OpenAI 账户并授权。
                     </p>
                     <div
                       class="mb-3 rounded border border-amber-300 bg-amber-50 p-3 dark:border-amber-700 dark:bg-amber-900/30"
@@ -540,11 +381,7 @@
                       </p>
                       <p class="mt-2 text-xs text-amber-700 dark:text-amber-400">
                         当浏览器地址栏变为
-                        <strong class="font-mono">{{
-                          platform === 'grok'
-                            ? 'http://127.0.0.1:56121/...'
-                            : 'http://localhost:1455/...'
-                        }}</strong>
+                        <strong class="font-mono">http://localhost:1455/...</strong>
                         开头时，表示授权已完成。
                       </p>
                     </div>
@@ -577,11 +414,7 @@
                     </p>
                     <p class="mb-3 text-sm text-orange-700 dark:text-orange-300">
                       授权完成后，当页面地址变为
-                      <strong class="font-mono">{{
-                        platform === 'grok'
-                          ? 'http://127.0.0.1:56121/...'
-                          : 'http://localhost:1455/...'
-                      }}</strong>
+                      <strong class="font-mono">http://localhost:1455/...</strong>
                       时：
                     </p>
                     <div class="space-y-3">
@@ -627,170 +460,6 @@
       </div>
     </div>
 
-    <!-- Droid OAuth流程 -->
-    <div v-else-if="platform === 'droid'">
-      <div
-        class="rounded-lg border border-cyan-200 bg-cyan-50 p-6 dark:border-cyan-700 dark:bg-cyan-900/30"
-      >
-        <div class="flex items-start gap-4">
-          <div
-            class="flex h-10 w-10 flex-shrink-0 items-center justify-center rounded-lg bg-cyan-500"
-          >
-            <i class="fas fa-robot text-white" />
-          </div>
-          <div class="flex-1">
-            <h4 class="mb-3 font-semibold text-cyan-900 dark:text-cyan-200">Droid 账户授权</h4>
-            <p class="mb-4 text-sm text-cyan-800 dark:text-cyan-300">
-              请按照以下步骤完成 Factory (Droid) 账户的授权：
-            </p>
-
-            <div class="space-y-4">
-              <!-- 步骤1: 生成授权链接 -->
-              <div
-                class="rounded-lg border border-cyan-300 bg-white/80 p-4 dark:border-cyan-600 dark:bg-gray-800/80"
-              >
-                <div class="flex items-start gap-3">
-                  <div
-                    class="flex h-6 w-6 flex-shrink-0 items-center justify-center rounded-full bg-cyan-600 text-xs font-bold text-white"
-                  >
-                    1
-                  </div>
-                  <div class="flex-1">
-                    <p class="mb-2 font-medium text-cyan-900 dark:text-cyan-200">
-                      点击下方按钮生成授权链接
-                    </p>
-                    <button
-                      v-if="!authUrl"
-                      class="btn btn-primary px-4 py-2 text-sm"
-                      :disabled="loading"
-                      @click="generateAuthUrl"
-                    >
-                      <i v-if="!loading" class="fas fa-link mr-2" />
-                      <div v-else class="loading-spinner mr-2" />
-                      {{ loading ? '生成中...' : '生成授权链接' }}
-                    </button>
-                    <div v-else class="space-y-4">
-                      <div class="space-y-2">
-                        <label class="text-xs font-semibold text-gray-600 dark:text-gray-300"
-                          >授权链接</label
-                        >
-                        <div
-                          class="flex flex-col gap-2 rounded-md border border-cyan-200 bg-white p-3 dark:border-cyan-700 dark:bg-gray-800"
-                        >
-                          <div class="flex items-center gap-2">
-                            <input
-                              class="form-input flex-1 bg-gray-50 font-mono text-xs dark:bg-gray-700"
-                              readonly
-                              type="text"
-                              :value="authUrl"
-                            />
-                            <button
-                              class="rounded-lg bg-gray-100 px-3 py-2 transition-colors hover:bg-gray-200 dark:bg-gray-700 dark:hover:bg-gray-600"
-                              title="复制链接"
-                              @click="copyAuthUrl"
-                            >
-                              <i :class="copied ? 'fas fa-check text-green-500' : 'fas fa-copy'" />
-                            </button>
-                          </div>
-                          <div class="flex flex-wrap items-center gap-2">
-                            <button
-                              class="inline-flex items-center gap-1 rounded-md border border-cyan-200 bg-white px-3 py-1.5 text-xs font-medium text-cyan-600 shadow-sm transition-colors hover:border-cyan-300 hover:bg-cyan-50 dark:border-cyan-700 dark:bg-cyan-900/40 dark:text-cyan-200 dark:hover:border-cyan-500 dark:hover:bg-cyan-900/60"
-                              @click="openVerificationPage"
-                            >
-                              <i class="fas fa-external-link-alt text-xs" /> 在新标签中打开
-                            </button>
-                            <button
-                              class="inline-flex items-center gap-1 rounded-md px-3 py-1.5 text-xs font-medium text-cyan-600 transition-colors hover:text-cyan-700 dark:text-cyan-300 dark:hover:text-cyan-200"
-                              @click="regenerateAuthUrl"
-                            >
-                              <i class="fas fa-sync-alt text-xs" />重新生成
-                            </button>
-                          </div>
-                        </div>
-                      </div>
-                      <div class="space-y-2">
-                        <label class="text-xs font-semibold text-gray-600 dark:text-gray-300"
-                          >授权验证码</label
-                        >
-                        <div
-                          class="flex items-center justify-between rounded-md border border-cyan-200 bg-cyan-50 px-4 py-3 dark:border-cyan-700 dark:bg-cyan-900/30"
-                        >
-                          <span
-                            class="font-mono text-xl font-semibold text-cyan-700 dark:text-cyan-200"
-                          >
-                            {{ userCode || '------' }}
-                          </span>
-                          <button
-                            class="rounded-lg bg-white px-3 py-1 text-sm text-cyan-600 transition-colors hover:bg-cyan-100 dark:bg-cyan-800 dark:text-cyan-200 dark:hover:bg-cyan-700"
-                            @click="copyUserCode"
-                          >
-                            <i class="fas fa-copy mr-1" />复制
-                          </button>
-                        </div>
-                      </div>
-                      <div
-                        class="flex items-center justify-between text-xs text-gray-500 dark:text-gray-400"
-                      >
-                        <span>
-                          <i class="fas fa-hourglass-half mr-1 text-cyan-500" />
-                          剩余有效期：{{ formattedCountdown }}
-                        </span>
-                      </div>
-                    </div>
-                  </div>
-                </div>
-              </div>
-
-              <!-- 步骤2: 访问链接并授权 -->
-              <div
-                class="rounded-lg border border-cyan-300 bg-white/80 p-4 dark:border-cyan-600 dark:bg-gray-800/80"
-              >
-                <div class="flex items-start gap-3">
-                  <div
-                    class="flex h-6 w-6 flex-shrink-0 items-center justify-center rounded-full bg-cyan-600 text-xs font-bold text-white"
-                  >
-                    2
-                  </div>
-                  <div class="flex-1">
-                    <p class="mb-2 font-medium text-cyan-900 dark:text-cyan-200">
-                      在浏览器中打开链接并完成授权
-                    </p>
-                    <div class="space-y-2 text-sm text-cyan-700 dark:text-cyan-300">
-                      <p>
-                        在浏览器中打开授权页面，输入上方验证码并登录 Factory / Droid
-                        账户，最后点击允许授权。
-                      </p>
-                    </div>
-                  </div>
-                </div>
-              </div>
-
-              <!-- 步骤3: 输入授权结果 -->
-              <div
-                class="rounded-lg border border-cyan-300 bg-white/80 p-4 dark:border-cyan-600 dark:bg-gray-800/80"
-              >
-                <div class="flex items-start gap-3">
-                  <div
-                    class="flex h-6 w-6 flex-shrink-0 items-center justify-center rounded-full bg-cyan-600 text-xs font-bold text-white"
-                  >
-                    3
-                  </div>
-                  <div class="flex-1">
-                    <p class="mb-2 font-medium text-cyan-900 dark:text-cyan-200">
-                      完成授权后点击下方“完成授权”按钮，系统会自动获取访问令牌。
-                    </p>
-                    <p class="text-xs text-gray-500 dark:text-gray-400">
-                      若提示授权仍在等待确认，请稍候片刻后系统会自动重试。
-                    </p>
-                  </div>
-                </div>
-              </div>
-            </div>
-          </div>
-        </div>
-      </div>
-    </div>
-
     <div class="flex gap-3 pt-4">
       <button
         class="flex-1 rounded-xl bg-gray-100 px-6 py-3 font-semibold text-gray-700 transition-colors hover:bg-gray-200 dark:bg-gray-800 dark:text-gray-300 dark:hover:bg-gray-700"
@@ -815,7 +484,7 @@
 </template>
 
 <script setup>
-import { ref, computed, watch, onBeforeUnmount } from 'vue'
+import { ref, computed, watch } from 'vue'
 import { showToast } from '@/utils/tools'
 import { useAccountsStore } from '@/stores/accounts'
 
@@ -840,20 +509,7 @@ const exchanging = ref(false)
 const authUrl = ref('')
 const authCode = ref('')
 const copied = ref(false)
-// oauthProvider is now derived from platform prop
-const geminiOauthProvider = computed(() => {
-  if (props.platform === 'gemini-antigravity') {
-    return 'antigravity'
-  }
-  return 'gemini-cli'
-})
 const sessionId = ref('') // 保存sessionId用于后续交换
-const userCode = ref('')
-const verificationUri = ref('')
-const verificationUriComplete = ref('')
-const remainingSeconds = ref(0)
-let countdownTimer = null
-
 // Cookie自动授权相关状态
 const authMethod = ref('manual') // 'manual' | 'cookie'
 const sessionKey = ref('')
@@ -872,49 +528,11 @@ const parsedSessionKeyCount = computed(() => {
 
 // 计算是否可以交换code
 const canExchange = computed(() => {
-  if (props.platform === 'droid') {
-    return !!sessionId.value
-  }
   return authUrl.value && authCode.value.trim()
 })
 
-const formattedCountdown = computed(() => {
-  if (!remainingSeconds.value || remainingSeconds.value <= 0) {
-    return '00:00'
-  }
-  const minutes = Math.floor(remainingSeconds.value / 60)
-  const seconds = remainingSeconds.value % 60
-  return `${minutes.toString().padStart(2, '0')}:${seconds.toString().padStart(2, '0')}`
-})
-
-const startCountdown = (seconds) => {
-  stopCountdown()
-  if (!seconds || seconds <= 0) {
-    remainingSeconds.value = 0
-    return
-  }
-
-  remainingSeconds.value = Math.floor(seconds)
-  countdownTimer = setInterval(() => {
-    if (remainingSeconds.value <= 1) {
-      remainingSeconds.value = 0
-      stopCountdown()
-    } else {
-      remainingSeconds.value -= 1
-    }
-  }, 1000)
-}
-
-const stopCountdown = () => {
-  if (countdownTimer) {
-    clearInterval(countdownTimer)
-    countdownTimer = null
-  }
-}
-
 // 监听授权码输入，自动提取URL中的code参数
 watch(authCode, (newValue) => {
-  if (props.platform === 'droid') return
   if (!newValue || typeof newValue !== 'string') return
 
   const trimmedValue = newValue.trim()
@@ -951,13 +569,7 @@ watch(authCode, (newValue) => {
         console.error('Failed to parse URL:', error)
         showToast('链接格式错误，请检查是否为完整的 URL', 'error')
       }
-    } else if (
-      props.platform === 'gemini' ||
-      props.platform === 'gemini-antigravity' ||
-      props.platform === 'openai' ||
-      props.platform === 'grok'
-    ) {
-      // Gemini 和 OpenAI 平台可能使用不同的回调URL
+    } else if (props.platform === 'openai') {
       // 尝试从任何URL中提取code参数
       try {
         const url = new URL(trimmedValue)
@@ -980,13 +592,8 @@ watch(authCode, (newValue) => {
 
 // 生成授权URL
 const generateAuthUrl = async () => {
-  stopCountdown()
   authUrl.value = ''
   authCode.value = ''
-  userCode.value = ''
-  verificationUri.value = ''
-  verificationUriComplete.value = ''
-  remainingSeconds.value = 0
   sessionId.value = ''
   copied.value = false
   loading.value = true
@@ -1007,28 +614,9 @@ const generateAuthUrl = async () => {
       const result = await accountsStore.generateClaudeAuthUrl(proxyConfig)
       authUrl.value = result.authUrl
       sessionId.value = result.sessionId
-    } else if (props.platform === 'gemini' || props.platform === 'gemini-antigravity') {
-      const result = await accountsStore.generateGeminiAuthUrl({
-        ...proxyConfig,
-        oauthProvider: geminiOauthProvider.value
-      })
-      authUrl.value = result.authUrl
-      sessionId.value = result.sessionId
     } else if (props.platform === 'openai') {
       const result = await accountsStore.generateOpenAIAuthUrl(proxyConfig)
       authUrl.value = result.authUrl
-      sessionId.value = result.sessionId
-    } else if (props.platform === 'grok') {
-      const result = await accountsStore.generateGrokAuthUrl(proxyConfig)
-      authUrl.value = result.authUrl
-      sessionId.value = result.sessionId
-    } else if (props.platform === 'droid') {
-      const result = await accountsStore.generateDroidAuthUrl(proxyConfig)
-      authUrl.value = result.verificationUriComplete || result.verificationUri
-      verificationUri.value = result.verificationUri
-      verificationUriComplete.value = result.verificationUriComplete || result.verificationUri
-      userCode.value = result.userCode
-      startCountdown(result.expiresIn || 300)
       sessionId.value = result.sessionId
     }
   } catch (error) {
@@ -1038,17 +626,10 @@ const generateAuthUrl = async () => {
   }
 }
 
-// onGeminiOauthProviderChange removed - oauthProvider is now computed from platform
-
 // 重新生成授权URL
 const regenerateAuthUrl = () => {
-  stopCountdown()
   authUrl.value = ''
   authCode.value = ''
-  userCode.value = ''
-  verificationUri.value = ''
-  verificationUriComplete.value = ''
-  remainingSeconds.value = 0
   sessionId.value = ''
   generateAuthUrl()
 }
@@ -1082,33 +663,6 @@ const copyAuthUrl = async () => {
   }
 }
 
-const copyUserCode = async () => {
-  if (!userCode.value) {
-    showToast('请先生成授权验证码', 'warning')
-    return
-  }
-  try {
-    await navigator.clipboard.writeText(userCode.value)
-    showToast('验证码已复制', 'success')
-  } catch (error) {
-    const input = document.createElement('input')
-    input.value = userCode.value
-    document.body.appendChild(input)
-    input.select()
-    document.execCommand('copy')
-    document.body.removeChild(input)
-    showToast('验证码已复制', 'success')
-  }
-}
-
-const openVerificationPage = () => {
-  if (verificationUriComplete.value) {
-    window.open(verificationUriComplete.value, '_blank', 'noopener')
-  } else if (verificationUri.value) {
-    window.open(verificationUri.value, '_blank', 'noopener')
-  }
-}
-
 // 交换授权码
 const exchangeCode = async () => {
   if (!canExchange.value) return
@@ -1123,21 +677,10 @@ const exchangeCode = async () => {
         sessionId: sessionId.value,
         callbackUrl: authCode.value.trim()
       }
-    } else if (props.platform === 'gemini' || props.platform === 'gemini-antigravity') {
-      // Gemini/Antigravity使用code和sessionId
+    } else if (props.platform === 'openai') {
+      // Codex 使用 code 和 sessionId
       data = {
         code: authCode.value.trim(),
-        sessionId: sessionId.value,
-        oauthProvider: geminiOauthProvider.value
-      }
-    } else if (props.platform === 'openai' || props.platform === 'grok') {
-      // OpenAI / Grok 使用 code 和 sessionId
-      data = {
-        code: authCode.value.trim(),
-        sessionId: sessionId.value
-      }
-    } else if (props.platform === 'droid') {
-      data = {
         sessionId: sessionId.value
       }
     }
@@ -1156,31 +699,8 @@ const exchangeCode = async () => {
     let tokenInfo
     if (props.platform === 'claude') {
       tokenInfo = await accountsStore.exchangeClaudeCode(data)
-    } else if (props.platform === 'gemini' || props.platform === 'gemini-antigravity') {
-      tokenInfo = await accountsStore.exchangeGeminiCode(data)
-      // 附加 oauthProvider 信息到 tokenInfo
-      if (tokenInfo) {
-        tokenInfo.oauthProvider = geminiOauthProvider.value
-      }
     } else if (props.platform === 'openai') {
       tokenInfo = await accountsStore.exchangeOpenAICode(data)
-    } else if (props.platform === 'grok') {
-      tokenInfo = await accountsStore.exchangeGrokCode(data)
-    } else if (props.platform === 'droid') {
-      const response = await accountsStore.exchangeDroidCode(data)
-      if (!response.success) {
-        if (response.pending) {
-          const message = response.message || '授权尚未完成，请在浏览器确认后稍候再次尝试。'
-          showToast(message, 'info')
-          if (typeof response.expiresIn === 'number' && response.expiresIn >= 0) {
-            startCountdown(response.expiresIn)
-          }
-          return
-        }
-        throw new Error(response.message || '授权失败，请重试')
-      }
-      tokenInfo = response.data
-      stopCountdown()
     }
 
     if (!tokenInfo) {
@@ -1195,10 +715,6 @@ const exchangeCode = async () => {
     exchanging.value = false
   }
 }
-
-onBeforeUnmount(() => {
-  stopCountdown()
-})
 
 // Cookie自动授权处理（支持批量）
 const handleCookieAuth = async () => {

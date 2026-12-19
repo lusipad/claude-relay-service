@@ -106,11 +106,14 @@ export default defineConfig(({ mode }) => {
       rollupOptions: {
         output: {
           manualChunks(id) {
-            // 将 vue 相关的库打包到一起
+            // 共享的 CommonJS 辅助函数不能放进导出模块，否则首次加载会下载整个 Excel 库。
+            if (id.includes('commonjsHelpers')) return 'vendor'
             if (id.includes('node_modules')) {
-              if (id.includes('element-plus')) {
-                return 'element-plus'
+              if (id.includes('/xlsx-js-style/')) {
+                return 'excel-export'
               }
+              // 由 Rollup 按使用页面拆分 Element Plus 组件和样式。
+              if (id.includes('/element-plus/')) return undefined
               if (id.includes('chart.js')) {
                 return 'chart'
               }

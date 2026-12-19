@@ -495,7 +495,15 @@ describe('ConcurrencyQueue Integration Tests', () => {
   // 第三部分：真实 Redis 集成测试（可选）
   // ============================================
   describe('Part 3: Real Redis Integration Tests', () => {
-    const skipRealRedis = !process.env.REDIS_TEST
+    const skipRealRedis = !process.env.REDIS_TEST && !process.env.REDIS_SERVER_BIN
+    let instance
+    afterAll(async () => {
+      if (instance) {
+        redis.isConnected = false
+        redis.client = null
+        await instance.stop()
+      }
+    })
 
     // 辅助函数：检查 Redis 连接
     async function checkRedisConnection() {
@@ -517,6 +525,11 @@ describe('ConcurrencyQueue Integration Tests', () => {
         return
       }
 
+      if (process.env.REDIS_SERVER_BIN) {
+        instance = await require('../scripts/bench-redis').startRedis()
+        redis.client = instance.client
+        redis.isConnected = true
+      }
       const connected = await checkRedisConnection()
       if (!connected) {
         console.log('⚠️  Redis not connected, skipping real Redis tests')

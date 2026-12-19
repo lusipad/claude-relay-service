@@ -67,27 +67,14 @@ const config = {
     }
   },
 
-  // ☁️ Bedrock API配置
-  bedrock: {
-    enabled: process.env.CLAUDE_CODE_USE_BEDROCK === '1',
-    defaultRegion: process.env.AWS_REGION || 'us-east-1',
-    smallFastModelRegion: process.env.ANTHROPIC_SMALL_FAST_MODEL_AWS_REGION,
-    defaultModel: process.env.ANTHROPIC_MODEL || 'us.anthropic.claude-sonnet-4-20250514-v1:0',
-    smallFastModel:
-      process.env.ANTHROPIC_SMALL_FAST_MODEL || 'us.anthropic.claude-3-5-haiku-20241022-v1:0',
-    maxOutputTokens: parseInt(process.env.CLAUDE_CODE_MAX_OUTPUT_TOKENS) || 4096,
-    maxThinkingTokens: parseInt(process.env.MAX_THINKING_TOKENS) || 1024,
-    enablePromptCaching: process.env.DISABLE_PROMPT_CACHING !== '1'
-  },
-
   // 🌐 代理配置
   proxy: {
     timeout: parseInt(process.env.DEFAULT_PROXY_TIMEOUT) || 600000, // 10分钟
     maxRetries: parseInt(process.env.MAX_PROXY_RETRIES) || 3,
-    // 连接池与 Keep-Alive 配置（默认关闭，需要显式开启）
+    // 连接池与 Keep-Alive 配置（默认开启，可通过环境变量关闭）
     keepAlive: (() => {
       if (process.env.PROXY_KEEP_ALIVE === undefined || process.env.PROXY_KEEP_ALIVE === '') {
-        return false
+        return true
       }
       return process.env.PROXY_KEEP_ALIVE === 'true'
     })(),

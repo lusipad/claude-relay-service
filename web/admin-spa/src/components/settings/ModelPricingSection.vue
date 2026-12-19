@@ -196,13 +196,11 @@ const sortAsc = ref(true)
 const platformTabs = [
   { key: 'all', label: '全部' },
   { key: 'claude', label: 'Claude' },
-  { key: 'gemini', label: 'Gemini' },
-  { key: 'openai', label: 'OpenAI' },
-  { key: 'other', label: '其他' }
+  { key: 'openai', label: 'Codex / OpenAI' }
 ]
 
 // ========== 计算属性 ==========
-const modelCount = computed(() => Object.keys(pricingData.value).length)
+const modelCount = computed(() => allModels.value.length)
 
 const lastUpdated = computed(() => {
   if (!pricingStatus.value.lastUpdated) return '未知'
@@ -210,15 +208,17 @@ const lastUpdated = computed(() => {
 })
 
 const allModels = computed(() =>
-  Object.entries(pricingData.value).map(([name, data]) => ({
-    name,
-    provider: detectProvider(name),
-    inputCost: (data.input_cost_per_token || 0) * 1e6,
-    outputCost: (data.output_cost_per_token || 0) * 1e6,
-    cacheCreateCost: (data.cache_creation_input_token_cost || 0) * 1e6,
-    cacheReadCost: (data.cache_read_input_token_cost || 0) * 1e6,
-    maxTokens: data.max_tokens || data.max_output_tokens || 0
-  }))
+  Object.entries(pricingData.value)
+    .filter(([name]) => detectProvider(name))
+    .map(([name, data]) => ({
+      name,
+      provider: detectProvider(name),
+      inputCost: (data.input_cost_per_token || 0) * 1e6,
+      outputCost: (data.output_cost_per_token || 0) * 1e6,
+      cacheCreateCost: (data.cache_creation_input_token_cost || 0) * 1e6,
+      cacheReadCost: (data.cache_read_input_token_cost || 0) * 1e6,
+      maxTokens: data.max_tokens || data.max_output_tokens || 0
+    }))
 )
 
 const filteredModels = computed(() => {
@@ -226,26 +226,8 @@ const filteredModels = computed(() => {
 
   // 平台筛选
   if (activePlatform.value !== 'all') {
-    const platformFilters = {
-      claude: (n) => n.includes('claude'),
-      gemini: (n) => n.includes('gemini'),
-      openai: (n) =>
-        n.includes('gpt') ||
-        n.includes('o1') ||
-        n.includes('o3') ||
-        n.includes('o4') ||
-        n.includes('codex'),
-      other: (n) =>
-        !n.includes('claude') &&
-        !n.includes('gemini') &&
-        !n.includes('gpt') &&
-        !n.includes('o1') &&
-        !n.includes('o3') &&
-        !n.includes('o4') &&
-        !n.includes('codex')
-    }
-    const filter = platformFilters[activePlatform.value]
-    if (filter) models = models.filter((m) => filter(m.name.toLowerCase()))
+    const provider = activePlatform.value === 'claude' ? 'Anthropic' : 'OpenAI'
+    models = models.filter((model) => model.provider === provider)
   }
 
   // 搜索筛选
@@ -278,20 +260,8 @@ const sortedModels = computed(() => {
 
 // ========== 方法 ==========
 const detectProvider = (name) => {
-  const n = name.toLowerCase()
-  if (n.includes('claude')) return 'Anthropic'
-  if (n.includes('gemini')) return 'Google'
-  if (
-    n.includes('gpt') ||
-    n.includes('o1') ||
-    n.includes('o3') ||
-    n.includes('o4') ||
-    n.includes('codex')
-  )
-    return 'OpenAI'
-  if (n.includes('deepseek')) return 'DeepSeek'
-  if (n.includes('llama') || n.includes('meta')) return 'Meta'
-  if (n.includes('mistral')) return 'Mistral'
+  if (/^(?:anthropic\/)?claude-/i.test(name)) return 'Anthropic'
+  if (/^(?:openai\/)?(?:gpt-|chatgpt-|codex(?:-|$)|o[134](?:-|$))/i.test(name)) return 'OpenAI'
   return ''
 }
 

@@ -84,7 +84,7 @@ class AccountTestSchedulerService {
    */
   async _refreshAllTasks() {
     try {
-      const platforms = ['claude', 'gemini', 'openai']
+      const platforms = ['claude', 'openai']
       const activeAccountKeys = new Set()
 
       // 并行加载所有平台的配置
@@ -212,9 +212,6 @@ class AccountTestSchedulerService {
         case 'claude':
           testResult = await this._testClaudeAccount(accountId, model)
           break
-        case 'gemini':
-          testResult = await this._testGeminiAccount(accountId, model)
-          break
         case 'openai':
           testResult = await this._testOpenAIAccount(accountId, model)
           break
@@ -271,21 +268,6 @@ class AccountTestSchedulerService {
   async _testClaudeAccount(accountId, model) {
     const claudeRelayService = require('./relay/claudeRelayService')
     return await claudeRelayService.testAccountConnectionSync(accountId, model)
-  }
-
-  /**
-   * 测试 Gemini 账户
-   * @param {string} _accountId
-   * @param {string} _model
-   * @private
-   */
-  async _testGeminiAccount(_accountId, _model) {
-    // Gemini 测试暂时返回未实现
-    return {
-      success: false,
-      error: 'Gemini scheduled test not implemented yet',
-      timestamp: new Date().toISOString()
-    }
   }
 
   /**

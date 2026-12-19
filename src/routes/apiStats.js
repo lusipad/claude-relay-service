@@ -34,9 +34,7 @@ router.get('/models', (req, res) => {
     success: true,
     data: {
       claude: modelsConfig.CLAUDE_MODELS,
-      gemini: modelsConfig.GEMINI_MODELS,
       openai: modelsConfig.OPENAI_MODELS,
-      other: modelsConfig.OTHER_MODELS,
       all: modelsConfig.getAllModels(),
       platforms: modelsConfig.PLATFORM_TEST_MODELS
     }
@@ -540,10 +538,6 @@ router.post('/api/user-stats', async (req, res) => {
           fullKeyData.claudeAccountId && fullKeyData.claudeAccountId !== ''
             ? fullKeyData.claudeAccountId
             : null,
-        geminiAccountId:
-          fullKeyData.geminiAccountId && fullKeyData.geminiAccountId !== ''
-            ? fullKeyData.geminiAccountId
-            : null,
         openaiAccountId:
           fullKeyData.openaiAccountId && fullKeyData.openaiAccountId !== ''
             ? fullKeyData.openaiAccountId
@@ -1005,158 +999,6 @@ router.post('/api-key/test', async (req, res) => {
     }
 
     res.write(`data: ${JSON.stringify({ type: 'error', error: errorMsg })}\n\n`)
-    res.end()
-  }
-})
-
-// 🧪 Gemini API Key 端点测试接口
-router.post('/api-key/test-gemini', async (req, res) => {
-  const config = require('../../config/config')
-  const { createGeminiTestPayload } = require('../utils/testPayloadHelper')
-
-  try {
-    const { apiKey, model = 'gemini-2.5-pro', prompt = 'hi' } = req.body
-    const maxTokens = sanitizeMaxTokens(req.body.maxTokens)
-
-    if (!apiKey) {
-      return res.status(400).json({
-        error: 'API Key is required',
-        message: 'Please provide your API Key'
-      })
-    }
-
-    if (typeof apiKey !== 'string' || apiKey.length < 10 || apiKey.length > 512) {
-      return res.status(400).json({
-        error: 'Invalid API key format',
-        message: 'API key format is invalid'
-      })
-    }
-
-    const validation = await apiKeyService.validateApiKeyForStats(apiKey)
-    if (!validation.valid) {
-      return res.status(401).json({
-        error: 'Invalid API key',
-        message: validation.error
-      })
-    }
-
-    // 检查 Gemini 权限
-    if (!apiKeyService.hasPermission(validation.keyData.permissions, 'gemini')) {
-      return res.status(403).json({
-        error: 'Permission denied',
-        message: 'This API key does not have Gemini permission'
-      })
-    }
-
-    logger.api(
-      `🧪 Gemini API Key test started for: ${validation.keyData.name} (${validation.keyData.id})`
-    )
-
-    const port = config.server.port || 3000
-    const apiUrl = `http://127.0.0.1:${port}/gemini/v1/models/${model}:streamGenerateContent?alt=sse`
-
-    // 设置 SSE 响应头
-    res.writeHead(200, {
-      'Content-Type': 'text/event-stream',
-      'Cache-Control': 'no-cache',
-      Connection: 'keep-alive',
-      'X-Accel-Buffering': 'no'
-    })
-
-    res.write(`data: ${JSON.stringify({ type: 'test_start', message: 'Test started' })}\n\n`)
-
-    const axios = require('axios')
-    const payload = createGeminiTestPayload(model, { prompt, maxTokens })
-
-    try {
-      const response = await axios.post(apiUrl, payload, {
-        headers: {
-          'Content-Type': 'application/json',
-          'x-api-key': apiKey
-        },
-        timeout: 60000,
-        responseType: 'stream',
-        validateStatus: () => true
-      })
-
-      if (response.status !== 200) {
-        const chunks = []
-        response.data.on('data', (chunk) => chunks.push(chunk))
-        response.data.on('end', () => {
-          const errorData = Buffer.concat(chunks).toString()
-          let errorMsg = `API Error: ${response.status}`
-          try {
-            const json = JSON.parse(errorData)
-            errorMsg = extractErrorMessage(json, errorMsg)
-          } catch {
-            if (errorData.length < 200) {
-              errorMsg = errorData || errorMsg
-            }
-          }
-          res.write(
-            `data: ${JSON.stringify({ type: 'test_complete', success: false, error: sanitizeErrorMsg(errorMsg) })}\n\n`
-          )
-          res.end()
-        })
-        return
-      }
-
-      let buffer = ''
-      response.data.on('data', (chunk) => {
-        buffer += chunk.toString()
-        const lines = buffer.split('\n')
-        buffer = lines.pop() || ''
-
-        for (const line of lines) {
-          if (!line.startsWith('data:')) {
-            continue
-          }
-          const jsonStr = line.substring(5).trim()
-          if (!jsonStr || jsonStr === '[DONE]') {
-            continue
-          }
-
-          try {
-            const data = JSON.parse(jsonStr)
-            // Gemini 格式: candidates[0].content.parts[0].text
-            const text = data.candidates?.[0]?.content?.parts?.[0]?.text
-            if (text) {
-              res.write(`data: ${JSON.stringify({ type: 'content', text })}\n\n`)
-            }
-          } catch {
-            // ignore
-          }
-        }
-      })
-
-      response.data.on('end', () => {
-        res.write(`data: ${JSON.stringify({ type: 'test_complete', success: true })}\n\n`)
-        res.end()
-      })
-
-      response.data.on('error', (err) => {
-        res.write(
-          `data: ${JSON.stringify({ type: 'test_complete', success: false, error: getSafeMessage(err) })}\n\n`
-        )
-        res.end()
-      })
-    } catch (axiosError) {
-      res.write(
-        `data: ${JSON.stringify({ type: 'test_complete', success: false, error: getSafeMessage(axiosError) })}\n\n`
-      )
-      res.end()
-    }
-  } catch (error) {
-    logger.error('❌ Gemini API Key test failed:', error)
-
-    if (!res.headersSent) {
-      return res.status(500).json({
-        error: 'Test failed',
-        message: getSafeMessage(error)
-      })
-    }
-
-    res.write(`data: ${JSON.stringify({ type: 'error', error: getSafeMessage(error) })}\n\n`)
     res.end()
   }
 })

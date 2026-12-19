@@ -2,6 +2,7 @@ const crypto = require('crypto')
 const { v4: uuidv4 } = require('uuid')
 const config = require('../../config/config')
 const redis = require('../models/redis')
+const apiKeyStore = require('../models/apiKeyHotPath')
 const logger = require('../utils/logger')
 const serviceRatesService = require('./serviceRatesService')
 const requestDetailService = require('./requestDetailService')
@@ -89,10 +90,13 @@ function normalizePermissions(permissions) {
 /**
  * 检查是否有访问特定服务的权限
  * @param {string|array} permissions - 权限数据
- * @param {string} service - 服务名称（claude/gemini/openai/droid/grok）
+ * @param {string} service - 服务名称（claude/openai）
  * @returns {boolean} - 是否有权限
  */
 function hasPermission(permissions, service) {
+  if (service !== 'claude' && service !== 'openai') {
+    return false
+  }
   const perms = normalizePermissions(permissions)
   return perms.length === 0 || perms.includes(service) // 空数组 = 全部服务
 }
@@ -439,30 +443,15 @@ class ApiKeyService {
       const totalCostLimit = parseFloat(keyData.totalCostLimit || 0)
       const weeklyOpusCostLimit = parseFloat(keyData.weeklyOpusCostLimit || 0)
 
-      const costQueries = []
-      if (dailyCostLimit > 0) {
-        costQueries.push(redis.getDailyCost(keyData.id).then((v) => ({ dailyCost: v || 0 })))
-      }
-      if (totalCostLimit > 0) {
-        costQueries.push(redis.getCostStats(keyData.id).then((v) => ({ totalCost: v?.total || 0 })))
-      }
-      if (weeklyOpusCostLimit > 0) {
-        const resetDay = parseInt(keyData.weeklyResetDay || 1)
-        const resetHour = parseInt(keyData.weeklyResetHour || 0)
-        costQueries.push(
-          redis
-            .getWeeklyOpusCost(keyData.id, resetDay, resetHour)
-            .then((v) => ({ weeklyOpusCost: v || 0 }))
-        )
-      }
-
       const costData =
-        costQueries.length > 0 ? Object.assign({}, ...(await Promise.all(costQueries))) : {}
-
-      // 更新最后使用时间（优化：只在实际API调用时更新，而不是验证时）
-      // 注意：lastUsedAt的更新已移至recordUsage方法中
-
-      logger.api(`🔓 API key validated successfully: ${keyData.id}`)
+        dailyCostLimit > 0 || totalCostLimit > 0 || weeklyOpusCostLimit > 0
+          ? await apiKeyStore.getQuotaCosts(
+              keyData,
+              dailyCostLimit > 0,
+              totalCostLimit > 0,
+              weeklyOpusCostLimit > 0
+            )
+          : {}
 
       // 解析限制模型数据
       let restrictedModels = []
@@ -521,7 +510,8 @@ class ApiKeyService {
           geminiAccountId: keyData.geminiAccountId,
           openaiAccountId: keyData.openaiAccountId,
           azureOpenaiAccountId: keyData.azureOpenaiAccountId,
-          bedrockAccountId: keyData.bedrockAccountId, // 添加 Bedrock 账号ID
+          bedrockAccountId: keyData.bedrockAccountId,
+          ccrAccountId: keyData.ccrAccountId,
           droidAccountId: keyData.droidAccountId,
           grokAccountId: keyData.grokAccountId,
           permissions: normalizePermissions(keyData.permissions),
@@ -1280,44 +1270,44 @@ class ApiKeyService {
   async getAllApiKeysLite() {
     try {
       const client = redis.getClientSafe()
-      const keyIds = await redis.scanApiKeyIds()
-
-      if (keyIds.length === 0) {
-        return []
-      }
-
-      // Pipeline 只获取绑定相关字段
-      const pipeline = client.pipeline()
-      for (const keyId of keyIds) {
-        pipeline.hmget(
-          `apikey:${keyId}`,
-          'claudeAccountId',
-          'geminiAccountId',
-          'openaiAccountId',
-          'droidAccountId',
-          'grokAccountId',
-          'isDeleted'
-        )
-      }
-      const results = await pipeline.exec()
-
-      return keyIds
-        .map((id, i) => {
-          const [err, fields] = results[i]
-          if (err) {
-            return null
+      const index = require('./apiKeyIndexService')
+      const ids = (await index.isIndexReady())
+        ? await client.smembers('apikey:idx:all')
+        : await redis.scanApiKeyIds()
+      const bindings = []
+      for (let offset = 0; offset < ids.length; offset += 500) {
+        const batch = ids.slice(offset, offset + 500)
+        const pipeline = client.pipeline()
+        for (const id of batch) {
+          pipeline.hmget(
+            `apikey:${id}`,
+            'claudeAccountId',
+            'claudeConsoleAccountId',
+            'openaiAccountId',
+            'isDeleted'
+          )
+        }
+        const results = await pipeline.exec()
+        for (let i = 0; i < batch.length; i++) {
+          const [error, values] = results[i]
+          if (error) {
+            throw error
           }
-          return {
-            id,
-            claudeAccountId: fields[0] || null,
-            geminiAccountId: fields[1] || null,
-            openaiAccountId: fields[2] || null,
-            droidAccountId: fields[3] || null,
-            grokAccountId: fields[4] || null,
-            isDeleted: fields[5] === 'true'
+          const [claudeAccountId, claudeConsoleAccountId, openaiAccountId, deleted] = values
+          if (
+            deleted !== 'true' &&
+            (claudeAccountId || claudeConsoleAccountId || openaiAccountId)
+          ) {
+            bindings.push({
+              id: batch[i],
+              claudeAccountId,
+              claudeConsoleAccountId,
+              openaiAccountId
+            })
           }
-        })
-        .filter((k) => k && !k.isDeleted)
+        }
+      }
+      return bindings
     } catch (error) {
       logger.error('❌ Failed to get API keys (lite):', error)
       return []
@@ -1665,6 +1655,28 @@ class ApiKeyService {
     }
   }
 
+  // 结算时重新读取一次当前配置。若读取失败，保留各计费方法原有的独立读取与降级路径。
+  async _getBillingKey(keyId) {
+    try {
+      return await apiKeyStore.getBillingKey(keyId)
+    } catch (error) {
+      logger.warn(`Unable to load billing fields for key ${keyId}: ${error.message}`)
+      return undefined
+    }
+  }
+
+  async _markKeyUsed(keyId) {
+    const apiKeyIndexService = require('./apiKeyIndexService')
+    const result = await apiKeyStore.touchBillingKey(
+      keyId,
+      apiKeyIndexService.INDEX_KEYS.LAST_USED_AT
+    )
+    if (result === -1) {
+      logger.warn(`Unable to update lastUsedAt index for key ${keyId}`)
+    }
+    return result !== 0
+  }
+
   // 📊 记录使用情况（支持缓存token和账户级别统计，应用服务倍率）
   async recordUsage(
     keyId,
@@ -1704,10 +1716,11 @@ class ApiKeyService {
 
       // 计算费用（应用服务倍率）
       const realCost = costInfo.costs.total
+      const keyData = realCost > 0 ? await this._getBillingKey(keyId) : null
       let ratedCost = realCost
       if (realCost > 0) {
         const service = serviceRatesService.getService(accountType, model)
-        ratedCost = await this.calculateRatedCost(keyId, service, realCost)
+        ratedCost = await this.calculateRatedCost(keyId, service, realCost, keyData)
       }
 
       // 记录API Key级别的使用统计（包含费用）
@@ -1734,27 +1747,12 @@ class ApiKeyService {
         )
 
         // 记录 Opus 周费用（如果适用）
-        await this.recordOpusCost(keyId, ratedCost, realCost, model, accountType)
+        await this.recordOpusCost(keyId, ratedCost, realCost, model, accountType, keyData)
       } else {
         logger.debug(`💰 No cost recorded for ${keyId} - zero cost for model: ${model}`)
       }
 
-      // 获取API Key数据以确定关联的账户
-      const keyData = await redis.getApiKey(keyId)
-      if (keyData && Object.keys(keyData).length > 0) {
-        // 更新最后使用时间
-        const lastUsedAt = new Date().toISOString()
-        keyData.lastUsedAt = lastUsedAt
-        await redis.setApiKey(keyId, keyData)
-
-        // 同步更新 lastUsedAt 索引
-        try {
-          const apiKeyIndexService = require('./apiKeyIndexService')
-          await apiKeyIndexService.updateLastUsedAt(keyId, lastUsedAt)
-        } catch (err) {
-          // 索引更新失败不影响主流程
-        }
-
+      if (await this._markKeyUsed(keyId)) {
         // 记录账户级别的使用统计（只统计实际处理请求的账户）
         if (accountId) {
           await redis.incrementAccountUsage(
@@ -1829,7 +1827,7 @@ class ApiKeyService {
   // 📊 记录 Opus 模型费用（仅限 claude 和 claude-console 账户，支持自定义重置周期）
   // ratedCost: 倍率后的成本（用于限额校验）
   // realCost: 真实成本（用于对账），如果不传则等于 ratedCost
-  async recordOpusCost(keyId, ratedCost, realCost, model, accountType) {
+  async recordOpusCost(keyId, ratedCost, realCost, model, accountType, billingKey) {
     try {
       // 判断是否为 Claude 系列模型（包含 Bedrock 格式等）
       if (!isClaudeFamilyModel(model)) {
@@ -1844,7 +1842,7 @@ class ApiKeyService {
       }
 
       // 获取 key 的重置配置
-      const keyData = await redis.getApiKey(keyId)
+      const keyData = billingKey ?? (await redis.getApiKey(keyId))
       const resetDay = parseInt(keyData?.weeklyResetDay || 1)
       const resetHour = parseInt(keyData?.weeklyResetHour || 0)
 
@@ -1934,10 +1932,16 @@ class ApiKeyService {
 
       // 计算费用（应用服务倍率）- 需要在 incrementTokenUsage 之前计算
       const realCostWithDetails = costInfo.totalCost || 0
+      const keyData = await this._getBillingKey(keyId)
       let ratedCostWithDetails = realCostWithDetails
       if (realCostWithDetails > 0) {
         const service = serviceRatesService.getService(accountType, model)
-        ratedCostWithDetails = await this.calculateRatedCost(keyId, service, realCostWithDetails)
+        ratedCostWithDetails = await this.calculateRatedCost(
+          keyId,
+          service,
+          realCostWithDetails,
+          keyData
+        )
       }
 
       // 记录API Key级别的使用统计（包含费用）
@@ -1970,7 +1974,8 @@ class ApiKeyService {
           ratedCostWithDetails,
           realCostWithDetails,
           model,
-          accountType
+          accountType,
+          keyData
         )
 
         // 记录详细的缓存费用（如果有）
@@ -1993,22 +1998,7 @@ class ApiKeyService {
         }
       }
 
-      // 获取API Key数据以确定关联的账户
-      const keyData = await redis.getApiKey(keyId)
-      if (keyData && Object.keys(keyData).length > 0) {
-        // 更新最后使用时间
-        const lastUsedAt = new Date().toISOString()
-        keyData.lastUsedAt = lastUsedAt
-        await redis.setApiKey(keyId, keyData)
-
-        // 同步更新 lastUsedAt 索引
-        try {
-          const apiKeyIndexService = require('./apiKeyIndexService')
-          await apiKeyIndexService.updateLastUsedAt(keyId, lastUsedAt)
-        } catch (err) {
-          // 索引更新失败不影响主流程
-        }
-
+      if (await this._markKeyUsed(keyId)) {
         // 记录账户级别的使用统计（只统计实际处理请求的账户）
         if (accountId) {
           await redis.incrementAccountUsage(
@@ -2723,15 +2713,16 @@ class ApiKeyService {
    * @param {string} keyId - API Key ID
    * @param {string} service - 服务类型
    * @param {number} realCost - 真实成本（USD）
+   * @param {object} [billingKey] 本次结算已读取的倍率等字段
    * @returns {Promise<number>} 应用倍率后的费用
    */
-  async calculateRatedCost(keyId, service, realCost) {
+  async calculateRatedCost(keyId, service, realCost, billingKey) {
     try {
       // 获取全局倍率
       const globalRate = await serviceRatesService.getServiceRate(service)
 
       // 获取 Key 倍率
-      const keyData = await redis.getApiKey(keyId)
+      const keyData = billingKey ?? (await redis.getApiKey(keyId))
       let keyRates = {}
       try {
         keyRates = JSON.parse(keyData?.serviceRates || '{}')

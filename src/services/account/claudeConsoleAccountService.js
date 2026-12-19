@@ -244,7 +244,7 @@ class ClaudeConsoleAccountService {
   }
 
   // 🔍 获取单个账户（内部使用，包含敏感信息）
-  async getAccount(accountId) {
+  async getAccount(accountId, { includeConcurrency = true } = {}) {
     const client = redis.getClientSafe()
     logger.debug(`[DEBUG] Getting account data for ID: ${accountId}`)
     const accountData = await client.hgetall(`${this.ACCOUNT_KEY_PREFIX}${accountId}`)
@@ -286,7 +286,9 @@ class ClaudeConsoleAccountService {
     // 解析并发控制字段
     accountData.maxConcurrentTasks = parseInt(accountData.maxConcurrentTasks) || 0
     // 获取实时并发计数
-    accountData.activeTaskCount = await redis.getConsoleAccountConcurrency(accountId)
+    if (includeConcurrency) {
+      accountData.activeTaskCount = await redis.getConsoleAccountConcurrency(accountId)
+    }
 
     logger.debug(
       `[DEBUG] Final account data - name: ${accountData.name}, hasApiUrl: ${!!accountData.apiUrl}, hasApiKey: ${!!accountData.apiKey}, supportedModels: ${JSON.stringify(accountData.supportedModels)}`
@@ -617,9 +619,9 @@ class ClaudeConsoleAccountService {
   }
 
   // 🔍 检查账号是否处于限流状态
-  async isAccountRateLimited(accountId) {
+  async isAccountRateLimited(accountId, snapshot = null) {
     try {
-      const account = await this.getAccount(accountId)
+      const account = snapshot || (await this.getAccount(accountId, { includeConcurrency: false }))
       if (!account) {
         return false
       }
@@ -659,9 +661,9 @@ class ClaudeConsoleAccountService {
   }
 
   // 🔍 检查账号是否因额度超限而被停用（懒惰检查）
-  async isAccountQuotaExceeded(accountId) {
+  async isAccountQuotaExceeded(accountId, snapshot = null) {
     try {
-      const account = await this.getAccount(accountId)
+      const account = snapshot || (await this.getAccount(accountId, { includeConcurrency: false }))
       if (!account) {
         return false
       }
@@ -923,9 +925,9 @@ class ClaudeConsoleAccountService {
   }
 
   // 🔍 检查账号是否处于临时封禁状态
-  async isAccountBlocked(accountId) {
+  async isAccountBlocked(accountId, snapshot = null) {
     try {
-      const account = await this.getAccount(accountId)
+      const account = snapshot || (await this.getAccount(accountId, { includeConcurrency: false }))
       if (!account) {
         return false
       }
@@ -1033,9 +1035,9 @@ class ClaudeConsoleAccountService {
   }
 
   // 🔍 检查账号是否处于过载状态
-  async isAccountOverloaded(accountId) {
+  async isAccountOverloaded(accountId, snapshot = null) {
     try {
-      const account = await this.getAccount(accountId)
+      const account = snapshot || (await this.getAccount(accountId, { includeConcurrency: false }))
       if (!account) {
         return false
       }
@@ -1319,31 +1321,17 @@ class ClaudeConsoleAccountService {
   }
 
   // 💰 检查账户使用额度（基于实时统计数据）
-  async checkQuotaUsage(accountId) {
+  async checkQuotaUsage(accountId, snapshot = null, dailyCost = null) {
     try {
-      // 获取实时的使用统计（包含费用）
-      const usageStats = await redis.getAccountUsageStats(accountId)
-      const currentDailyCost = usageStats.daily.cost || 0
-
-      // 获取账户配置
-      const accountData = await this.getAccount(accountId)
-      if (!accountData) {
-        logger.warn(`Account not found: ${accountId}`)
-        return
+      const accountData =
+        snapshot || (await this.getAccount(accountId, { includeConcurrency: false }))
+      const dailyQuota = parseFloat(accountData?.dailyQuota || '0')
+      if (!(dailyQuota > 0) || accountData.quotaStoppedAt) {
+        return false
       }
 
-      // 解析额度配置，确保数值有效
-      const dailyQuota = parseFloat(accountData.dailyQuota || '0')
-      if (isNaN(dailyQuota) || dailyQuota <= 0) {
-        // 没有设置有效额度，无需检查
-        return
-      }
-
-      // 检查是否已经因额度停用（避免重复操作）
-      if (accountData.quotaStoppedAt) {
-        return
-      }
-
+      // 与 getAccountUsageStats().daily.cost 同源，跳过月度、累计及跨平台创建日期查询。
+      const currentDailyCost = dailyCost ?? (await redis.getAccountDailyCost(accountId))
       // 检查是否超过额度限制
       if (currentDailyCost >= dailyQuota) {
         // 使用原子操作避免竞态条件 - 再次检查是否已设置quotaStoppedAt
@@ -1353,7 +1341,7 @@ class ClaudeConsoleAccountService {
         // double-check locking pattern - 检查quotaStoppedAt而不是status
         const existingQuotaStop = await client.hget(accountKey, 'quotaStoppedAt')
         if (existingQuotaStop) {
-          return // 已经被其他进程处理
+          return true // 已经被其他进程处理
         }
 
         // 超过额度，停止调度但保持账户状态正常
@@ -1386,13 +1374,16 @@ class ClaudeConsoleAccountService {
         } catch (webhookError) {
           logger.error('Failed to send webhook notification for quota exceeded:', webhookError)
         }
+        return true
       }
 
       logger.debug(
         `💰 Quota check for account ${accountId}: $${currentDailyCost.toFixed(4)} / $${dailyQuota.toFixed(2)}`
       )
+      return false
     } catch (error) {
       logger.error('Failed to check quota usage:', error)
+      return true // 无法核实额度时不把账号加入候选池
     }
   }
 

@@ -137,7 +137,14 @@ const getServiceFromModel = (model) => {
   const m = model.toLowerCase()
   if (m.includes('claude') || m.includes('sonnet') || m.includes('opus') || m.includes('haiku'))
     return 'claude'
-  if (m.includes('gpt') || m.includes('o1') || m.includes('o3') || m.includes('o4')) return 'codex'
+  if (
+    m.includes('codex') ||
+    m.includes('gpt') ||
+    m.includes('o1') ||
+    m.includes('o3') ||
+    m.includes('o4')
+  )
+    return 'codex'
   if (m.includes('gemini')) return 'gemini'
   if (m.includes('droid') || m.includes('factory')) return 'droid'
   if (m.includes('bedrock') || m.includes('amazon')) return 'bedrock'

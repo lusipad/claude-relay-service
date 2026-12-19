@@ -1,3 +1,4 @@
+const schedulingData = require('./openaiSchedulingData')
 const redisClient = require('../../models/redis')
 const { v4: uuidv4 } = require('uuid')
 const axios = require('axios')
@@ -722,7 +723,7 @@ async function getAllAccounts() {
       delete accountData.codexUsageUpdatedAt
 
       // 获取限流状态信息
-      const rateLimitInfo = await getAccountRateLimitInfo(accountData.id)
+      const rateLimitInfo = buildRateLimitInfo(accountData)
 
       // 解析代理配置
       if (accountData.proxy) {
@@ -794,7 +795,7 @@ async function getAccountOverview(accountId) {
   }
 
   const codexUsage = buildCodexUsageSnapshot(accountData)
-  const rateLimitInfo = await getAccountRateLimitInfo(accountId)
+  const rateLimitInfo = buildRateLimitInfo(accountData)
 
   if (accountData.proxy) {
     try {
@@ -1131,10 +1132,10 @@ async function toggleSchedulable(accountId) {
 // 获取账户限流信息
 async function getAccountRateLimitInfo(accountId) {
   const account = await getAccount(accountId)
-  if (!account) {
-    return null
-  }
+  return account ? buildRateLimitInfo(account) : null
+}
 
+function buildRateLimitInfo(account) {
   const status = account.rateLimitStatus || 'normal'
   const rateLimitedAt = account.rateLimitedAt || null
   const rateLimitResetAt = account.rateLimitResetAt || null
@@ -1174,22 +1175,7 @@ async function getAccountRateLimitInfo(accountId) {
 
 // 更新账户使用统计（tokens参数可选，默认为0，仅更新最后使用时间）
 async function updateAccountUsage(accountId, tokens = 0) {
-  const account = await getAccount(accountId)
-  if (!account) {
-    return
-  }
-
-  const updates = {
-    lastUsedAt: new Date().toISOString()
-  }
-
-  // 如果有 tokens 参数且大于0，同时更新使用统计
-  if (tokens > 0) {
-    const totalUsage = parseInt(account.totalUsage || 0) + tokens
-    updates.totalUsage = totalUsage.toString()
-  }
-
-  await updateAccount(accountId, updates)
+  await schedulingData.updateUsage(accountId, 'openai', tokens)
 }
 
 // 为了兼容性，保留recordUsage作为updateAccountUsage的别名

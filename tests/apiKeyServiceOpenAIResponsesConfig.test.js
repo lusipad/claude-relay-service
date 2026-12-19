@@ -1,12 +1,8 @@
-jest.mock(
-  '../config/config',
-  () => ({
-    security: {
-      apiKeyPrefix: 'cr_'
-    }
-  }),
-  { virtual: true }
-)
+jest.mock('../config/config', () => ({
+  security: {
+    apiKeyPrefix: 'cr_'
+  }
+}))
 
 jest.mock('../src/models/redis', () => ({
   setApiKey: jest.fn(),
@@ -17,11 +13,17 @@ jest.mock('../src/models/redis', () => ({
   addUsageRecord: jest.fn()
 }))
 
+jest.mock('../src/models/apiKeyHotPath', () => ({
+  getBillingKey: jest.fn(async () => ({ name: 'Key', serviceRates: '{}' })),
+  touchBillingKey: jest.fn(async () => 1)
+}))
+
 jest.mock('../src/services/costRankService', () => ({
   addKeyToIndexes: jest.fn()
 }))
 
 jest.mock('../src/services/apiKeyIndexService', () => ({
+  INDEX_KEYS: { LAST_USED_AT: 'apikey:idx:lastUsedAt' },
   addToIndex: jest.fn(),
   updateIndex: jest.fn()
 }))

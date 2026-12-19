@@ -85,22 +85,6 @@
                 {{ platformLabel }}
               </span>
             </div>
-            <!-- [account+bedrock] 凭证类型 -->
-            <div
-              v-if="mode === 'account' && account?.platform === 'bedrock'"
-              class="flex items-center justify-between text-sm"
-            >
-              <span class="text-gray-500 dark:text-gray-400">账号类型</span>
-              <span
-                :class="[
-                  'inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-xs font-medium',
-                  credentialTypeBadgeClass
-                ]"
-              >
-                <i :class="credentialTypeIcon" />
-                {{ credentialTypeLabel }}
-              </span>
-            </div>
             <!-- [apikey] 测试端点 -->
             <div v-if="mode === 'apikey'" class="flex items-center justify-between text-sm">
               <span class="text-gray-500 dark:text-gray-400">测试端点</span>
@@ -303,12 +287,14 @@ const state = useTestState()
 
 // ========== 模型相关 ==========
 const selectedModel = ref('')
-const modelsFromApi = ref({ claude: [], gemini: [], openai: [], platforms: {} })
+const modelsFromApi = ref({ claude: [], openai: [], platforms: {} })
 
 const loadModels = async () => {
   const result = await getModelsApi()
   if (result.success && result.data) {
+    const initial = defaultModel.value
     modelsFromApi.value = result.data
+    if (selectedModel.value === initial) selectedModel.value = defaultModel.value
   }
 }
 
@@ -318,10 +304,6 @@ const availableModels = computed(() => {
   if (props.mode === 'account') {
     const platform = props.account?.platform
     if (!platform) return []
-    // azure-openai 使用 deploymentName
-    if (platform === 'azure-openai') {
-      return [{ value: props.account.deploymentName, label: props.account.deploymentName }]
-    }
     return modelsFromApi.value.platforms?.[platform] || []
   }
   // apikey 模式
@@ -332,26 +314,12 @@ const availableModels = computed(() => {
 const platformFallbackModels = {
   claude: 'claude-sonnet-4-5-20250929',
   'claude-console': 'claude-sonnet-4-5-20250929',
-  gemini: 'gemini-2.5-pro',
-  'gemini-api': 'gemini-2.5-flash',
-  'openai-responses': 'gpt-5',
-  droid: 'claude-sonnet-4-5-20250929',
-  grok: 'grok-4.5',
-  ccr: 'claude-sonnet-4-5-20250929'
+  'openai-responses': 'gpt-5'
 }
 
 const defaultModel = computed(() => {
   if (props.mode === 'account') {
     const platform = props.account?.platform
-    if (platform === 'azure-openai') return props.account?.deploymentName
-    // bedrock 优先用列表，列表为空时按凭证类型回退
-    if (platform === 'bedrock') {
-      const models = availableModels.value
-      if (models.length > 0) return models[0].value
-      if (props.account?.credentialType === 'bearer_token')
-        return 'us.anthropic.claude-sonnet-4-5-20250929-v1:0'
-      return 'us.anthropic.claude-3-5-haiku-20241022-v1:0'
-    }
     const models = availableModels.value
     if (models.length > 0) return models[0].value
     return platformFallbackModels[platform] || platformFallbackModels.claude
@@ -379,12 +347,6 @@ const apikeyServiceConfigs = {
     endpoint: '/api-key/test',
     defaultModel: 'claude-sonnet-4-5-20250929',
     displayEndpoint: '/api/v1/messages'
-  },
-  gemini: {
-    name: 'Gemini',
-    endpoint: '/api-key/test-gemini',
-    defaultModel: 'gemini-2.5-pro',
-    displayEndpoint: '/gemini/v1/models/:model:streamGenerateContent'
   },
   openai: {
     name: 'OpenAI (Codex)',
@@ -419,45 +381,10 @@ const platformConfigs = {
     icon: 'fas fa-brain',
     badge: 'bg-purple-100 text-purple-700 dark:bg-purple-500/20 dark:text-purple-300'
   },
-  bedrock: {
-    label: 'AWS Bedrock',
-    icon: 'fab fa-aws',
-    badge: 'bg-orange-100 text-orange-700 dark:bg-orange-500/20 dark:text-orange-300'
-  },
-  gemini: {
-    label: 'Gemini',
-    icon: 'fas fa-gem',
-    badge: 'bg-blue-100 text-blue-700 dark:bg-blue-500/20 dark:text-blue-300'
-  },
-  'gemini-api': {
-    label: 'Gemini API',
-    icon: 'fas fa-gem',
-    badge: 'bg-blue-100 text-blue-700 dark:bg-blue-500/20 dark:text-blue-300'
-  },
   'openai-responses': {
     label: 'OpenAI Responses',
     icon: 'fas fa-code',
     badge: 'bg-green-100 text-green-700 dark:bg-green-500/20 dark:text-green-300'
-  },
-  'azure-openai': {
-    label: 'Azure OpenAI',
-    icon: 'fab fa-microsoft',
-    badge: 'bg-cyan-100 text-cyan-700 dark:bg-cyan-500/20 dark:text-cyan-300'
-  },
-  droid: {
-    label: 'Droid',
-    icon: 'fas fa-robot',
-    badge: 'bg-pink-100 text-pink-700 dark:bg-pink-500/20 dark:text-pink-300'
-  },
-  grok: {
-    label: 'Grok',
-    icon: 'fas fa-bolt',
-    badge: 'bg-zinc-200 text-zinc-800 dark:bg-zinc-600/40 dark:text-zinc-200'
-  },
-  ccr: {
-    label: 'CCR',
-    icon: 'fas fa-key',
-    badge: 'bg-amber-100 text-amber-700 dark:bg-amber-500/20 dark:text-amber-300'
   }
 }
 
@@ -472,26 +399,6 @@ const platformConfig = computed(
 const platformLabel = computed(() => platformConfig.value.label)
 const platformIcon = computed(() => platformConfig.value.icon)
 const platformBadgeClass = computed(() => platformConfig.value.badge)
-
-const credentialTypeLabel = computed(() => {
-  const ct = props.account?.credentialType
-  if (ct === 'access_key') return 'Access Key'
-  if (ct === 'bearer_token') return 'Bearer Token'
-  return 'Unknown'
-})
-const credentialTypeIcon = computed(() => {
-  const ct = props.account?.credentialType
-  if (ct === 'access_key') return 'fas fa-key'
-  if (ct === 'bearer_token') return 'fas fa-ticket'
-  return 'fas fa-question'
-})
-const credentialTypeBadgeClass = computed(() => {
-  const ct = props.account?.credentialType
-  if (ct === 'access_key') return 'bg-blue-100 text-blue-700 dark:bg-blue-500/20 dark:text-blue-300'
-  if (ct === 'bearer_token')
-    return 'bg-green-100 text-green-700 dark:bg-green-500/20 dark:text-green-300'
-  return 'bg-gray-100 text-gray-700 dark:bg-gray-700 dark:text-gray-300'
-})
 
 // ========== 通用计算属性 ==========
 const modalTitle = computed(() =>
@@ -530,14 +437,7 @@ const getAccountEndpoint = () => {
   const endpoints = {
     claude: `${APP_CONFIG.apiPrefix}/admin/claude-accounts/${props.account.id}/test`,
     'claude-console': `${APP_CONFIG.apiPrefix}/admin/claude-console-accounts/${props.account.id}/test`,
-    bedrock: `${APP_CONFIG.apiPrefix}/admin/bedrock-accounts/${props.account.id}/test`,
-    gemini: `${APP_CONFIG.apiPrefix}/admin/gemini-accounts/${props.account.id}/test`,
-    'gemini-api': `${APP_CONFIG.apiPrefix}/admin/gemini-api-accounts/${props.account.id}/test`,
-    'openai-responses': `${APP_CONFIG.apiPrefix}/admin/openai-responses-accounts/${props.account.id}/test`,
-    'azure-openai': `${APP_CONFIG.apiPrefix}/admin/azure-openai-accounts/${props.account.id}/test`,
-    droid: `${APP_CONFIG.apiPrefix}/admin/droid-accounts/${props.account.id}/test`,
-    grok: `${APP_CONFIG.apiPrefix}/admin/grok-accounts/${props.account.id}/test`,
-    ccr: `${APP_CONFIG.apiPrefix}/admin/ccr-accounts/${props.account.id}/test`
+    'openai-responses': `${APP_CONFIG.apiPrefix}/admin/openai-responses-accounts/${props.account.id}/test`
   }
   return endpoints[platform] || ''
 }
@@ -547,9 +447,7 @@ const startTest = () => {
     const endpoint = getAccountEndpoint()
     if (!endpoint) return
     const authToken = localStorage.getItem('authToken')
-    const useSSE = ['claude', 'claude-console', 'bedrock', 'gemini-api'].includes(
-      props.account.platform
-    )
+    const useSSE = ['claude', 'claude-console'].includes(props.account.platform)
     state.sendTestRequest(
       endpoint,
       { model: selectedModel.value },
@@ -592,7 +490,8 @@ watch(
         maxTokens.value = 1000
       }
     }
-  }
+  },
+  { immediate: true }
 )
 
 watch(

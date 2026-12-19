@@ -251,12 +251,15 @@ const baseName = computed(() => {
 const getPermissionText = () => {
   if (props.apiKeys.length === 0) return '未知'
   const permissions = props.apiKeys[0].permissions
-  const permissionMap = {
-    all: '全部服务',
-    claude: '仅 Claude',
-    gemini: '仅 Gemini'
-  }
-  return permissionMap[permissions] || permissions
+  if (!permissions || permissions === 'all' || !permissions.length) return 'Claude 和 Codex'
+  const values = Array.isArray(permissions) ? permissions : [permissions]
+  const names = { claude: 'Claude', openai: 'Codex' }
+  return (
+    values
+      .map((key) => names[key])
+      .filter(Boolean)
+      .join(' 和 ') || '未授权'
+  )
 }
 
 // 获取过期时间文本

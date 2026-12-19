@@ -1,3 +1,4 @@
+const schedulingData = require('./openaiSchedulingData')
 const { v4: uuidv4 } = require('uuid')
 const crypto = require('crypto')
 const redis = require('../../models/redis')
@@ -5,6 +6,32 @@ const logger = require('../../utils/logger')
 const config = require('../../../config/config')
 const LRUCache = require('../../utils/lruCache')
 const upstreamErrorHelper = require('../../utils/upstreamErrorHelper')
+
+// Apply rollover, increment and quota status together. A read/modify/write here
+// would lose concurrent completions or overwrite an intervening 401/429.
+const updateQuotaScript = `
+  local key = KEYS[1]
+  if redis.call('hexists', key, 'id') == 0 then return 0 end
+  local fields = redis.call('hmget', key, 'lastResetDate', 'dailyQuota', 'status', 'dailyUsage')
+  local quota = tonumber(fields[2]) or 0
+  local status = fields[3]
+  if fields[1] ~= ARGV[1] then
+    redis.call('hset', key, 'dailyUsage', '0', 'lastResetDate', ARGV[1], 'quotaStoppedAt', '')
+    if status == 'quotaExceeded' then
+      status = 'active'
+      redis.call('hset', key, 'status', status, 'errorMessage', '')
+    end
+  elseif fields[4] == '' then
+    redis.call('hset', key, 'dailyUsage', '0')
+  end
+  local used = tonumber(redis.call('hincrbyfloat', key, 'dailyUsage', ARGV[2]))
+  if quota > 0 and used >= quota and (status == 'active' or not status) then
+    redis.call('hset', key, 'status', 'quotaExceeded', 'quotaStoppedAt', ARGV[3],
+      'errorMessage', string.format('Daily quota exceeded: $%.2f / $%.2f', used, quota))
+    return 1
+  end
+  return 0
+`
 
 class OpenAIResponsesAccountService {
   constructor() {
@@ -441,60 +468,27 @@ class OpenAIResponsesAccountService {
 
   // 更新使用额度
   async updateUsageQuota(accountId, amount) {
-    const account = await this.getAccount(accountId)
-    if (!account) {
-      return
+    if (!Number.isFinite(amount) || amount < 0) {
+      throw new Error('Invalid Responses quota amount')
     }
-
-    // 检查是否需要重置额度
-    const today = redis.getDateStringInTimezone()
-    if (account.lastResetDate !== today) {
-      // 重置额度
-      await this.updateAccount(accountId, {
-        dailyUsage: amount.toString(),
-        lastResetDate: today,
-        quotaStoppedAt: ''
-      })
-    } else {
-      // 累加使用额度
-      const currentUsage = parseFloat(account.dailyUsage) || 0
-      const newUsage = currentUsage + amount
-      const dailyQuota = parseFloat(account.dailyQuota) || 0
-
-      const updates = {
-        dailyUsage: newUsage.toString()
-      }
-
-      // 检查是否超出额度
-      if (dailyQuota > 0 && newUsage >= dailyQuota) {
-        updates.status = 'quotaExceeded'
-        updates.quotaStoppedAt = new Date().toISOString()
-        updates.errorMessage = `Daily quota exceeded: $${newUsage.toFixed(2)} / $${dailyQuota.toFixed(2)}`
-        logger.warn(`💸 Account ${account.name} exceeded daily quota`)
-      }
-
-      await this.updateAccount(accountId, updates)
+    const exceeded = await redis
+      .getClientSafe()
+      .eval(
+        updateQuotaScript,
+        1,
+        `${this.ACCOUNT_KEY_PREFIX}${accountId}`,
+        redis.getDateStringInTimezone(),
+        String(amount),
+        new Date().toISOString()
+      )
+    if (exceeded) {
+      logger.warn(`Responses account ${accountId} exceeded its daily quota`)
     }
   }
 
   // 更新账户使用统计（记录 token 使用量）
   async updateAccountUsage(accountId, tokens = 0) {
-    const account = await this.getAccount(accountId)
-    if (!account) {
-      return
-    }
-
-    const updates = {
-      lastUsedAt: new Date().toISOString()
-    }
-
-    // 如果有 tokens 参数且大于0，同时更新使用统计
-    if (tokens > 0) {
-      const currentTokens = parseInt(account.totalUsedTokens) || 0
-      updates.totalUsedTokens = (currentTokens + tokens).toString()
-    }
-
-    await this.updateAccount(accountId, updates)
+    await schedulingData.updateUsage(accountId, 'openai-responses', tokens)
   }
 
   // 记录使用量（为了兼容性的别名）

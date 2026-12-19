@@ -413,6 +413,31 @@ const isTempUnavailable = async (accountId, accountType) => {
   }
 }
 
+// One pipeline per bounded batch. Do not cache temporary blocks across requests.
+async function getTempUnavailableIds(accountIds, accountType) {
+  const unavailable = new Set()
+  const ids = [...new Set(accountIds)]
+  for (let offset = 0; offset < ids.length; offset += 256) {
+    const batch = ids.slice(offset, offset + 256)
+    const pipeline = getRedis().getClientSafe().pipeline()
+    for (const id of batch) {
+      pipeline.ttl(`${TEMP_UNAVAILABLE_PREFIX}:${accountType}:${id}`)
+    }
+    const results = await pipeline.exec()
+    for (let i = 0; i < batch.length; i++) {
+      const [error, ttl] = results[i]
+      if (error) {
+        throw error
+      }
+      // Recheck anomalous no-expiry entries before applying existing cleanup policy.
+      if (ttl > 0 || (ttl === -1 && (await isTempUnavailable(batch[i], accountType)))) {
+        unavailable.add(batch[i])
+      }
+    }
+  }
+  return unavailable
+}
+
 // 清除临时不可用状态
 const clearTempUnavailable = async (accountId, accountType) => {
   try {
@@ -515,6 +540,7 @@ const sanitizeErrorForClient = (errorData) => {
 module.exports = {
   markTempUnavailable,
   isTempUnavailable,
+  getTempUnavailableIds,
   clearTempUnavailable,
   getAllTempUnavailable,
   classifyError,

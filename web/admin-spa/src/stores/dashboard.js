@@ -19,10 +19,7 @@ export const useDashboardStore = defineStore('dashboard', () => {
     accountsByPlatform: {
       claude: { total: 0, normal: 0, abnormal: 0, paused: 0, rateLimited: 0 },
       'claude-console': { total: 0, normal: 0, abnormal: 0, paused: 0, rateLimited: 0 },
-      gemini: { total: 0, normal: 0, abnormal: 0, paused: 0, rateLimited: 0 },
-      openai: { total: 0, normal: 0, abnormal: 0, paused: 0, rateLimited: 0 },
-      azure_openai: { total: 0, normal: 0, abnormal: 0, paused: 0, rateLimited: 0 },
-      bedrock: { total: 0, normal: 0, abnormal: 0, paused: 0, rateLimited: 0 }
+      openai: { total: 0, normal: 0, abnormal: 0, paused: 0, rateLimited: 0 }
     },
     todayRequests: 0,
     totalRequests: 0,
@@ -134,7 +131,7 @@ export const useDashboardStore = defineStore('dashboard', () => {
   // 趋势图粒度
   const trendGranularity = ref(initialGranularity) // 'day' 或 'hour'
   const apiKeysTrendMetric = ref('requests') // 'requests' 或 'tokens'
-  const accountUsageGroup = ref('claude') // claude | openai | gemini
+  const accountUsageGroup = ref('claude') // claude | openai
 
   // 计算属性
   const formattedUptime = computed(() => {
@@ -276,10 +273,7 @@ export const useDashboardStore = defineStore('dashboard', () => {
           accountsByPlatform: overview.accountsByPlatform || {
             claude: { total: 0, normal: 0, abnormal: 0, paused: 0, rateLimited: 0 },
             'claude-console': { total: 0, normal: 0, abnormal: 0, paused: 0, rateLimited: 0 },
-            gemini: { total: 0, normal: 0, abnormal: 0, paused: 0, rateLimited: 0 },
-            openai: { total: 0, normal: 0, abnormal: 0, paused: 0, rateLimited: 0 },
-            azure_openai: { total: 0, normal: 0, abnormal: 0, paused: 0, rateLimited: 0 },
-            bedrock: { total: 0, normal: 0, abnormal: 0, paused: 0, rateLimited: 0 }
+            openai: { total: 0, normal: 0, abnormal: 0, paused: 0, rateLimited: 0 }
           },
           todayRequests: recentActivity.requestsToday || 0,
           totalRequests: overview.totalRequestsUsed || 0,
