@@ -1,0 +1,7 @@
+model_provider = "crs_local"
+
+[model_providers.crs_local]
+name = "Claude Codex Relay"
+base_url = "http://127.0.0.1:3000/openai"
+wire_api = "responses"
+env_key = "CRS_API_KEY"

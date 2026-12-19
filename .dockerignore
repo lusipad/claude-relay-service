@@ -80,3 +80,6 @@ pnpm-lock.yaml
 
 # CLI
 cli/
+
+# Native installs use the bundled admin UI. Container builds compile their own UI.
+resources/admin-spa.tar.gz

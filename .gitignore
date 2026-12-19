@@ -249,3 +249,6 @@ web/apiStats/
 web/admin-spa/dist/
 
 .serena/
+
+# Checked-in management UI for low-memory Linux hosts
+!resources/admin-spa.tar.gz
