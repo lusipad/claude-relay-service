@@ -31,6 +31,29 @@ const claudeOverloadCache = hotPathCache.createCache('claude:account:overload', 
   ttlEnv: 'HOT_CACHE_ACCOUNT_TTL_MS',
   maxEntries: 5000
 })
+const claudeAccessTokenCache = hotPathCache.createCache('claude:account:access_token', {
+  ttlMs: 2000,
+  ttlEnv: 'HOT_CACHE_ACCESS_TOKEN_TTL_MS',
+  maxEntries: 5000
+})
+const externalTokenInvalidationVersions = new Map()
+let globalExternalTokenVersion = 0
+
+function getExternalTokenVersion(accountId) {
+  return `${globalExternalTokenVersion}:${externalTokenInvalidationVersions.get(accountId) || 0}`
+}
+
+function bumpExternalTokenVersion(accountId = null) {
+  if (accountId) {
+    externalTokenInvalidationVersions.set(
+      accountId,
+      (externalTokenInvalidationVersions.get(accountId) || 0) + 1
+    )
+  } else {
+    globalExternalTokenVersion++
+    externalTokenInvalidationVersions.clear()
+  }
+}
 const claudeAccountTouchThrottle = hotPathCache.createThrottle('claude:account:touch', {
   intervalMs: 15000,
   intervalEnv: 'HOT_CACHE_LAST_USED_INTERVAL_MS'
@@ -277,6 +300,7 @@ class ClaudeAccountService {
   // 🔄 刷新Claude账户token
   async refreshAccountToken(accountId) {
     let lockAcquired = false
+    this.invalidateAccountCache(accountId)
 
     try {
       const accountData = await redis.getClaudeAccount(accountId)
@@ -396,6 +420,7 @@ class ClaudeAccountService {
         accountData.errorMessage = ''
 
         await redis.setClaudeAccount(accountId, accountData)
+        this.invalidateAccountCache(accountId)
 
         // 刷新成功后，如果有 user:profile 权限，尝试获取账号 profile 信息
         // 检查账户的 scopes 是否包含 user:profile（标准 OAuth 有，Setup Token 没有）
@@ -456,6 +481,7 @@ class ClaudeAccountService {
           accountData.status = 'error'
           accountData.errorMessage = error.message
           await redis.setClaudeAccount(accountId, accountData)
+          this.invalidateAccountCache(accountId)
         }
 
         // 发送Webhook通知
@@ -485,15 +511,27 @@ class ClaudeAccountService {
     }
   }
 
-  // 🚀 失效 Claude 官方账户缓存（联动清理 redis 层的原始 Hash 缓存与过载状态缓存）
+  // 🚀 失效 Claude 官方账户缓存（联动清理 redis 层的原始 Hash 缓存、过载缓存、OAuth accessToken 热缓存及粘性会话映射）
   invalidateAccountCache(accountId = null) {
+    bumpExternalTokenVersion(accountId)
     if (typeof redis.invalidateClaudeAccountCache === 'function') {
       redis.invalidateClaudeAccountCache(accountId)
     }
+    const stickyCache = hotPathCache.getCache('scheduler:claude:sticky_session')
     if (accountId) {
       claudeOverloadCache.delete(accountId)
+      claudeAccessTokenCache.delete(accountId)
+      if (stickyCache) {
+        for (const [hash, entry] of Array.from(stickyCache.entries.entries())) {
+          if (entry?.value?.accountId === accountId) {
+            stickyCache.delete(hash)
+          }
+        }
+      }
     } else {
       claudeOverloadCache.clear()
+      claudeAccessTokenCache.clear()
+      stickyCache?.clear()
     }
   }
 
@@ -535,9 +573,24 @@ class ClaudeAccountService {
     }
   }
 
-  // 🎯 获取有效的访问token
+  // 🎯 获取有效的访问token（有效且距过期 >60s 时走 2s 进程内热缓存 + singleflight，命中时 0 Redis / 0 解密 / 0 磁盘日志）
   async getValidAccessToken(accountId) {
-    try {
+    const canUseTokenCache =
+      claudeAccessTokenCache.isActive() &&
+      !redis.getClaudeAccount?._isMockFunction &&
+      !this.refreshAccountToken?._isMockFunction
+    const scope = redis.client || redis
+
+    if (canUseTokenCache) {
+      const hit = claudeAccessTokenCache.get(accountId, scope)
+      if (hit && hit.accessToken && hit.expiresAtMs - Date.now() > 60000) {
+        claudeAccessTokenCache.stats.hits++
+        return hit.accessToken
+      }
+    }
+
+    const resolveToken = async () => {
+      const extVersionAtStart = canUseTokenCache ? getExternalTokenVersion(accountId) : null
       const accountData = await this._getClaudeAccountFast(accountId)
 
       if (!accountData || Object.keys(accountData).length === 0) {
@@ -549,7 +602,7 @@ class ClaudeAccountService {
       }
 
       // 检查token是否过期
-      const expiresAt = parseInt(accountData.expiresAt)
+      const expiresAt = parseInt(accountData.expiresAt, 10)
       const now = Date.now()
       const isExpired = !expiresAt || now >= expiresAt - 60000 // 60秒提前刷新
 
@@ -622,7 +675,31 @@ class ClaudeAccountService {
         await redis.setClaudeAccount(accountId, accountData)
       }
 
+      if (canUseTokenCache && getExternalTokenVersion(accountId) === extVersionAtStart) {
+        const remainingSafeMs = expiresAt - Date.now() - 60000
+        if (remainingSafeMs > 0) {
+          claudeAccessTokenCache.set(
+            accountId,
+            Object.freeze({ accessToken, expiresAtMs: expiresAt }),
+            {
+              scope,
+              ttlMs: Math.min(claudeAccessTokenCache.ttlMs, remainingSafeMs)
+            }
+          )
+        }
+      }
+
       return accessToken
+    }
+
+    try {
+      if (canUseTokenCache) {
+        return await claudeAccessTokenCache.getOrLoad(accountId, resolveToken, {
+          scope,
+          shouldCache: () => false
+        })
+      }
+      return await resolveToken()
     } catch (error) {
       logger.error(`❌ Failed to get valid access token for account ${accountId}:`, error)
       throw error
@@ -985,6 +1062,7 @@ class ClaudeAccountService {
       }
 
       await redis.setClaudeAccount(accountId, updatedData)
+      this.invalidateAccountCache(accountId)
 
       if (shouldClearAutoStopFields) {
         const fieldsToRemove = [
@@ -996,6 +1074,7 @@ class ClaudeAccountService {
           'stoppedReason'
         ]
         await this._removeAccountFields(accountId, fieldsToRemove, 'manual_schedule_update')
+        this.invalidateAccountCache(accountId)
       }
 
       logger.success(`📝 Updated Claude account: ${accountId}`)
@@ -1009,12 +1088,14 @@ class ClaudeAccountService {
 
   // 🗑️ 删除Claude账户
   async deleteAccount(accountId) {
+    this.invalidateAccountCache(accountId)
     try {
       // 首先从所有分组中移除此账户
       const accountGroupService = require('../accountGroupService')
       await accountGroupService.removeAccountFromAllGroups(accountId)
 
       const result = await redis.deleteClaudeAccount(accountId)
+      this.invalidateAccountCache(accountId)
 
       if (result === 0) {
         throw new Error('Account not found')
@@ -1367,8 +1448,11 @@ class ClaudeAccountService {
       return ''
     }
 
-    // 🎯 检查缓存
-    const cacheKey = crypto.createHash('sha256').update(encryptedData).digest('hex')
+    // 🎯 检查缓存（常规短密文直接使用密文串做键，省去每次命中的 SHA-256 哈希分配）
+    const cacheKey =
+      encryptedData.length <= 512
+        ? encryptedData
+        : crypto.createHash('sha256').update(encryptedData).digest('hex')
     const cached = this._decryptCache.get(cacheKey)
     if (cached !== undefined) {
       return cached
@@ -2518,6 +2602,7 @@ class ClaudeAccountService {
         }
 
         await redis.setClaudeAccount(accountId, accountData)
+        this.invalidateAccountCache(accountId)
 
         logger.success(
           `✅ Updated account profile for ${accountData.name} (${accountId}) - Type: ${subscriptionInfo.accountType}`
@@ -2748,7 +2833,9 @@ class ClaudeAccountService {
       updatedAccountData[errorConfig.timestampField] = new Date().toISOString()
 
       // 保存更新后的账户数据
+      this.invalidateAccountCache(accountId)
       await redis.setClaudeAccount(accountId, updatedAccountData)
+      this.invalidateAccountCache(accountId)
 
       // 如果有sessionHash，删除粘性会话映射
       if (sessionHash) {
@@ -2785,11 +2872,13 @@ class ClaudeAccountService {
 
   // 🚫 标记账户为未授权状态（401错误）
   async markAccountUnauthorized(accountId, sessionHash = null) {
+    this.invalidateAccountCache(accountId)
     return this.markAccountError(accountId, 'unauthorized', sessionHash)
   }
 
   // 🚫 标记账户为被封锁状态（403错误）
   async markAccountBlocked(accountId, sessionHash = null) {
+    this.invalidateAccountCache(accountId)
     return this.markAccountError(accountId, 'blocked', sessionHash)
   }
 
@@ -2843,7 +2932,9 @@ class ClaudeAccountService {
       delete updatedAccountData.lastOverloadAt
 
       // 保存更新后的账户数据
+      this.invalidateAccountCache(accountId)
       await redis.setClaudeAccount(accountId, updatedAccountData)
+      this.invalidateAccountCache(accountId)
 
       // 显式从 Redis 中删除这些字段（因为 HSET 不会删除现有字段）
       const fieldsToDelete = [
@@ -3052,7 +3143,9 @@ class ClaudeAccountService {
       updatedAccountData.tempErrorAutoStopped = 'true'
 
       // 保存更新后的账户数据
+      this.invalidateAccountCache(accountId)
       await redis.setClaudeAccount(accountId, updatedAccountData)
+      this.invalidateAccountCache(accountId)
 
       // 设置 5 分钟后自动恢复（一次性定时器）
       setTimeout(

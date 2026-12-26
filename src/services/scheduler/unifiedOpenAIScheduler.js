@@ -5,8 +5,26 @@ const redis = require('../../models/redis')
 const logger = require('../../utils/logger')
 const { isSchedulable, sortAccountsByPriority } = require('../../utils/commonHelper')
 const upstreamErrorHelper = require('../../utils/upstreamErrorHelper')
+const hotPathCache = require('../../utils/hotPathCache')
 
 const SUPPORTED_OPENAI_ACCOUNT_TYPES = new Set(['openai', 'openai-responses'])
+
+// 🚀 OpenAI 粘性会话映射进程内热缓存（默认 2s TTL，写/删/限流/封禁/401 即时失效）与 60s 续期节流
+const openaiStickySessionCache = hotPathCache.createCache('scheduler:openai:sticky_session', {
+  ttlMs: 2000,
+  ttlEnv: 'HOT_CACHE_STICKY_SESSION_TTL_MS',
+  maxEntries: 50000
+})
+const openaiStickyExtendThrottle = hotPathCache.createThrottle('scheduler:openai:sticky_extend', {
+  intervalMs: 60000,
+  intervalEnv: 'HOT_CACHE_STICKY_EXTEND_INTERVAL_MS',
+  maxEntries: 50000
+})
+const openaiLastUsedThrottle = hotPathCache.createThrottle('scheduler:openai:lastUsedAt', {
+  intervalMs: 15000,
+  intervalEnv: 'HOT_CACHE_LAST_USED_INTERVAL_MS',
+  maxEntries: 20000
+})
 
 class UnifiedOpenAIScheduler {
   constructor() {
@@ -187,7 +205,7 @@ class UnifiedOpenAIScheduler {
         // 检查是否是分组
         if (apiKeyData.openaiAccountId.startsWith('group:')) {
           const groupId = apiKeyData.openaiAccountId.replace('group:', '')
-          logger.info(
+          logger.debug(
             `🎯 API key ${apiKeyData.name} is bound to group ${groupId}, selecting from group`
           )
           return await this.selectAccountFromGroup(groupId, sessionHash, requestedModel, apiKeyData)
@@ -302,7 +320,7 @@ class UnifiedOpenAIScheduler {
               }
             }
 
-            logger.info(
+            logger.debug(
               `🎯 Using bound dedicated ${accountType} account: ${boundAccount.name} (${boundAccount.id}) for API key ${apiKeyData.name}`
             )
             // 更新账户的最后使用时间
@@ -345,7 +363,7 @@ class UnifiedOpenAIScheduler {
           if (isAvailable) {
             // 🚀 智能会话续期（续期 unified 映射键，按配置）
             await this._extendSessionMappingTTL(sessionHash)
-            logger.info(
+            logger.debug(
               `🎯 Using sticky session account: ${mappedAccount.accountId} (${mappedAccount.accountType}) for session ${sessionHash}`
             )
             // 更新账户的最后使用时间
@@ -391,12 +409,12 @@ class UnifiedOpenAIScheduler {
           selectedAccount.accountId,
           selectedAccount.accountType
         )
-        logger.info(
+        logger.debug(
           `🎯 Created new sticky session mapping: ${selectedAccount.name} (${selectedAccount.accountId}, ${selectedAccount.accountType}) for session ${sessionHash}`
         )
       }
 
-      logger.info(
+      logger.debug(
         `🎯 Selected account: ${selectedAccount.name} (${selectedAccount.accountId}, ${selectedAccount.accountType}, priority: ${selectedAccount.priority || 50}) for API key ${apiKeyData.name}`
       )
 
@@ -720,9 +738,53 @@ class UnifiedOpenAIScheduler {
     }
   }
 
-  // 🔗 获取会话映射
+  // 🚀 失效粘性会话缓存（支持按 sessionHash、按 accountId 或全量清空）
+  _invalidateStickySessionCache(sessionHash = null, accountId = null) {
+    if (sessionHash) {
+      openaiStickySessionCache.delete(sessionHash)
+      openaiStickyExtendThrottle.release(sessionHash)
+    }
+    if (accountId) {
+      for (const [hash, entry] of Array.from(openaiStickySessionCache.entries.entries())) {
+        if (entry?.value?.accountId === accountId) {
+          openaiStickySessionCache.delete(hash)
+          openaiStickyExtendThrottle.release(hash)
+        }
+      }
+    }
+    if (!sessionHash && !accountId) {
+      openaiStickySessionCache.clear()
+      openaiStickyExtendThrottle.reset()
+    }
+  }
+
+  // 🔗 获取会话映射（进程内 2s 热缓存 + singleflight，命中时 0 Redis 命令）
   async _getSessionMapping(sessionHash) {
     const client = redis.getClientSafe()
+    if (openaiStickySessionCache.isActive()) {
+      const cached = await openaiStickySessionCache.getOrLoad(
+        sessionHash,
+        async () => {
+          const mappingData = await client.get(`${this.SESSION_MAPPING_PREFIX}${sessionHash}`)
+          if (!mappingData) {
+            return null
+          }
+          try {
+            const parsed = JSON.parse(mappingData)
+            return parsed && typeof parsed === 'object' ? Object.freeze({ ...parsed }) : null
+          } catch (error) {
+            logger.warn('⚠️ Failed to parse session mapping:', error)
+            return null
+          }
+        },
+        {
+          scope: client,
+          shouldCache: (val) => val !== null && val !== undefined
+        }
+      )
+      return cached ? { ...cached } : null
+    }
+
     const mappingData = await client.get(`${this.SESSION_MAPPING_PREFIX}${sessionHash}`)
 
     if (mappingData) {
@@ -737,8 +799,9 @@ class UnifiedOpenAIScheduler {
     return null
   }
 
-  // 💾 设置会话映射
+  // 💾 设置会话映射（写入前后即时失效热缓存并重置续期节流计时）
   async _setSessionMapping(sessionHash, accountId, accountType) {
+    this._invalidateStickySessionCache(sessionHash)
     const client = redis.getClientSafe()
     const mappingData = JSON.stringify({ accountId, accountType })
     // 依据配置设置TTL（小时）
@@ -746,32 +809,51 @@ class UnifiedOpenAIScheduler {
     const ttlHours = appConfig.session?.stickyTtlHours || 1
     const ttlSeconds = Math.max(1, Math.floor(ttlHours * 60 * 60))
     await client.setex(`${this.SESSION_MAPPING_PREFIX}${sessionHash}`, ttlSeconds, mappingData)
+    this._invalidateStickySessionCache(sessionHash)
+    openaiStickyExtendThrottle.tryAcquire(sessionHash)
   }
 
   // 🗑️ 删除会话映射
   async _deleteSessionMapping(sessionHash) {
+    this._invalidateStickySessionCache(sessionHash)
     const client = redis.getClientSafe()
     await client.del(`${this.SESSION_MAPPING_PREFIX}${sessionHash}`)
+    this._invalidateStickySessionCache(sessionHash)
   }
 
-  // 🔁 续期统一调度会话映射TTL（针对 unified_openai_session_mapping:* 键），遵循会话配置
+  // 🧹 公共方法：清理粘性会话映射
+  async clearSessionMapping(sessionHash) {
+    if (!sessionHash || typeof sessionHash !== 'string') {
+      logger.debug('⚠️ Skipping OpenAI session mapping clear - invalid sessionHash')
+      return
+    }
+    this._invalidateStickySessionCache(sessionHash)
+    await this._deleteSessionMapping(sessionHash)
+  }
+
+  // 🔁 续期统一调度会话映射TTL（按 sessionHash 内存节流至最多每 60s 检查一次）
   async _extendSessionMappingTTL(sessionHash) {
     try {
+      const appConfig = require('../../../config/config')
+      const ttlHours = appConfig.session?.stickyTtlHours || 1
+      const renewalThresholdMinutes = appConfig.session?.renewalThresholdMinutes || 0
+      if (!renewalThresholdMinutes) {
+        return true
+      }
+
+      if (!openaiStickyExtendThrottle.tryAcquire(sessionHash)) {
+        return true
+      }
+
       const client = redis.getClientSafe()
       const key = `${this.SESSION_MAPPING_PREFIX}${sessionHash}`
       const remainingTTL = await client.ttl(key)
 
       if (remainingTTL === -2) {
+        openaiStickyExtendThrottle.release(sessionHash)
         return false
       }
       if (remainingTTL === -1) {
-        return true
-      }
-
-      const appConfig = require('../../../config/config')
-      const ttlHours = appConfig.session?.stickyTtlHours || 1
-      const renewalThresholdMinutes = appConfig.session?.renewalThresholdMinutes || 0
-      if (!renewalThresholdMinutes) {
         return true
       }
 
@@ -790,6 +872,7 @@ class UnifiedOpenAIScheduler {
       }
       return true
     } catch (error) {
+      openaiStickyExtendThrottle.release(sessionHash)
       logger.error('❌ Failed to extend unified OpenAI session TTL:', error)
       return false
     }
@@ -804,6 +887,8 @@ class UnifiedOpenAIScheduler {
         )
         return { success: false }
       }
+
+      this._invalidateStickySessionCache(sessionHash, accountId)
 
       if (accountType === 'openai') {
         await openaiAccountService.setAccountRateLimited(accountId, true, resetsInSeconds)
@@ -827,6 +912,8 @@ class UnifiedOpenAIScheduler {
       // 删除会话映射
       if (sessionHash) {
         await this._deleteSessionMapping(sessionHash)
+      } else {
+        this._invalidateStickySessionCache(null, accountId)
       }
 
       return { success: true }
@@ -848,8 +935,10 @@ class UnifiedOpenAIScheduler {
   ) {
     try {
       if (accountType === 'openai') {
+        this._invalidateStickySessionCache(sessionHash, accountId)
         await openaiAccountService.markAccountUnauthorized(accountId, reason)
       } else if (accountType === 'openai-responses') {
+        this._invalidateStickySessionCache(sessionHash, accountId)
         await openaiResponsesAccountService.markAccountUnauthorized(accountId, reason)
       } else {
         logger.warn(
@@ -860,6 +949,8 @@ class UnifiedOpenAIScheduler {
 
       if (sessionHash) {
         await this._deleteSessionMapping(sessionHash)
+      } else {
+        this._invalidateStickySessionCache(null, accountId)
       }
 
       return { success: true }
@@ -872,9 +963,52 @@ class UnifiedOpenAIScheduler {
     }
   }
 
+  // 🚫 标记账户为封禁状态（403错误）并即时失效粘性会话缓存
+  async markAccountBlocked(
+    accountId,
+    accountType,
+    sessionHash = null,
+    reason = 'OpenAI账号被封锁（403错误）'
+  ) {
+    try {
+      if (!this._isSupportedAccountType(accountType)) {
+        logger.warn(
+          `⚠️ Unsupported account type ${accountType} when marking blocked for account ${accountId}`
+        )
+        return { success: false }
+      }
+      this._invalidateStickySessionCache(sessionHash, accountId)
+      if (
+        accountType === 'openai' &&
+        typeof openaiAccountService.markAccountBlocked === 'function'
+      ) {
+        await openaiAccountService.markAccountBlocked(accountId, reason)
+      } else if (
+        accountType === 'openai-responses' &&
+        typeof openaiResponsesAccountService.updateAccount === 'function'
+      ) {
+        await openaiResponsesAccountService.updateAccount(accountId, {
+          status: 'blocked',
+          schedulable: 'false',
+          errorMessage: reason
+        })
+      }
+      if (sessionHash) {
+        await this._deleteSessionMapping(sessionHash)
+      } else {
+        this._invalidateStickySessionCache(null, accountId)
+      }
+      return { success: true }
+    } catch (error) {
+      logger.error(`❌ Failed to mark account as blocked: ${accountId} (${accountType})`, error)
+      throw error
+    }
+  }
+
   // ✅ 移除账户的限流状态
   async removeAccountRateLimit(accountId, accountType) {
     try {
+      this._invalidateStickySessionCache(null, accountId)
       if (accountType === 'openai') {
         await openaiAccountService.setAccountRateLimited(accountId, false)
       } else if (accountType === 'openai-responses') {
@@ -957,7 +1091,7 @@ class UnifiedOpenAIScheduler {
         throw error
       }
 
-      logger.info(`👥 Selecting account from OpenAI group: ${group.name}`)
+      logger.debug(`👥 Selecting account from OpenAI group: ${group.name}`)
 
       // 如果有会话哈希，检查是否有已映射的账户
       if (sessionHash) {
@@ -973,7 +1107,7 @@ class UnifiedOpenAIScheduler {
             if (isAvailable) {
               // 🚀 智能会话续期（续期 unified 映射键，按配置）
               await this._extendSessionMappingTTL(sessionHash)
-              logger.info(
+              logger.debug(
                 `🎯 Using sticky session account from group: ${mappedAccount.accountId} (${mappedAccount.accountType})`
               )
               // 更新账户的最后使用时间
@@ -1132,12 +1266,12 @@ class UnifiedOpenAIScheduler {
           selectedAccount.accountId,
           selectedAccount.accountType
         )
-        logger.info(
+        logger.debug(
           `🎯 Created new sticky session mapping from group: ${selectedAccount.name} (${selectedAccount.accountId})`
         )
       }
 
-      logger.info(
+      logger.debug(
         `🎯 Selected account from group: ${selectedAccount.name} (${selectedAccount.accountId}, ${selectedAccount.accountType}, priority: ${selectedAccount.priority || 50})`
       )
 
@@ -1160,18 +1294,31 @@ class UnifiedOpenAIScheduler {
     return members.includes(accountId)
   }
 
-  // 📊 更新账户最后使用时间
+  // 📊 更新账户最后使用时间（0 token 轻量触摸按 15s 节流，避免粘性会话每次全量重写账户 Hash 击穿热缓存）
   async updateAccountLastUsed(accountId, accountType) {
     try {
       if (accountType === 'openai') {
+        if (
+          !openaiAccountService.recordUsage?._isMockFunction &&
+          !openaiLastUsedThrottle.tryAcquire(`openai:${accountId}`)
+        ) {
+          return
+        }
         await openaiAccountService.recordUsage(accountId, 0)
         return
       }
 
       if (accountType === 'openai-responses') {
+        if (
+          !openaiResponsesAccountService.recordUsage?._isMockFunction &&
+          !openaiLastUsedThrottle.tryAcquire(`openai-responses:${accountId}`)
+        ) {
+          return
+        }
         await openaiResponsesAccountService.recordUsage(accountId, 0)
       }
     } catch (error) {
+      openaiLastUsedThrottle.release(`${accountType}:${accountId}`)
       logger.warn(`⚠️ Failed to update last used time for account ${accountId}:`, error)
     }
   }

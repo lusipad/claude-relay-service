@@ -192,9 +192,19 @@ const apiKeyLookupCache = hotPathCache.createCache('apikey:lookup', {
   ttlEnv: 'HOT_CACHE_APIKEY_TTL_MS',
   maxEntries: 20000
 })
+const apiKeyByIdCache = hotPathCache.createCache('apikey:byId', {
+  ttlMs: 3000,
+  ttlEnv: 'HOT_CACHE_APIKEY_TTL_MS',
+  maxEntries: 20000
+})
 const apiKeyCostCache = hotPathCache.createCache('apikey:cost', {
   ttlMs: 3000,
   ttlEnv: 'HOT_CACHE_APIKEY_TTL_MS',
+  maxEntries: 20000
+})
+const tempUnavailableCache = hotPathCache.createCache('upstream:temp_unavailable', {
+  ttlMs: 2000,
+  ttlEnv: 'HOT_CACHE_TEMP_UNAVAILABLE_TTL_MS',
   maxEntries: 20000
 })
 // keyId -> Set<hashedKey>，用于按 keyId 失效
@@ -268,11 +278,15 @@ function getOrCreateCounterBatch(redisInstance, client) {
   }
 
   batch = {
-    hashIncrements: new Map(), // hashKey -> Map<field, { delta, mustEmit }>
-    floatIncrements: new Map(), // key -> { delta, cmdIndex }
-    sadds: new Map(), // indexKey -> Set<member>
-    dels: new Set(), // emptyMarkerKey
-    expires: new Map(), // key -> ttlSeconds
+    hincrbyMap: new Map(), // hashKey -> Map<field, integerSum>
+    hincrbyMustEmit: new Map(), // hashKey -> Set<field>（首次初始化时的 0 基线字段）
+    hincrbyFloatMap: new Map(), // hashKey -> Map<field, floatSum>
+    incrbyFloatMap: new Map(), // kvKey -> floatSum
+    incrbyFloatCmdIndex: new Map(), // kvKey -> pipeline cmdIndex
+    saddMap: new Map(), // setKey -> Set<member>
+    listPushMap: new Map(), // listKey -> { values: string[], maxRecords: number }
+    delSet: new Set(), // key
+    expireMap: new Map(), // key -> maxTtlSeconds
     newlyInitialized: [],
     costInvalidationKeyIds: new Set(),
     accountCostInvalidationIds: new Set(),
@@ -288,40 +302,64 @@ function getOrCreateCounterBatch(redisInstance, client) {
       const pipeline = client.pipeline()
       let cmdCursor = 0
 
-      // 1. HINCRBY（先创建/累加所有 Hash 键）
-      for (const [hashKey, fieldMap] of batch.hashIncrements) {
-        for (const [field, entry] of fieldMap) {
-          if (entry.delta !== 0 || entry.mustEmit) {
-            pipeline.hincrby(hashKey, field, entry.delta)
+      // 1. HINCRBY（按 (hashKey, field) 折叠整数增量，同轮 N 个并发请求只发 1 条 HINCRBY）
+      for (const [hashKey, fieldMap] of batch.hincrbyMap) {
+        const mustEmitFields = batch.hincrbyMustEmit.get(hashKey)
+        for (const [field, delta] of fieldMap) {
+          if (delta !== 0 || (mustEmitFields && mustEmitFields.has(field))) {
+            pipeline.hincrby(hashKey, field, delta)
             cmdCursor++
           }
         }
       }
 
-      // 2. INCRBYFLOAT（创建/累加所有费用浮点键，并记录结果索引）
-      for (const [floatKey, entry] of batch.floatIncrements) {
-        entry.cmdIndex = cmdCursor
-        pipeline.incrbyfloat(floatKey, entry.delta)
+      // 2. HINCRBYFLOAT（按 (hashKey, field) 折叠浮点增量）
+      for (const [hashKey, fieldMap] of batch.hincrbyFloatMap) {
+        for (const [field, delta] of fieldMap) {
+          if (delta !== 0) {
+            pipeline.hincrbyfloat(hashKey, field, delta)
+            cmdCursor++
+          }
+        }
+      }
+
+      // 3. INCRBYFLOAT（按 kvKey 折叠费用浮点增量，并记录结果索引）
+      for (const [floatKey, delta] of batch.incrbyFloatMap) {
+        batch.incrbyFloatCmdIndex.set(floatKey, cmdCursor)
+        pipeline.incrbyfloat(floatKey, delta)
         cmdCursor++
       }
 
-      // 3. SADD（首次加入索引集合）
-      for (const [indexKey, members] of batch.sadds) {
-        for (const member of members) {
-          pipeline.sadd(indexKey, member)
+      // 4. SADD（每个集合键合并为单条变长 SADD）
+      for (const [setKey, members] of batch.saddMap) {
+        if (members.size > 0) {
+          pipeline.sadd(setKey, ...members)
           cmdCursor++
         }
       }
 
-      // 4. DEL :empty（首次写入某时间窗口索引时清理空标记）
-      for (const delKey of batch.dels) {
+      // 5. LPUSH + LTRIM（合并同轮 usage:records 追加并保持严格推入顺序）
+      for (const [listKey, listEntry] of batch.listPushMap) {
+        const maxKeep = Math.max(1, listEntry.maxRecords)
+        const vals =
+          listEntry.values.length > maxKeep ? listEntry.values.slice(-maxKeep) : listEntry.values
+        if (vals.length > 0) {
+          pipeline.lpush(listKey, ...vals)
+          cmdCursor++
+          pipeline.ltrim(listKey, 0, maxKeep - 1)
+          cmdCursor++
+        }
+      }
+
+      // 6. DEL :empty（首次写入某时间窗口索引时清理空标记）
+      for (const delKey of batch.delSet) {
         pipeline.del(delKey)
         cmdCursor++
       }
 
-      // 5. EXPIRE（确保目标 Hash / String / Set 已创建后再设置 TTL）
-      for (const [expKey, ttlSeconds] of batch.expires) {
-        pipeline.expire(expKey, ttlSeconds)
+      // 7. EXPIRE（确保目标 Hash / String / Set / List 已创建后再以最大 TTL 设置过期）
+      for (const [expKey, maxTtlSeconds] of batch.expireMap) {
+        pipeline.expire(expKey, maxTtlSeconds)
         cmdCursor++
       }
 
@@ -348,9 +386,8 @@ function getOrCreateCounterBatch(redisInstance, client) {
       for (let i = 0; i < batch.waiters.length; i++) {
         const waiter = batch.waiters[i]
         if (waiter.floatKey) {
-          const floatEntry = batch.floatIncrements.get(waiter.floatKey)
-          const val =
-            floatEntry && floatEntry.cmdIndex >= 0 ? results?.[floatEntry.cmdIndex]?.[1] : undefined
+          const cmdIdx = batch.incrbyFloatCmdIndex.get(waiter.floatKey)
+          const val = cmdIdx !== undefined && cmdIdx >= 0 ? results?.[cmdIdx]?.[1] : undefined
           waiter.resolve(val)
         } else {
           waiter.resolve()
@@ -372,22 +409,47 @@ function getOrCreateCounterBatch(redisInstance, client) {
 }
 
 function batchAddHincrby(batch, hashKey, field, delta, mustEmit) {
-  if (!mustEmit && delta === 0) {
+  const intDelta = Math.trunc(Number(delta) || 0)
+  if (!mustEmit && intDelta === 0) {
     return
   }
-  let fieldMap = batch.hashIncrements.get(hashKey)
+  let fieldMap = batch.hincrbyMap.get(hashKey)
   if (!fieldMap) {
     fieldMap = new Map()
-    batch.hashIncrements.set(hashKey, fieldMap)
+    batch.hincrbyMap.set(hashKey, fieldMap)
   }
-  const existing = fieldMap.get(field)
-  if (!existing) {
-    fieldMap.set(field, { delta, mustEmit })
-  } else {
-    existing.delta += delta
-    if (mustEmit) {
-      existing.mustEmit = true
+  fieldMap.set(field, (fieldMap.get(field) || 0) + intDelta)
+  if (mustEmit) {
+    let mustSet = batch.hincrbyMustEmit.get(hashKey)
+    if (!mustSet) {
+      mustSet = new Set()
+      batch.hincrbyMustEmit.set(hashKey, mustSet)
     }
+    mustSet.add(field)
+  }
+}
+
+function batchAddHincrbyFloat(batch, hashKey, field, delta) {
+  const numDelta = Number(delta) || 0
+  if (numDelta === 0) {
+    return
+  }
+  let fieldMap = batch.hincrbyFloatMap.get(hashKey)
+  if (!fieldMap) {
+    fieldMap = new Map()
+    batch.hincrbyFloatMap.set(hashKey, fieldMap)
+  }
+  fieldMap.set(field, (fieldMap.get(field) || 0) + numDelta)
+}
+
+function batchSetExpireMax(batch, key, ttlSeconds) {
+  const ttl = Math.floor(Number(ttlSeconds) || 0)
+  if (ttl <= 0) {
+    return
+  }
+  const prev = batch.expireMap.get(key) || 0
+  if (ttl > prev) {
+    batch.expireMap.set(key, ttl)
   }
 }
 
@@ -410,7 +472,9 @@ function enqueueExpireOnce(batch, initSet, key, ttlSeconds) {
       initSet.add(expToken)
       batch.newlyInitialized.push(expToken)
     }
-    batch.expires.set(key, ttlSeconds)
+    batchSetExpireMax(batch, key, ttlSeconds)
+  } else if (batch.expireMap.has(key)) {
+    batchSetExpireMax(batch, key, ttlSeconds)
   }
 }
 
@@ -428,10 +492,10 @@ function enqueueIndexMemberOnce(
       initSet.add(memberToken)
       batch.newlyInitialized.push(memberToken)
     }
-    let members = batch.sadds.get(indexKey)
+    let members = batch.saddMap.get(indexKey)
     if (!members) {
       members = new Set()
-      batch.sadds.set(indexKey, members)
+      batch.saddMap.set(indexKey, members)
     }
     members.add(member)
   }
@@ -444,10 +508,10 @@ function enqueueIndexMemberOnce(
         batch.newlyInitialized.push(idxToken)
       }
       if (clearEmpty) {
-        batch.dels.add(`${indexKey}:empty`)
+        batch.delSet.add(`${indexKey}:empty`)
       }
       if (ttlSeconds > 0) {
-        batch.expires.set(indexKey, ttlSeconds)
+        batchSetExpireMax(batch, indexKey, ttlSeconds)
       }
     }
   }
@@ -455,11 +519,20 @@ function enqueueIndexMemberOnce(
 
 function enqueueFloatIncrement(batch, key, amount) {
   const numAmount = Number(amount) || 0
-  const existing = batch.floatIncrements.get(key)
-  if (!existing) {
-    batch.floatIncrements.set(key, { delta: numAmount, cmdIndex: -1 })
-  } else {
-    existing.delta += numAmount
+  batch.incrbyFloatMap.set(key, (batch.incrbyFloatMap.get(key) || 0) + numAmount)
+}
+
+function enqueueListRecord(batch, initSet, listKey, serializedValue, maxRecords, ttlSeconds) {
+  let entry = batch.listPushMap.get(listKey)
+  if (!entry) {
+    entry = { values: [], maxRecords }
+    batch.listPushMap.set(listKey, entry)
+  } else if (maxRecords > entry.maxRecords) {
+    entry.maxRecords = maxRecords
+  }
+  entry.values.push(serializedValue)
+  if (ttlSeconds > 0) {
+    enqueueExpireOnce(batch, initSet, listKey, ttlSeconds)
   }
 }
 
@@ -862,6 +935,14 @@ class RedisClient {
       pipeline.hset(key, 'lastUsedAt', lastUsedAt)
       pipeline.expire(key, 86400 * 365) // 与 setApiKey 一致：刷新 1 年过期
       await pipeline.exec()
+      if (apiKeyByIdCache.isActive()) {
+        const cached = apiKeyByIdCache.get(keyId, this.client)
+        if (cached) {
+          apiKeyByIdCache.set(keyId, Object.freeze({ ...cached, lastUsedAt }), {
+            scope: this.client
+          })
+        }
+      }
       return true
     } catch (error) {
       apiKeyLastUsedThrottle.release(keyId)
@@ -901,7 +982,7 @@ class RedisClient {
     }
   }
 
-  // 🚀 失效 API Key 热路径缓存（不传 keyId 时清空全部，同时联动清理 parsed 与 cost 缓存）
+  // 🚀 失效 API Key 热路径缓存（不传 keyId 时清空全部，同时联动清理 parsed、byId 与 cost 缓存）
   invalidateApiKeyCache(keyId = null, hashedKey = null) {
     const parsedCache = hotPathCache.getCache('apikey:parsed')
     if (hashedKey) {
@@ -911,6 +992,7 @@ class RedisClient {
     if (keyId === null || keyId === undefined) {
       if (!hashedKey) {
         apiKeyLookupCache.clear()
+        apiKeyByIdCache.clear()
         parsedCache?.clear()
         apiKeyIdToHashes.clear()
         this.invalidateApiKeyCostCache(null)
@@ -918,6 +1000,7 @@ class RedisClient {
       }
       return
     }
+    apiKeyByIdCache.delete(keyId)
     this.invalidateApiKeyCostCache(keyId)
     const hashes = apiKeyIdToHashes.get(keyId)
     if (hashes) {
@@ -1019,6 +1102,34 @@ class RedisClient {
   async getApiKey(keyId) {
     const key = `apikey:${keyId}`
     return await this.client.hgetall(key)
+  }
+
+  // 🚀 短 TTL（默认 3s）+ singleflight 的按 keyId 读取，写入/删除时即时失效，返回浅拷贝
+  async getApiKeyCached(keyId) {
+    if (!keyId) {
+      return {}
+    }
+    if (!apiKeyByIdCache.isActive()) {
+      return this.getApiKey(keyId)
+    }
+    const cached = await apiKeyByIdCache.getOrLoad(
+      keyId,
+      async () => {
+        const result = await this.getApiKey(keyId)
+        if (!result || Object.keys(result).length === 0) {
+          return null
+        }
+        if (result.apiKey) {
+          this.registerApiKeyHashMapping(keyId, result.apiKey)
+        }
+        return Object.freeze({ ...result })
+      },
+      {
+        scope: this.client,
+        shouldCache: (val) => val !== null && val !== undefined
+      }
+    )
+    return cached ? { ...cached } : {}
   }
 
   async deleteApiKey(keyId) {
@@ -2361,14 +2472,45 @@ class RedisClient {
     const client = this.getClientSafe()
 
     try {
+      const serialized = JSON.stringify(record)
+      if (client && typeof client.pipeline === 'function') {
+        const initSet = getInitializedUsageSet(client)
+        const batch = getOrCreateCounterBatch(this, client)
+        enqueueListRecord(batch, initSet, listKey, serialized, Math.max(1, maxRecords), 86400 * 90)
+        await new Promise((resolve, reject) => {
+          batch.waiters.push({ resolve, reject, floatKey: null })
+        })
+        return
+      }
       await client
         .multi()
-        .lpush(listKey, JSON.stringify(record))
+        .lpush(listKey, serialized)
         .ltrim(listKey, 0, Math.max(0, maxRecords - 1))
         .expire(listKey, 86400 * 90) // 默认保留90天
         .exec()
     } catch (error) {
       logger.error(`❌ Failed to append usage record for key ${keyId}:`, error)
+    }
+  }
+
+  // 🚀 微批聚合 Hash 浮点增量（按 (hashKey, field) 求和折叠并在同轮 setImmediate 一次发送）
+  async incrementHashFloatCounter(hashKey, field, delta, ttlSeconds = 0) {
+    const client = this.getClientSafe()
+    if (client && typeof client.pipeline === 'function') {
+      const initSet = getInitializedUsageSet(client)
+      const batch = getOrCreateCounterBatch(this, client)
+      batchAddHincrbyFloat(batch, hashKey, field, delta)
+      if (ttlSeconds > 0) {
+        enqueueExpireOnce(batch, initSet, hashKey, ttlSeconds)
+      }
+      await new Promise((resolve, reject) => {
+        batch.waiters.push({ resolve, reject, floatKey: null })
+      })
+      return
+    }
+    await client.hincrbyfloat(hashKey, field, delta)
+    if (ttlSeconds > 0) {
+      await client.expire(hashKey, ttlSeconds)
     }
   }
 
@@ -3203,10 +3345,13 @@ class RedisClient {
     claudeAllAccountsCache.clear()
     const schedCache = hotPathCache.getCache('claude:sched-accounts')
     schedCache?.clear()
+    const tokenCache = hotPathCache.getCache('claude:account:access_token')
     if (accountId) {
       claudeAccountRawCache.delete(accountId)
+      tokenCache?.delete(accountId)
     } else {
       claudeAccountRawCache.clear()
+      tokenCache?.clear()
     }
   }
 
@@ -4261,9 +4406,10 @@ class RedisClient {
     return map
   }
 
-  // 🚀 批量检查账户临时不可用状态（单次 pipeline TTL）
+  // 🚀 批量检查账户临时不可用状态（进程内 2s 热缓存 + 仅对未命中项单次 pipeline TTL）
   // 语义与 upstreamErrorHelper.isTempUnavailable 一致：
   //   ttl === -2 → 不存在 → false；ttl === -1 → 无 TTL 的异常键，自动清理 → false；ttl > 0 → true
+  //   所有候选账户在热缓存中已确认为健康时执行 0 条 Redis 命令、0 次网络往返
   // @returns {Promise<Map<string, boolean>>}
   async batchIsTempUnavailable(accountIds, accountType) {
     const ids = Array.isArray(accountIds) ? accountIds : []
@@ -4271,25 +4417,86 @@ class RedisClient {
     if (ids.length === 0) {
       return result
     }
-    const keys = ids.map((id) => `temp_unavailable:${accountType}:${id}`)
+
+    let scopeClient = this.client
+    if (typeof this.getClientSafe === 'function') {
+      try {
+        scopeClient = this.getClientSafe()
+      } catch {
+        scopeClient = this.client
+      }
+    }
+
+    const cacheActive = tempUnavailableCache.isActive()
+    const missingIds = []
+    if (cacheActive) {
+      for (let i = 0; i < ids.length; i++) {
+        const id = ids[i]
+        const cached = tempUnavailableCache.get(`${accountType}:${id}`, scopeClient)
+        if (cached !== undefined) {
+          tempUnavailableCache.stats.hits++
+          result.set(id, cached)
+        } else {
+          tempUnavailableCache.stats.misses++
+          missingIds.push(id)
+        }
+      }
+      if (missingIds.length === 0) {
+        return result
+      }
+    } else {
+      for (let i = 0; i < ids.length; i++) {
+        missingIds.push(ids[i])
+      }
+    }
+
+    const keys = missingIds.map((id) => `temp_unavailable:${accountType}:${id}`)
+    const versionsAtStart = cacheActive
+      ? missingIds.map((id) => tempUnavailableCache._version(`${accountType}:${id}`))
+      : null
     try {
+      if (cacheActive) {
+        tempUnavailableCache.stats.loads++
+      }
       const pipeline = this.client.pipeline()
-      keys.forEach((key) => pipeline.ttl(key))
+      for (let i = 0; i < keys.length; i++) {
+        pipeline.ttl(keys[i])
+      }
       const ttlResults = await pipeline.exec()
       const orphanKeys = []
-      ids.forEach((id, index) => {
+      for (let index = 0; index < missingIds.length; index++) {
+        const id = missingIds[index]
         const [err, ttl] = ttlResults[index]
         if (err) {
           result.set(id, false)
-          return
+          continue
         }
         if (ttl === -1) {
           orphanKeys.push(keys[index])
           result.set(id, false)
-          return
+          if (cacheActive) {
+            const cacheKey = `${accountType}:${id}`
+            if (tempUnavailableCache._version(cacheKey) === versionsAtStart[index]) {
+              tempUnavailableCache.set(cacheKey, false, { scope: scopeClient })
+            }
+          }
+          continue
         }
-        result.set(id, ttl > 0)
-      })
+        const unavailable = ttl > 0
+        result.set(id, unavailable)
+        if (cacheActive) {
+          const cacheKey = `${accountType}:${id}`
+          if (tempUnavailableCache._version(cacheKey) === versionsAtStart[index]) {
+            const entryTtlMs = unavailable
+              ? Math.min(tempUnavailableCache.ttlMs, ttl * 1000)
+              : tempUnavailableCache.ttlMs
+            tempUnavailableCache.set(cacheKey, unavailable, {
+              scope: scopeClient,
+              ttlMs: entryTtlMs
+            })
+          }
+        }
+      }
       if (orphanKeys.length > 0) {
         logger.warn(
           `⚠️ [UpstreamError] Found ${orphanKeys.length} temp_unavailable key(s) without TTL (${accountType}), auto-clearing`
@@ -4298,13 +4505,47 @@ class RedisClient {
       }
     } catch (error) {
       logger.error(`❌ Failed to batch check temp unavailable status (${accountType}):`, error)
-      ids.forEach((id) => {
+      for (let i = 0; i < ids.length; i++) {
+        const id = ids[i]
         if (!result.has(id)) {
           result.set(id, false)
         }
-      })
+      }
     }
     return result
+  }
+
+  invalidateTempUnavailableCache(accountId = null, accountType = null) {
+    if (accountId && accountType) {
+      tempUnavailableCache.delete(`${accountType}:${accountId}`)
+      return
+    }
+    if (accountId) {
+      const suffix = `:${accountId}`
+      for (const cacheKey of Array.from(tempUnavailableCache.entries.keys())) {
+        if (cacheKey.endsWith(suffix)) {
+          tempUnavailableCache.delete(cacheKey)
+        }
+      }
+      return
+    }
+    tempUnavailableCache.clear()
+  }
+
+  async resetTempUnavailable(accountId = null, accountType = null) {
+    this.invalidateTempUnavailableCache(accountId, accountType)
+    const client = this.getClientSafe()
+    if (accountId && accountType) {
+      await client.del(`temp_unavailable:${accountType}:${accountId}`)
+      this.invalidateTempUnavailableCache(accountId, accountType)
+      return
+    }
+    const pattern = accountId ? `temp_unavailable:*:${accountId}` : 'temp_unavailable:*'
+    const keys = await this.scanKeys(pattern)
+    if (keys.length > 0) {
+      await client.del(...keys)
+    }
+    this.invalidateTempUnavailableCache(accountId, accountType)
   }
 
   // 🔧 并发管理方法（用于管理员手动清理）

@@ -1,4 +1,4 @@
-const { v4: uuidv4 } = require('uuid')
+const crypto = require('crypto')
 const config = require('../../config/config')
 const apiKeyService = require('../services/apiKeyService')
 const userService = require('../services/userService')
@@ -10,6 +10,93 @@ const ClaudeCodeValidator = require('../validators/clients/claudeCodeValidator')
 const claudeRelayConfigService = require('../services/claudeRelayConfigService')
 const { calculateWaitTimeStats } = require('../utils/statsHelper')
 const { isClaudeFamilyModel } = require('../utils/modelHelper')
+
+// 🚀 零熵损耗快速请求 ID（启动时生成一次随机前缀 + 单调 base36 序号，替代每请求 uuidv4/Math.random）
+const BOOT_NONCE = crypto.randomBytes(6).toString('hex')
+let requestSeq = 0
+
+function nextRequestId() {
+  if (requestSeq >= Number.MAX_SAFE_INTEGER) {
+    requestSeq = 0
+  }
+  return `${BOOT_NONCE}-${(++requestSeq).toString(36)}`
+}
+
+// 🚀 进程级共享并发租约续期时间轮（消除高并发下每请求 setInterval + clearInterval 句柄抖动）
+// 仅在 activeLeases.size > 0 时维持单个 .unref() 定时器，空闲时 0 活跃定时器
+const activeLeases = new Map()
+let sharedLeaseTimer = null
+let sharedLeaseTickMs = 0
+
+function stopSharedLeaseTimerIfIdle() {
+  if (activeLeases.size === 0 && sharedLeaseTimer !== null) {
+    clearInterval(sharedLeaseTimer)
+    sharedLeaseTimer = null
+    sharedLeaseTickMs = 0
+  }
+}
+
+function tickActiveLeases() {
+  if (activeLeases.size === 0) {
+    stopSharedLeaseTimerIfIdle()
+    return
+  }
+
+  const now = Date.now()
+  for (const [reqId, entry] of activeLeases) {
+    if (entry.isReleased()) {
+      activeLeases.delete(reqId)
+      continue
+    }
+    if (now < entry.nextRenewAt) {
+      continue
+    }
+
+    entry.refreshCount++
+    if (entry.refreshCount > entry.maxRefreshCount) {
+      logger.warn(
+        `⚠️ Lease refresh exceeded max count (${entry.maxRefreshCount}) for key ${entry.apiKeyId} (${entry.apiKeyName}), forcing cleanup after ${entry.maxLifetimeMinutes} minutes`
+      )
+      activeLeases.delete(reqId)
+      entry.forceExpire()
+      continue
+    }
+
+    entry.nextRenewAt += entry.renewIntervalMs
+    if (entry.nextRenewAt <= now) {
+      entry.nextRenewAt = now + entry.renewIntervalMs
+    }
+
+    redis
+      .refreshConcurrencyLease(entry.apiKeyId, entry.requestId, entry.leaseSeconds)
+      .catch((error) => {
+        logger.error(`Failed to refresh concurrency lease for key ${entry.apiKeyId}:`, error)
+      })
+  }
+
+  stopSharedLeaseTimerIfIdle()
+}
+
+function registerActiveLease(entry) {
+  activeLeases.set(entry.requestId, entry)
+  const desiredTickMs = Math.max(1000, Math.min(5000, entry.renewIntervalMs))
+  if (sharedLeaseTimer === null || desiredTickMs < sharedLeaseTickMs) {
+    if (sharedLeaseTimer !== null) {
+      clearInterval(sharedLeaseTimer)
+    }
+    sharedLeaseTickMs = desiredTickMs
+    sharedLeaseTimer = setInterval(tickActiveLeases, sharedLeaseTickMs)
+    if (typeof sharedLeaseTimer.unref === 'function') {
+      sharedLeaseTimer.unref()
+    }
+  }
+}
+
+function unregisterActiveLease(requestId) {
+  if (activeLeases.delete(requestId)) {
+    stopSharedLeaseTimerIfIdle()
+  }
+}
 
 // 工具函数
 function sleep(ms) {
@@ -163,41 +250,49 @@ const TOKEN_COUNT_PATHS = new Set([
   '/claude/v1/messages/count_tokens'
 ])
 
-function extractApiKey(req) {
-  const candidates = [
-    req.headers['x-api-key'],
-    req.headers['x-goog-api-key'],
-    req.headers['authorization'],
-    req.headers['api-key'],
-    req.query?.key
-  ]
-
-  for (const candidate of candidates) {
-    let value = candidate
-
-    if (Array.isArray(value)) {
-      value = value.find((item) => typeof item === 'string' && item.trim())
-    }
-
-    if (typeof value !== 'string') {
-      continue
-    }
-
-    let trimmed = value.trim()
-    if (!trimmed) {
-      continue
-    }
-
-    if (/^Bearer\s+/i.test(trimmed)) {
-      trimmed = trimmed.replace(/^Bearer\s+/i, '').trim()
-      if (!trimmed) {
-        continue
-      }
-    }
-
-    return trimmed
+function normalizeCandidateApiKey(candidate) {
+  let value = candidate
+  if (Array.isArray(value)) {
+    value = value.find((item) => typeof item === 'string' && item.trim())
   }
+  if (typeof value !== 'string' || value.length === 0) {
+    return ''
+  }
+  let trimmed = value.trim()
+  if (!trimmed) {
+    return ''
+  }
+  // 快速判断 Bearer 前缀，避免常规 x-api-key 路径每次运行正则
+  const c0 = trimmed.charCodeAt(0)
+  if ((c0 === 66 || c0 === 98) && /^Bearer\s+/i.test(trimmed)) {
+    trimmed = trimmed.slice(6).trim()
+  }
+  return trimmed
+}
 
+function extractApiKey(req) {
+  const { headers } = req
+  if (headers) {
+    const k1 = normalizeCandidateApiKey(headers['x-api-key'])
+    if (k1) {
+      return k1
+    }
+    const k2 = normalizeCandidateApiKey(headers['x-goog-api-key'])
+    if (k2) {
+      return k2
+    }
+    const k3 = normalizeCandidateApiKey(headers.authorization)
+    if (k3) {
+      return k3
+    }
+    const k4 = normalizeCandidateApiKey(headers['api-key'])
+    if (k4) {
+      return k4
+    }
+  }
+  if (req.query && req.query.key !== undefined) {
+    return normalizeCandidateApiKey(req.query.key)
+  }
   return ''
 }
 
@@ -213,12 +308,25 @@ function normalizeRequestPath(value) {
   return collapsed || '/'
 }
 
+function hasCountTokensHint(str) {
+  return (
+    typeof str === 'string' &&
+    str.length >= 12 &&
+    (str.includes('count_tokens') || str.toLowerCase().includes('count_tokens'))
+  )
+}
+
 function isTokenCountRequest(req) {
-  const combined = normalizeRequestPath(`${req.baseUrl || ''}${req.path || ''}`)
+  const rawPath = req.path || ''
+  const rawOriginal = req.originalUrl || ''
+  if (!hasCountTokensHint(rawPath) && !hasCountTokensHint(rawOriginal)) {
+    return false
+  }
+  const combined = normalizeRequestPath(`${req.baseUrl || ''}${rawPath}`)
   if (TOKEN_COUNT_PATHS.has(combined)) {
     return true
   }
-  const original = normalizeRequestPath(req.originalUrl || '')
+  const original = normalizeRequestPath(rawOriginal)
   if (TOKEN_COUNT_PATHS.has(original)) {
     return true
   }
@@ -509,9 +617,11 @@ const authenticateApiKey = async (req, res, next) => {
       }
 
       // 验证通过
-      logger.api(
-        `✅ Client validated: ${validationResult.clientName} (${validationResult.matchedClient}) for key: ${validation.keyData.id} (${validation.keyData.name})`
-      )
+      if (!logger.isLevelEnabled || logger.isLevelEnabled('debug')) {
+        logger.debug(
+          `✅ Client validated: ${validationResult.clientName} (${validationResult.matchedClient}) for key: ${validation.keyData.id} (${validation.keyData.name})`
+        )
+      }
     }
 
     // 🔒 检查全局 Claude Code 限制（与 API Key 级别是 OR 逻辑）
@@ -550,9 +660,11 @@ const authenticateApiKey = async (req, res, next) => {
               })
             }
 
-            logger.api(
-              `✅ Claude Code client validated (global: ${globalClaudeCodeOnly}, key: ${keyClaudeCodeOnly})`
-            )
+            if (!logger.isLevelEnabled || logger.isLevelEnabled('debug')) {
+              logger.debug(
+                `✅ Claude Code client validated (global: ${globalClaudeCodeOnly}, key: ${keyClaudeCodeOnly})`
+              )
+            }
           }
         } catch (error) {
           logger.error('❌ Error checking Claude Code restriction:', error)
@@ -574,7 +686,7 @@ const authenticateApiKey = async (req, res, next) => {
       } else {
         renewIntervalSeconds = 0
       }
-      const requestId = uuidv4()
+      const requestId = nextRequestId()
 
       // ⚠️ 优化后的 Connection: close 设置策略
       // 问题背景：HTTP Keep-Alive 使多个请求共用同一个 TCP 连接
@@ -627,9 +739,11 @@ const authenticateApiKey = async (req, res, next) => {
       )
       hasConcurrencySlot = true
       setTemporaryConcurrencyCleanup()
-      logger.api(
-        `📈 Incremented concurrency for key: ${validation.keyData.id} (${validation.keyData.name}), current: ${currentConcurrency}, limit: ${concurrencyLimit}`
-      )
+      if (!logger.isLevelEnabled || logger.isLevelEnabled('debug')) {
+        logger.debug(
+          `📈 Incremented concurrency for key: ${validation.keyData.id} (${validation.keyData.name}), current: ${currentConcurrency}, limit: ${concurrencyLimit}`
+        )
+      }
 
       if (currentConcurrency > concurrencyLimit) {
         // 1. 先释放刚占用的槽位
@@ -764,7 +878,7 @@ const authenticateApiKey = async (req, res, next) => {
           // 验证方法：使用 UUID token + socket 对象引用双重验证
           // 详见 design.md Decision 1: Socket 身份验证机制
           req._crService = req._crService || {}
-          req._crService.queueToken = uuidv4()
+          req._crService.queueToken = nextRequestId()
           req._crService.originalSocket = req.socket
           req._crService.startTime = Date.now()
           const savedToken = req._crService.queueToken
@@ -921,55 +1035,26 @@ const authenticateApiKey = async (req, res, next) => {
       const renewIntervalMs =
         renewIntervalSeconds > 0 ? Math.max(renewIntervalSeconds * 1000, 15000) : 0
 
-      // 使用标志位确保只减少一次
+      const apiKeyId = validation.keyData.id
+      const apiKeyName = validation.keyData.name
+
+      // 使用标志位确保只减少一次，并采用单句柄事件清理与进程级共享租约时间轮（0 每请求定时器）
       let concurrencyDecremented = false
-      let leaseRenewInterval = null
+      let onLifecycleEnd = null
 
-      if (renewIntervalMs > 0) {
-        // 🔴 关键修复：添加最大刷新次数限制，防止租约永不过期
-        // 默认最大生存时间为 10 分钟，可通过环境变量配置
-        const maxLifetimeMinutes = parseInt(process.env.CONCURRENCY_MAX_LIFETIME_MINUTES) || 10
-        const maxRefreshCount = Math.ceil((maxLifetimeMinutes * 60 * 1000) / renewIntervalMs)
-        let refreshCount = 0
-
-        leaseRenewInterval = setInterval(() => {
-          refreshCount++
-
-          // 超过最大刷新次数，强制停止并清理
-          if (refreshCount > maxRefreshCount) {
-            logger.warn(
-              `⚠️ Lease refresh exceeded max count (${maxRefreshCount}) for key ${validation.keyData.id} (${validation.keyData.name}), forcing cleanup after ${maxLifetimeMinutes} minutes`
-            )
-            // 清理定时器
-            if (leaseRenewInterval) {
-              clearInterval(leaseRenewInterval)
-              leaseRenewInterval = null
-            }
-            // 强制减少并发计数（如果还没减少）
-            if (!concurrencyDecremented) {
-              concurrencyDecremented = true
-              redis.decrConcurrency(validation.keyData.id, requestId).catch((error) => {
-                logger.error(
-                  `Failed to decrement concurrency after max refresh for key ${validation.keyData.id}:`,
-                  error
-                )
-              })
-            }
-            return
-          }
-
-          redis
-            .refreshConcurrencyLease(validation.keyData.id, requestId, leaseSeconds)
-            .catch((error) => {
-              logger.error(
-                `Failed to refresh concurrency lease for key ${validation.keyData.id}:`,
-                error
-              )
-            })
-        }, renewIntervalMs)
-
-        if (typeof leaseRenewInterval.unref === 'function') {
-          leaseRenewInterval.unref()
+      const detachLifecycleListeners = () => {
+        if (!onLifecycleEnd) {
+          return
+        }
+        if (typeof res.removeListener === 'function') {
+          res.removeListener('close', onLifecycleEnd)
+          res.removeListener('finish', onLifecycleEnd)
+          res.removeListener('error', onLifecycleEnd)
+        }
+        if (typeof req.removeListener === 'function') {
+          req.removeListener('close', onLifecycleEnd)
+          req.removeListener('aborted', onLifecycleEnd)
+          req.removeListener('error', onLifecycleEnd)
         }
       }
 
@@ -977,78 +1062,77 @@ const authenticateApiKey = async (req, res, next) => {
         if (!concurrencyDecremented) {
           concurrencyDecremented = true
           hasConcurrencySlot = false
-          if (leaseRenewInterval) {
-            clearInterval(leaseRenewInterval)
-            leaseRenewInterval = null
-          }
+          unregisterActiveLease(requestId)
+          detachLifecycleListeners()
           try {
-            const newCount = await redis.decrConcurrency(validation.keyData.id, requestId)
-            logger.api(
-              `📉 Decremented concurrency for key: ${validation.keyData.id} (${validation.keyData.name}), new count: ${newCount}`
-            )
+            const newCount = await redis.decrConcurrency(apiKeyId, requestId)
+            if (!logger.isLevelEnabled || logger.isLevelEnabled('debug')) {
+              logger.debug(
+                `📉 Decremented concurrency for key: ${apiKeyId} (${apiKeyName}), new count: ${newCount}`
+              )
+            }
           } catch (error) {
-            logger.error(`Failed to decrement concurrency for key ${validation.keyData.id}:`, error)
+            logger.error(`Failed to decrement concurrency for key ${apiKeyId}:`, error)
           }
         }
       }
-      // 升级为完整清理函数（包含 leaseRenewInterval 清理逻辑）
-      // 此时请求已通过认证，后续由 res.close/req.close 事件触发清理
+
+      onLifecycleEnd = (maybeError) => {
+        if (maybeError instanceof Error) {
+          logger.error(`❌ Stream error for key ${apiKeyId} (${apiKeyName}):`, maybeError)
+        }
+        decrementConcurrency()
+      }
+
+      if (renewIntervalMs > 0) {
+        // 🔴 保持最大刷新次数限制，防止长连接租约永不过期（默认最大生存时间 10 分钟）
+        const maxLifetimeMinutes = parseInt(process.env.CONCURRENCY_MAX_LIFETIME_MINUTES, 10) || 10
+        const maxRefreshCount = Math.ceil((maxLifetimeMinutes * 60 * 1000) / renewIntervalMs)
+
+        registerActiveLease({
+          requestId,
+          apiKeyId,
+          apiKeyName,
+          leaseSeconds,
+          renewIntervalMs,
+          nextRenewAt: Date.now() + renewIntervalMs,
+          refreshCount: 0,
+          maxRefreshCount,
+          maxLifetimeMinutes,
+          isReleased: () => concurrencyDecremented,
+          forceExpire: () => {
+            if (!concurrencyDecremented) {
+              concurrencyDecremented = true
+              hasConcurrencySlot = false
+              detachLifecycleListeners()
+              redis.decrConcurrency(apiKeyId, requestId).catch((error) => {
+                logger.error(
+                  `Failed to decrement concurrency after max refresh for key ${apiKeyId}:`,
+                  error
+                )
+              })
+            }
+          }
+        })
+      }
+
+      // 升级为完整清理函数（包含共享租约表注销与事件解绑）
       if (hasConcurrencySlot) {
         concurrencyCleanup = decrementConcurrency
       }
 
-      // 监听最可靠的事件（避免重复监听）
-      // res.on('close') 是最可靠的，会在连接关闭时触发
-      res.once('close', () => {
-        logger.api(
-          `🔌 Response closed for key: ${validation.keyData.id} (${validation.keyData.name})`
-        )
-        decrementConcurrency()
-      })
-
-      // req.on('close') 作为备用，处理请求端断开
-      req.once('close', () => {
-        logger.api(
-          `🔌 Request closed for key: ${validation.keyData.id} (${validation.keyData.name})`
-        )
-        decrementConcurrency()
-      })
-
-      req.once('aborted', () => {
-        logger.warn(
-          `⚠️ Request aborted for key: ${validation.keyData.id} (${validation.keyData.name})`
-        )
-        decrementConcurrency()
-      })
-
-      req.once('error', (error) => {
-        logger.error(
-          `❌ Request error for key ${validation.keyData.id} (${validation.keyData.name}):`,
-          error
-        )
-        decrementConcurrency()
-      })
-
-      res.once('error', (error) => {
-        logger.error(
-          `❌ Response error for key ${validation.keyData.id} (${validation.keyData.name}):`,
-          error
-        )
-        decrementConcurrency()
-      })
-
-      // res.on('finish') 处理正常完成的情况
-      res.once('finish', () => {
-        logger.api(
-          `✅ Response finished for key: ${validation.keyData.id} (${validation.keyData.name})`
-        )
-        decrementConcurrency()
-      })
+      // 复用单一处理器监听请求/响应生命周期结束，避免每请求分配 6 个匿名箭头闭包
+      res.once('close', onLifecycleEnd)
+      req.once('close', onLifecycleEnd)
+      req.once('aborted', onLifecycleEnd)
+      req.once('error', onLifecycleEnd)
+      res.once('error', onLifecycleEnd)
+      res.once('finish', onLifecycleEnd)
 
       // 存储并发信息到请求对象，便于后续处理
       req.concurrencyInfo = {
-        apiKeyId: validation.keyData.id,
-        apiKeyName: validation.keyData.name,
+        apiKeyId,
+        apiKeyName,
         requestId,
         decrementConcurrency
       }
@@ -1075,18 +1159,20 @@ const authenticateApiKey = async (req, res, next) => {
       const tokenLimit = parseInt(validation.keyData.tokenLimit)
       const client = redis.getClient()
 
-      // 🚀 单次 pipeline 批量读取窗口开始时间与三个计数器（原为 4 次串行 GET，重置时更高达 9 次串行往返）
+      // 🚀 单次 1-RTT pipeline 同时读取窗口状态并原子递增请求计数；若窗口需重置或超额再精确回滚/覆盖
       let rawWindowStart
       let rawRequests
       let rawTokens
       let rawCost
-      if (typeof client.pipeline === 'function') {
+      const usedPipelineIncr = typeof client.pipeline === 'function'
+      if (usedPipelineIncr) {
         const readResults = await client
           .pipeline()
           .get(windowStartKey)
           .get(requestCountKey)
           .get(tokenCountKey)
           .get(costCountKey)
+          .incr(requestCountKey)
           .exec()
         rawWindowStart = readResults?.[0]?.[1]
         rawRequests = readResults?.[1]?.[1]
@@ -1110,10 +1196,9 @@ const authenticateApiKey = async (req, res, next) => {
       let currentCost = 0
 
       if (needResetWindow) {
-        // 新窗口（或已过期窗口）：所有启用限制均 > 0，因此当前请求必然放行。
-        // 单次 pipeline 重置窗口并将 requestCountKey 直接置为 1，省去重置后的 3 次 GET + 1 次 INCR
+        // 新窗口（或已过期窗口）：单次 pipeline 重置窗口并将 requestCountKey 精确置为 1（带 PX 过期）
         windowStart = now
-        if (typeof client.pipeline === 'function') {
+        if (usedPipelineIncr) {
           await client
             .pipeline()
             .set(windowStartKey, now, 'PX', windowDuration)
@@ -1134,8 +1219,22 @@ const authenticateApiKey = async (req, res, next) => {
         currentTokens = parseInt(rawTokens || '0')
         currentCost = parseFloat(rawCost || '0')
 
+        const rollbackSpeculativeIncr = async () => {
+          if (!usedPipelineIncr) {
+            return
+          }
+          if (rawRequests === null || rawRequests === undefined) {
+            await client.del(requestCountKey)
+          } else if (typeof client.incrby === 'function') {
+            await client.incrby(requestCountKey, -1)
+          } else if (typeof client.decr === 'function') {
+            await client.decr(requestCountKey)
+          }
+        }
+
         // 检查请求次数限制
         if (rateLimitRequests > 0 && currentRequests >= rateLimitRequests) {
+          await rollbackSpeculativeIncr()
           const resetTime = new Date(windowStart + windowDuration)
           const remainingMinutes = Math.ceil((resetTime - now) / 60000)
 
@@ -1156,6 +1255,7 @@ const authenticateApiKey = async (req, res, next) => {
         // 兼容性检查：优先使用Token限制（历史数据），否则使用费用限制
         if (tokenLimit > 0) {
           if (currentTokens >= tokenLimit) {
+            await rollbackSpeculativeIncr()
             const resetTime = new Date(windowStart + windowDuration)
             const remainingMinutes = Math.ceil((resetTime - now) / 60000)
 
@@ -1174,6 +1274,7 @@ const authenticateApiKey = async (req, res, next) => {
           }
         } else if (rateLimitCost > 0) {
           if (currentCost >= rateLimitCost) {
+            await rollbackSpeculativeIncr()
             const resetTime = new Date(windowStart + windowDuration)
             const remainingMinutes = Math.ceil((resetTime - now) / 60000)
 
@@ -1194,8 +1295,16 @@ const authenticateApiKey = async (req, res, next) => {
           }
         }
 
-        // 增加请求计数
-        await client.incr(requestCountKey)
+        if (!usedPipelineIncr) {
+          await client.incr(requestCountKey)
+        } else if (rawRequests === null || rawRequests === undefined) {
+          // 防御性兜底：若窗口内 requestCountKey 曾意外丢失，补齐剩余 TTL
+          const remainingSeconds = Math.max(
+            1,
+            Math.ceil((windowStart + windowDuration - now) / 1000)
+          )
+          await client.expire(requestCountKey, remainingSeconds)
+        }
       }
 
       // 存储限流信息到请求对象
@@ -1240,11 +1349,13 @@ const authenticateApiKey = async (req, res, next) => {
       }
 
       // 记录当前费用使用情况
-      logger.api(
-        `💰 Cost usage for key: ${validation.keyData.id} (${
-          validation.keyData.name
-        }), current: $${dailyCost.toFixed(2)}/$${dailyCostLimit}`
-      )
+      if (!logger.isLevelEnabled || logger.isLevelEnabled('debug')) {
+        logger.debug(
+          `💰 Cost usage for key: ${validation.keyData.id} (${
+            validation.keyData.name
+          }), current: $${dailyCost.toFixed(2)}/$${dailyCostLimit}`
+        )
+      }
     }
 
     // 检查总费用限制
@@ -1271,19 +1382,20 @@ const authenticateApiKey = async (req, res, next) => {
         })
       }
 
-      logger.api(
-        `💰 Total cost usage for key: ${validation.keyData.id} (${
-          validation.keyData.name
-        }), current: $${totalCost.toFixed(2)}/$${totalCostLimit}`
-      )
+      if (!logger.isLevelEnabled || logger.isLevelEnabled('debug')) {
+        logger.debug(
+          `💰 Total cost usage for key: ${validation.keyData.id} (${
+            validation.keyData.name
+          }), current: $${totalCost.toFixed(2)}/$${totalCostLimit}`
+        )
+      }
     }
 
     // 检查 Claude 周费用限制
     const weeklyOpusCostLimit = validation.keyData.weeklyOpusCostLimit || 0
     if (weeklyOpusCostLimit > 0) {
-      // 从请求中获取模型信息
-      const requestBody = req.body || {}
-      const model = requestBody.model || ''
+      // 优先从零解析 envelope 读取 model，避免在 256KB+ 请求体上触发惰性 req.body JSON.parse
+      const model = req._envelope?.model ?? req.body?.model ?? ''
 
       // 判断是否为 Claude 模型
       if (isClaudeFamilyModel(model)) {
@@ -1315,11 +1427,13 @@ const authenticateApiKey = async (req, res, next) => {
         }
 
         // 记录当前 Claude 费用使用情况
-        logger.api(
-          `💰 Claude weekly cost usage for key: ${validation.keyData.id} (${
-            validation.keyData.name
-          }), current: $${weeklyOpusCost.toFixed(2)}/$${weeklyOpusCostLimit}`
-        )
+        if (!logger.isLevelEnabled || logger.isLevelEnabled('debug')) {
+          logger.debug(
+            `💰 Claude weekly cost usage for key: ${validation.keyData.id} (${
+              validation.keyData.name
+            }), current: $${weeklyOpusCost.toFixed(2)}/$${weeklyOpusCostLimit}`
+          )
+        }
       }
     }
 
@@ -1352,12 +1466,13 @@ const authenticateApiKey = async (req, res, next) => {
       openaiResponsesPayloadRules: validation.keyData.openaiResponsesPayloadRules
     }
 
-    const authDuration = Date.now() - startTime
-    const userAgent = req.headers['user-agent'] || 'No User-Agent'
-    logger.api(
-      `🔓 Authenticated request from key: ${validation.keyData.name} (${validation.keyData.id}) in ${authDuration}ms`
-    )
-    logger.api(`   User-Agent: "${userAgent}"`)
+    if (!logger.isLevelEnabled || logger.isLevelEnabled('debug')) {
+      const authDuration = Date.now() - startTime
+      const userAgent = req.headers['user-agent'] || 'No User-Agent'
+      logger.debug(
+        `🔓 Authenticated request from key: ${validation.keyData.name} (${validation.keyData.id}) in ${authDuration}ms (UA: "${userAgent}")`
+      )
+    }
 
     return next()
   } catch (error) {
@@ -1791,26 +1906,34 @@ const corsMiddleware = (req, res, next) => {
   }
 }
 
-// 📝 请求日志中间件（优化版）
+// 📝 请求日志中间件（优化版：快速跳过 /health 与 /metrics，避免每请求多余对象/闭包分配）
 const requestLogger = (req, res, next) => {
+  const reqPath = req.path || req.originalUrl || ''
+  const rawUrl = req.originalUrl || reqPath
+  if (
+    reqPath === '/health' ||
+    reqPath === '/metrics' ||
+    rawUrl === '/health' ||
+    rawUrl === '/metrics'
+  ) {
+    return next()
+  }
+
   const start = Date.now()
-  const requestId = Math.random().toString(36).substring(2, 15)
+  const requestId = nextRequestId()
 
   // 添加请求ID到请求对象
   req.requestId = requestId
   req.requestStartedAt = start
   res.setHeader('X-Request-ID', requestId)
 
-  // 获取客户端信息
-  const clientIP = req.ip || req.connection?.remoteAddress || req.socket?.remoteAddress || 'unknown'
-  const userAgent = req.get('User-Agent') || 'unknown'
-  const referer = req.get('Referer') || 'none'
   const logBodies = process.env.LOG_REQUEST_BODY === 'true'
 
-  // 请求开始 → debug 级别（默认不附带大体积 req.body，避免 safeStringify 深度克隆整个上下文）
-  const isDebugRoute = req.originalUrl.includes('event_logging')
-  if (req.originalUrl !== '/health' && logger.isLevelEnabled?.('debug')) {
-    logger.debug(`▶ [${requestId}] ${req.method} ${req.originalUrl}`, {
+  // 请求开始 → debug 级别（默认不附带大体积 req.body，避免触发惰性 JSON.parse 或 safeStringify 深度克隆）
+  if (logger.isLevelEnabled?.('debug')) {
+    const clientIP =
+      req.ip || req.connection?.remoteAddress || req.socket?.remoteAddress || 'unknown'
+    logger.debug(`▶ [${requestId}] ${req.method} ${rawUrl}`, {
       ip: clientIP,
       body: logBodies && req.body && Object.keys(req.body).length > 0 ? req.body : undefined
     })
@@ -1826,61 +1949,52 @@ const requestLogger = (req, res, next) => {
   }
 
   res.on('finish', () => {
-    if (req.originalUrl === '/health') {
-      return
-    }
+    const url = req.originalUrl || req.path || ''
     const duration = Date.now() - start
-    const contentLength = res.get('Content-Length') || '0'
     const status = res.statusCode
-
-    // 状态 emoji
-    const emoji = status >= 500 ? '❌' : status >= 400 ? '⚠️ ' : '🟢'
+    const isDebugRoute = url.includes('event_logging')
     const level = status >= 500 ? 'error' : status >= 400 ? 'warn' : 'info'
+    const targetLevel = isDebugRoute ? 'debug' : level
 
-    // 主消息行
-    const msg = `${emoji} ${status} ${req.method} ${req.originalUrl}  ${duration}ms ${contentLength}B`
+    if (!logger.isLevelEnabled || logger.isLevelEnabled(targetLevel)) {
+      const contentLength = res.get?.('Content-Length') || res.getHeader?.('content-length') || '0'
+      const emoji = status >= 500 ? '❌' : status >= 400 ? '⚠️ ' : '🟢'
+      const msg = `${emoji} ${status} ${req.method} ${url}  ${duration}ms ${contentLength}B`
 
-    // 构建树形 metadata（请求明细由 requestDetailService 按需采集，访问日志默认不序列化数 MB 请求体）
-    const meta = { requestId }
+      const headers = req.headers || {}
+      const meta = {
+        requestId,
+        ip: req.ip || req.connection?.remoteAddress || req.socket?.remoteAddress || 'unknown',
+        ua: headers['user-agent'] || req.get?.('User-Agent') || 'unknown',
+        referer: headers.referer || headers.referrer || req.get?.('Referer') || 'none'
+      }
 
-    if (logBodies && req.method !== 'GET' && req.body && Object.keys(req.body).length > 0) {
-      meta.req = req.body
+      if (logBodies && req.method !== 'GET' && req.body && Object.keys(req.body).length > 0) {
+        meta.req = req.body
+      }
+
+      const queryIdx = url.indexOf('?')
+      if (queryIdx > -1) {
+        meta.query = url.substring(queryIdx + 1)
+      }
+
+      if (logBodies && res._responseBody) {
+        meta.res = res._responseBody
+      }
+
+      if (req.apiKey) {
+        meta.key = `${req.apiKey.name} (${req.apiKey.id})`
+      }
+
+      if (req._authInfo) {
+        meta.auth = req._authInfo
+      }
+
+      logger[targetLevel](msg, meta)
     }
 
-    // 查询参数（GET 请求且有查询参数时单独显示）
-    const queryIdx = req.originalUrl.indexOf('?')
-    if (queryIdx > -1) {
-      meta.query = req.originalUrl.substring(queryIdx + 1)
-    }
-
-    if (logBodies && res._responseBody) {
-      meta.res = res._responseBody
-    }
-
-    // API Key 信息（合并到同一条日志）
-    if (req.apiKey) {
-      meta.key = `${req.apiKey.name} (${req.apiKey.id})`
-    }
-
-    // 认证信息
-    if (req._authInfo) {
-      meta.auth = req._authInfo
-    }
-
-    // 完整信息写入文件
-    meta.ip = clientIP
-    meta.ua = userAgent
-    meta.referer = referer
-
-    if (isDebugRoute) {
-      logger.debug(msg, meta)
-    } else {
-      logger[level](msg, meta)
-    }
-
-    // 慢请求警告
     if (duration > 5000) {
-      logger.warn(`🐌 Slow request: ${duration}ms ${req.method} ${req.originalUrl}`)
+      logger.warn(`🐌 Slow request: ${duration}ms ${req.method} ${url}`)
     }
   })
 
@@ -1889,7 +2003,7 @@ const requestLogger = (req, res, next) => {
     logger.error(`💥 [${requestId}] Response error after ${duration}ms:`, error)
   })
 
-  next()
+  return next()
 }
 
 // 🛡️ 安全中间件（增强版）
@@ -2136,5 +2250,8 @@ module.exports = {
   securityMiddleware,
   errorHandler,
   globalRateLimit,
-  requestSizeLimit
+  requestSizeLimit,
+  nextRequestId,
+  _getActiveLeaseCount: () => activeLeases.size,
+  _hasActiveLeaseTimer: () => sharedLeaseTimer !== null
 }
