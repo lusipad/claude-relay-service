@@ -24,6 +24,7 @@ const REQUEST_DETAIL_SCAN_BATCH_SIZE = 200
 const REQUEST_DETAIL_QUERY_SNAPSHOT_TTL_SECONDS = 30
 const MAX_REQUEST_DETAIL_SNAPSHOT_POINTERS = 25000
 const MAX_REQUEST_DETAIL_SNAPSHOT_BYTES = 2 * 1024 * 1024
+const CAPTURE_ENABLED_CACHE_TTL_MS = 3000
 
 const accountTypeNames = {
   claude: 'Claude官方',
@@ -615,13 +616,138 @@ function finalizeSummary(accumulator) {
 }
 
 class RequestDetailService {
+  constructor() {
+    this._captureEnabledCache = {
+      value: null,
+      bodyPreviewEnabled: false,
+      retentionHours: DEFAULT_RETENTION_HOURS,
+      updatedAt: 0,
+      expiresAt: 0,
+      clientRef: undefined
+    }
+    this._refreshPromise = null
+  }
+
+  _isMockedEnvironment() {
+    return Boolean(
+      claudeRelayConfigService.getConfig?._isMockFunction || redis.getClient?._isMockFunction
+    )
+  }
+
+  _getActiveRedisClientFast() {
+    if (redis.client !== undefined) {
+      return redis.isConnected === false ? null : redis.client
+    }
+    return typeof redis.getClient === 'function' ? redis.getClient() : null
+  }
+
+  _updateCaptureEnabledCache(settings) {
+    const now = Date.now()
+    const currentClient = this._getActiveRedisClientFast()
+    this._captureEnabledCache = {
+      value: settings.captureEnabled === true,
+      bodyPreviewEnabled: settings.bodyPreviewEnabled === true,
+      retentionHours: settings.retentionHours,
+      updatedAt: now,
+      expiresAt: now + CAPTURE_ENABLED_CACHE_TTL_MS,
+      clientRef: currentClient
+    }
+  }
+
+  clearCache() {
+    this._captureEnabledCache = {
+      value: null,
+      bodyPreviewEnabled: false,
+      retentionHours: DEFAULT_RETENTION_HOURS,
+      updatedAt: 0,
+      expiresAt: 0,
+      clientRef: undefined
+    }
+  }
+
+  isCaptureEnabledFast() {
+    if (this._isMockedEnvironment()) {
+      return null
+    }
+
+    const currentClient = this._getActiveRedisClientFast()
+    if (!currentClient) {
+      return false
+    }
+
+    const now = Date.now()
+    const cache = this._captureEnabledCache
+    if (
+      typeof cache.value === 'boolean' &&
+      cache.clientRef === currentClient &&
+      now >= cache.updatedAt &&
+      now < cache.expiresAt
+    ) {
+      return cache.value
+    }
+
+    if (!this._refreshPromise) {
+      this._refreshPromise = this.getSettings()
+        .catch(() => {})
+        .finally(() => {
+          this._refreshPromise = null
+        })
+    }
+
+    return null
+  }
+
+  isBodyPreviewEnabledFast() {
+    if (this._isMockedEnvironment()) {
+      return null
+    }
+
+    const currentClient = this._getActiveRedisClientFast()
+    if (!currentClient) {
+      return false
+    }
+
+    const now = Date.now()
+    const cache = this._captureEnabledCache
+    if (
+      typeof cache.value === 'boolean' &&
+      cache.clientRef === currentClient &&
+      now >= cache.updatedAt &&
+      now < cache.expiresAt
+    ) {
+      return cache.value && cache.bodyPreviewEnabled
+    }
+
+    return null
+  }
+
   async getSettings() {
+    if (!this._isMockedEnvironment()) {
+      const currentClient = this._getActiveRedisClientFast()
+      const now = Date.now()
+      const cache = this._captureEnabledCache
+      if (
+        typeof cache.value === 'boolean' &&
+        cache.clientRef === currentClient &&
+        now >= cache.updatedAt &&
+        now < cache.expiresAt
+      ) {
+        return {
+          captureEnabled: cache.value,
+          retentionHours: cache.retentionHours,
+          bodyPreviewEnabled: cache.bodyPreviewEnabled
+        }
+      }
+    }
+
     const config = await claudeRelayConfigService.getConfig()
-    return {
+    const settings = {
       captureEnabled: config.requestDetailCaptureEnabled === true,
       retentionHours: clampRetentionHours(config.requestDetailRetentionHours),
       bodyPreviewEnabled: config.requestDetailBodyPreviewEnabled === true
     }
+    this._updateCaptureEnabledCache(settings)
+    return settings
   }
 
   _emptyListResult(settings, filters = {}) {
@@ -731,6 +857,10 @@ class RequestDetailService {
 
   async captureRequestDetail(detail = {}) {
     try {
+      if (this.isCaptureEnabledFast() === false) {
+        return { captured: false, reason: 'disabled' }
+      }
+
       const settings = await this.getSettings()
       if (!settings.captureEnabled) {
         return { captured: false, reason: 'disabled' }

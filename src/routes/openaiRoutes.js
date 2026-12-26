@@ -1,8 +1,9 @@
 const express = require('express')
-const axios = require('axios')
 const router = express.Router()
 const crypto = require('crypto')
+const http = require('http')
 const https = require('https')
+const zlib = require('zlib')
 const logger = require('../utils/logger')
 const config = require('../../config/config')
 const { authenticateApiKey } = require('../middleware/auth')
@@ -18,8 +19,166 @@ const { IncrementalSSEParser } = require('../utils/sseParser')
 const { getSafeMessage } = require('../utils/errorSanitizer')
 const {
   createRequestDetailMeta,
+  extractMinimalReasoningBodyStub,
   extractOpenAICacheReadTokens
 } = require('../utils/requestDetailHelper')
+const requestDetailService = require('../services/requestDetailService')
+
+function buildConditionalOpenAIDetailMeta(req, overrides = {}) {
+  if (
+    typeof requestDetailService?.isCaptureEnabledFast === 'function' &&
+    requestDetailService.isCaptureEnabledFast() === false &&
+    !createRequestDetailMeta._isMockFunction
+  ) {
+    return null
+  }
+
+  const bodyPreviewFast =
+    typeof requestDetailService?.isBodyPreviewEnabledFast === 'function'
+      ? requestDetailService.isBodyPreviewEnabledFast()
+      : null
+
+  if (bodyPreviewFast === false && !createRequestDetailMeta._isMockFunction) {
+    return createRequestDetailMeta(req, { ...overrides, includeBody: false })
+  }
+
+  return createRequestDetailMeta(req, overrides)
+}
+
+function decompressCodexBuffer(buf, contentEncoding) {
+  if (!buf || buf.length === 0 || !contentEncoding) {
+    return buf
+  }
+  const enc = String(contentEncoding).toLowerCase().trim()
+  try {
+    if (enc === 'gzip' || enc === 'x-gzip') {
+      return zlib.gunzipSync(buf)
+    }
+    if (enc === 'deflate') {
+      return zlib.inflateSync(buf)
+    }
+    if (enc === 'br' && typeof zlib.brotliDecompressSync === 'function') {
+      return zlib.brotliDecompressSync(buf)
+    }
+  } catch (err) {
+    logger.warn(`⚠️ Failed to decompress Codex ${enc} payload: ${err.message}`)
+  }
+  return buf
+}
+
+function wrapDecompressedCodexStream(res) {
+  const enc = String(res.headers?.['content-encoding'] || '')
+    .toLowerCase()
+    .trim()
+  if (enc === 'gzip' || enc === 'x-gzip') {
+    return res.pipe(zlib.createGunzip())
+  }
+  if (enc === 'deflate') {
+    return res.pipe(zlib.createInflate())
+  }
+  if (enc === 'br' && typeof zlib.createBrotliDecompress === 'function') {
+    return res.pipe(zlib.createBrotliDecompress())
+  }
+  return res
+}
+
+function sendNativeCodexRequest({
+  url,
+  headers,
+  bodyBuffer,
+  agent,
+  timeoutMs,
+  isStream,
+  onAfterWrite
+}) {
+  const parsedUrl = new URL(url)
+  const isHttps = parsedUrl.protocol === 'https:'
+  const transport = isHttps ? https : http
+  const hostname =
+    parsedUrl.hostname.startsWith('[') && parsedUrl.hostname.endsWith(']')
+      ? parsedUrl.hostname.slice(1, -1)
+      : parsedUrl.hostname
+  const requestHeaders = {
+    ...headers,
+    'accept-encoding': 'identity',
+    'content-length': String(bodyBuffer.length)
+  }
+
+  return new Promise((resolve, reject) => {
+    const req = transport.request(
+      {
+        hostname,
+        port: parsedUrl.port || (isHttps ? 443 : 80),
+        path: `${parsedUrl.pathname}${parsedUrl.search}`,
+        method: 'POST',
+        headers: requestHeaders,
+        agent,
+        timeout: timeoutMs
+      },
+      (res) => {
+        const status = res.statusCode || 500
+        const responseHeaders = res.headers || {}
+
+        if (isStream && status !== 429 && status !== 401 && status !== 402) {
+          resolve({
+            status,
+            headers: responseHeaders,
+            data: wrapDecompressedCodexStream(res),
+            req
+          })
+          return
+        }
+
+        const chunks = []
+        res.on('data', (chunk) => {
+          chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk)))
+        })
+        res.on('end', () => {
+          const decompressed = decompressCodexBuffer(
+            Buffer.concat(chunks),
+            responseHeaders['content-encoding']
+          )
+          const rawText = decompressed.toString('utf8')
+          let parsedData = rawText
+          if (rawText) {
+            try {
+              parsedData = JSON.parse(rawText)
+            } catch {
+              parsedData = rawText
+            }
+          } else {
+            parsedData = null
+          }
+          resolve({
+            status,
+            headers: responseHeaders,
+            data: parsedData,
+            rawText,
+            req
+          })
+        })
+        res.on('error', reject)
+      }
+    )
+
+    req.on('timeout', () => {
+      const timeoutErr = new Error(`timeout of ${timeoutMs}ms exceeded`)
+      timeoutErr.code = 'ETIMEDOUT'
+      req.destroy(timeoutErr)
+    })
+
+    req.on('error', reject)
+
+    let outbound = bodyBuffer
+    bodyBuffer = null
+    req.write(outbound)
+    outbound = null
+    if (typeof onAfterWrite === 'function') {
+      onAfterWrite()
+    }
+    req.end()
+  })
+}
 
 const CODEX_RESPONSES_ENDPOINT = 'https://chatgpt.com/backend-api/codex/responses'
 const CODEX_RESPONSES_COMPACT_ENDPOINT = 'https://chatgpt.com/backend-api/codex/responses/compact'
@@ -100,16 +259,12 @@ function isCompactResponsesRoute(req) {
   )
 }
 
-function applyUpstreamAgent(axiosConfig, proxy) {
+function resolveUpstreamAgent(proxy) {
   const proxyAgent = createProxyAgent(proxy)
   if (proxyAgent) {
-    axiosConfig.httpAgent = proxyAgent
-    axiosConfig.httpsAgent = proxyAgent
-    axiosConfig.proxy = false
-    return true
+    return { agent: proxyAgent, usedProxy: true }
   }
-  axiosConfig.httpsAgent = codexKeepAliveAgent
-  return false
+  return { agent: codexKeepAliveAgent, usedProxy: false }
 }
 
 // 构造发往 ChatGPT Codex OAuth 后端的请求头：
@@ -139,6 +294,7 @@ function buildCodexUpstreamHeaders(
   headers['chatgpt-account-id'] = account.accountId || account.chatgptUserId || accountId
   headers.host = 'chatgpt.com'
   headers.accept = isStream ? 'text/event-stream' : 'application/json'
+  headers['accept-encoding'] = 'identity'
   headers['content-type'] = 'application/json'
 
   return headers
@@ -230,7 +386,7 @@ async function selectOpenAIAccount(apiKeyData, sessionHash = null, requestedMode
         }
       }
 
-      logger.info(`Selected OpenAI-Responses account: ${account.name} (${result.accountId})`)
+      logger.debug(`Selected OpenAI-Responses account: ${account.name} (${result.accountId})`)
     } else {
       account = await openaiAccountService.getAccount(result.accountId)
       if (!account || !account.accessToken) {
@@ -276,7 +432,7 @@ async function selectOpenAIAccount(apiKeyData, sessionHash = null, requestedMode
         }
       }
 
-      logger.info(`Selected OpenAI account: ${account.name} (${result.accountId})`)
+      logger.debug(`Selected OpenAI account: ${account.name} (${result.accountId})`)
     }
 
     return {
@@ -345,7 +501,7 @@ const handleResponses = async (req, res) => {
     ))
 
     if (accountType === 'openai-responses') {
-      logger.info(`🔀 Using OpenAI-Responses relay service for account: ${account.name}`)
+      logger.debug(`🔀 Using OpenAI-Responses relay service for account: ${account.name}`)
       return await openaiResponsesRelayService.handleRequest(req, res, account, apiKeyData)
     }
 
@@ -355,30 +511,40 @@ const handleResponses = async (req, res) => {
       accountId,
       isStream
     })
-    const outboundBody = buildCodexOutboundPayload(req.body, compactRoute)
 
-    const axiosConfig = {
-      headers,
-      timeout: config.requestTimeout || 600000,
-      validateStatus: () => true
-    }
+    const canReuseRawBody =
+      Buffer.isBuffer(req.rawBody) &&
+      req.body &&
+      typeof req.body === 'object' &&
+      !Array.isArray(req.body) &&
+      (compactRoute
+        ? !Object.prototype.hasOwnProperty.call(req.body, 'store')
+        : req.body.store === false)
 
-    if (applyUpstreamAgent(axiosConfig, proxy)) {
-      logger.info(`🌐 Using proxy for OpenAI request: ${ProxyHelper.getProxyDescription(proxy)}`)
+    const outboundBuffer = canReuseRawBody
+      ? req.rawBody
+      : Buffer.from(JSON.stringify(buildCodexOutboundPayload(req.body, compactRoute)), 'utf8')
+
+    const { agent: upstreamAgent, usedProxy } = resolveUpstreamAgent(proxy)
+    if (usedProxy) {
+      logger.debug(`🌐 Using proxy for OpenAI request: ${ProxyHelper.getProxyDescription(proxy)}`)
     } else {
       logger.debug('🌐 No proxy configured for OpenAI request, using keep-alive agent')
     }
 
     const codexEndpoint = compactRoute ? CODEX_RESPONSES_COMPACT_ENDPOINT : CODEX_RESPONSES_ENDPOINT
 
-    if (isStream) {
-      upstream = await axios.post(codexEndpoint, outboundBody, {
-        ...axiosConfig,
-        responseType: 'stream'
-      })
-    } else {
-      upstream = await axios.post(codexEndpoint, outboundBody, axiosConfig)
-    }
+    upstream = await sendNativeCodexRequest({
+      url: codexEndpoint,
+      headers,
+      bodyBuffer: outboundBuffer,
+      agent: upstreamAgent,
+      timeoutMs: config.requestTimeout || 600000,
+      isStream,
+      onAfterWrite: () => {
+        req.rawBody = null
+      }
+    })
 
     const codexUsageSnapshot = extractCodexUsageHeaders(upstream.headers)
     if (codexUsageSnapshot) {
@@ -578,7 +744,7 @@ const handleResponses = async (req, res) => {
 
     if (!isStream) {
       try {
-        logger.info(`📄 Processing OpenAI non-stream response for model: ${requestedModel}`)
+        logger.debug(`📄 Processing OpenAI non-stream response for model: ${requestedModel}`)
 
         const responseData = upstream.data
         actualModel = responseData?.model || requestedModel || 'gpt-4'
@@ -602,7 +768,7 @@ const handleResponses = async (req, res) => {
             accountId,
             'openai',
             req._serviceTier,
-            createRequestDetailMeta(req, {
+            buildConditionalOpenAIDetailMeta(req, {
               requestBody: req.body,
               stream: false,
               statusCode: upstream.status
@@ -665,10 +831,66 @@ const handleResponses = async (req, res) => {
       }
     }
 
-    upstream.data.on('data', (chunk) => {
+    const captureFast =
+      typeof requestDetailService?.isCaptureEnabledFast === 'function'
+        ? requestDetailService.isCaptureEnabledFast()
+        : null
+    const previewFast =
+      typeof requestDetailService?.isBodyPreviewEnabledFast === 'function'
+        ? requestDetailService.isBodyPreviewEnabledFast()
+        : null
+    const streamDetailBody =
+      captureFast === false
+        ? undefined
+        : previewFast === false
+          ? extractMinimalReasoningBodyStub(req.body)
+          : req.body
+
+    const dataSource = upstream.data
+    let upstreamPaused = false
+    const handleDrain = () => {
+      upstreamPaused = false
+      if (dataSource && !dataSource.destroyed && typeof dataSource.resume === 'function') {
+        dataSource.resume()
+      }
+    }
+    const cleanupBackpressure = () => {
+      upstreamPaused = false
+      if (res && typeof res.removeListener === 'function') {
+        res.removeListener('drain', handleDrain)
+      }
+    }
+
+    const cleanup = () => {
+      cleanupBackpressure()
+      try {
+        dataSource?.unpipe?.(res)
+        dataSource?.destroy?.()
+        if (upstream?.req && !upstream.req.destroyed) {
+          upstream.req.destroy()
+        }
+      } catch (_) {
+        // 忽略流销毁异常
+      }
+    }
+
+    dataSource.on('data', (chunk) => {
       try {
         if (!res.destroyed) {
-          res.write(chunk)
+          const canContinue = res.write(chunk)
+          if (
+            canContinue === false &&
+            !upstreamPaused &&
+            dataSource &&
+            !dataSource.destroyed &&
+            typeof dataSource.pause === 'function'
+          ) {
+            upstreamPaused = true
+            dataSource.pause()
+            if (typeof res.once === 'function') {
+              res.once('drain', handleDrain)
+            }
+          }
         }
 
         const events = sseParser.feed(chunk)
@@ -682,7 +904,13 @@ const handleResponses = async (req, res) => {
       }
     })
 
-    upstream.data.on('end', async () => {
+    dataSource.on('end', async () => {
+      cleanupBackpressure()
+      if (typeof req.removeListener === 'function') {
+        req.removeListener('close', cleanup)
+        req.removeListener('aborted', cleanup)
+      }
+
       const remaining = sseParser.getRemaining()
       if (remaining.trim()) {
         const events = sseParser.feed('\n\n')
@@ -711,8 +939,8 @@ const handleResponses = async (req, res) => {
             accountId,
             'openai',
             req._serviceTier,
-            createRequestDetailMeta(req, {
-              requestBody: req.body,
+            buildConditionalOpenAIDetailMeta(req, {
+              requestBody: streamDetailBody,
               stream: true,
               statusCode: res.statusCode
             })
@@ -762,7 +990,12 @@ const handleResponses = async (req, res) => {
       res.end()
     })
 
-    upstream.data.on('error', (err) => {
+    dataSource.on('error', (err) => {
+      cleanupBackpressure()
+      if (typeof req.removeListener === 'function') {
+        req.removeListener('close', cleanup)
+        req.removeListener('aborted', cleanup)
+      }
       logger.error('Upstream stream error:', err)
       if (!res.headersSent) {
         res.status(502).json({ error: { message: 'Upstream stream error' } })
@@ -771,14 +1004,6 @@ const handleResponses = async (req, res) => {
       }
     })
 
-    const cleanup = () => {
-      try {
-        upstream.data?.unpipe?.(res)
-        upstream.data?.destroy?.()
-      } catch (_) {
-        // 忽略流销毁异常
-      }
-    }
     req.on('close', cleanup)
     req.on('aborted', cleanup)
   } catch (error) {

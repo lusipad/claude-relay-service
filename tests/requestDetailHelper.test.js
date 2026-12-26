@@ -1,6 +1,7 @@
 const {
   sanitizeRequestBodySnapshot,
   extractRequestReasoningInfo,
+  extractMinimalReasoningBodyStub,
   resolveRequestDetailReasoning,
   createRequestDetailMeta,
   finalizeRequestDetailMeta,
@@ -185,6 +186,36 @@ describe('requestDetailHelper', () => {
     expect(meta.statusCode).toBe(201)
     expect(meta.durationMs).toBeGreaterThanOrEqual(200)
     expect(meta.requestBody).toEqual(req.body)
+  })
+
+  test('createRequestDetailMeta with includeBody: false extracts only tiny reasoning stub without retaining multi-MB messages/tools AST', () => {
+    const hugeBody = {
+      model: 'claude-opus-5-6',
+      stream: true,
+      output_config: { effort: 'high' },
+      thinking: { type: 'adaptive', budget_tokens: 16384 },
+      messages: [{ role: 'user', content: 'x'.repeat(250000) }],
+      tools: [{ name: 'big_tool', input_schema: { description: 'y'.repeat(100000) } }]
+    }
+    const stub = extractMinimalReasoningBodyStub(hugeBody)
+    expect(stub.messages).toBeUndefined()
+    expect(stub.tools).toBeUndefined()
+    expect(extractRequestReasoningInfo(stub)).toEqual({
+      reasoningDisplay: 'high',
+      reasoningSource: 'output_config.effort'
+    })
+
+    const meta = createRequestDetailMeta(
+      { requestId: 'req_light', originalUrl: '/v1/messages', method: 'POST', body: hugeBody },
+      { includeBody: false }
+    )
+    expect(meta.stream).toBe(true)
+    expect(meta.requestBody.messages).toBeUndefined()
+    expect(meta.requestBody.tools).toBeUndefined()
+    expect(extractRequestReasoningInfo(meta.requestBody)).toEqual({
+      reasoningDisplay: 'high',
+      reasoningSource: 'output_config.effort'
+    })
   })
 
   test('finalizeRequestDetailMeta refreshes duration from requestStartedAt', () => {

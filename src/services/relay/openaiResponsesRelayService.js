@@ -1,6 +1,6 @@
-const axios = require('axios')
 const http = require('http')
 const https = require('https')
+const zlib = require('zlib')
 const crypto = require('crypto')
 const ProxyHelper = require('../../utils/proxyHelper')
 const logger = require('../../utils/logger')
@@ -14,8 +14,10 @@ const LRUCache = require('../../utils/lruCache')
 const upstreamErrorHelper = require('../../utils/upstreamErrorHelper')
 const {
   createRequestDetailMeta,
+  extractMinimalReasoningBodyStub,
   extractOpenAICacheReadTokens
 } = require('../../utils/requestDetailHelper')
+const requestDetailService = require('../requestDetailService')
 
 // lastUsedAt 更新节流（每账户 60 秒内最多更新一次，使用 LRU 防止内存泄漏）
 const lastUsedAtThrottle = new LRUCache(1000)
@@ -32,8 +34,68 @@ const HOP_BY_HOP_HEADERS = new Set([
   'proxy-authorization',
   'te',
   'trailer',
-  'transfer-encoding'
+  'transfer-encoding',
+  'content-length',
+  'accept-encoding'
 ])
+
+function buildConditionalResponsesDetailMeta(req, overrides = {}) {
+  if (
+    typeof requestDetailService?.isCaptureEnabledFast === 'function' &&
+    requestDetailService.isCaptureEnabledFast() === false &&
+    !createRequestDetailMeta._isMockFunction
+  ) {
+    return null
+  }
+
+  const bodyPreviewFast =
+    typeof requestDetailService?.isBodyPreviewEnabledFast === 'function'
+      ? requestDetailService.isBodyPreviewEnabledFast()
+      : null
+
+  if (bodyPreviewFast === false && !createRequestDetailMeta._isMockFunction) {
+    return createRequestDetailMeta(req, { ...overrides, includeBody: false })
+  }
+
+  return createRequestDetailMeta(req, overrides)
+}
+
+function decompressResponsesBuffer(buf, contentEncoding) {
+  if (!buf || buf.length === 0 || !contentEncoding) {
+    return buf
+  }
+  const enc = String(contentEncoding).toLowerCase().trim()
+  try {
+    if (enc === 'gzip' || enc === 'x-gzip') {
+      return zlib.gunzipSync(buf)
+    }
+    if (enc === 'deflate') {
+      return zlib.inflateSync(buf)
+    }
+    if (enc === 'br' && typeof zlib.brotliDecompressSync === 'function') {
+      return zlib.brotliDecompressSync(buf)
+    }
+  } catch (err) {
+    logger.warn(`⚠️ Failed to decompress OpenAI-Responses ${enc} payload: ${err.message}`)
+  }
+  return buf
+}
+
+function wrapDecompressedResponsesStream(res) {
+  const enc = String(res.headers?.['content-encoding'] || '')
+    .toLowerCase()
+    .trim()
+  if (enc === 'gzip' || enc === 'x-gzip') {
+    return res.pipe(zlib.createGunzip())
+  }
+  if (enc === 'deflate') {
+    return res.pipe(zlib.createInflate())
+  }
+  if (enc === 'br' && typeof zlib.createBrotliDecompress === 'function') {
+    return res.pipe(zlib.createBrotliDecompress())
+  }
+  return res
+}
 
 const PASSTHROUGH_RESPONSE_HEADERS = ['openai-version', 'x-request-id', 'openai-processing-ms']
 
@@ -141,6 +203,7 @@ class OpenAIResponsesRelayService {
 
     headers.Authorization = `Bearer ${fullAccount.apiKey}`
     headers['Content-Type'] = 'application/json'
+    headers['Accept-Encoding'] = 'identity'
 
     if (fullAccount.userAgent) {
       headers['User-Agent'] = fullAccount.userAgent
@@ -153,8 +216,133 @@ class OpenAIResponsesRelayService {
     return headers
   }
 
+  _sendNativeUpstreamRequest({
+    method,
+    url,
+    headers,
+    bodyBuffer,
+    proxyAgent,
+    timeoutMs,
+    isStream,
+    onRequest,
+    onAfterWrite
+  }) {
+    const parsedUrl = new URL(url)
+    const isHttps = parsedUrl.protocol === 'https:'
+    const transport = isHttps ? https : http
+    const hostname =
+      parsedUrl.hostname.startsWith('[') && parsedUrl.hostname.endsWith(']')
+        ? parsedUrl.hostname.slice(1, -1)
+        : parsedUrl.hostname
+    const agent = proxyAgent || (isHttps ? keepAliveHttpsAgent : keepAliveHttpAgent)
+    const requestHeaders = {
+      ...headers,
+      'Content-Length': String(bodyBuffer.length)
+    }
+
+    return new Promise((resolve, reject) => {
+      const req = transport.request(
+        {
+          hostname,
+          port: parsedUrl.port || (isHttps ? 443 : 80),
+          path: `${parsedUrl.pathname}${parsedUrl.search}`,
+          method: method || 'POST',
+          headers: requestHeaders,
+          agent,
+          timeout: timeoutMs
+        },
+        (res) => {
+          const status = res.statusCode || 500
+          const statusText = res.statusMessage || ''
+          const responseHeaders = res.headers || {}
+
+          if (isStream && status >= 200 && status < 400) {
+            resolve({
+              status,
+              statusText,
+              headers: responseHeaders,
+              data: wrapDecompressedResponsesStream(res),
+              req
+            })
+            return
+          }
+
+          const chunks = []
+          res.on('data', (chunk) => {
+            chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk)))
+          })
+          res.on('end', () => {
+            const decompressed = decompressResponsesBuffer(
+              Buffer.concat(chunks),
+              responseHeaders['content-encoding']
+            )
+            const fullResponse = decompressed.toString('utf8')
+            let parsedData = null
+
+            if (fullResponse) {
+              if (status >= 400 && fullResponse.includes('data: ')) {
+                const lines = fullResponse.split('\n')
+                for (const line of lines) {
+                  if (line.startsWith('data: ')) {
+                    const jsonStr = line.slice(6).trim()
+                    if (jsonStr && jsonStr !== '[DONE]') {
+                      try {
+                        parsedData = JSON.parse(jsonStr)
+                        break
+                      } catch {
+                        // continue trying next line
+                      }
+                    }
+                  }
+                }
+              }
+              if (!parsedData) {
+                try {
+                  parsedData = JSON.parse(fullResponse)
+                } catch {
+                  parsedData = status >= 400 ? { error: { message: fullResponse } } : fullResponse
+                }
+              }
+            }
+
+            resolve({
+              status,
+              statusText,
+              headers: responseHeaders,
+              data: parsedData,
+              rawText: fullResponse,
+              req
+            })
+          })
+          res.on('error', reject)
+        }
+      )
+
+      if (typeof onRequest === 'function') {
+        onRequest(req)
+      }
+
+      req.on('timeout', () => {
+        const timeoutErr = new Error(`timeout of ${timeoutMs}ms exceeded`)
+        timeoutErr.code = 'ETIMEDOUT'
+        req.destroy(timeoutErr)
+      })
+
+      req.on('error', reject)
+
+      let outbound = bodyBuffer
+      bodyBuffer = null
+      req.write(outbound)
+      outbound = null
+      if (typeof onAfterWrite === 'function') {
+        onAfterWrite()
+      }
+      req.end()
+    })
+  }
+
   async handleRequest(req, res, account, apiKeyData) {
-    let abortController = null
+    let upstreamReq = null
     const sessionId = extractSessionId(req)
     const sessionHash = sessionId
       ? crypto.createHash('sha256').update(String(sessionId)).digest('hex')
@@ -169,59 +357,61 @@ class OpenAIResponsesRelayService {
         throw new Error('Account not found')
       }
 
-      abortController = new AbortController()
-
       const handleClientDisconnect = () => {
         logger.info('🔌 Client disconnected, aborting OpenAI-Responses request')
-        if (abortController && !abortController.signal.aborted) {
-          abortController.abort()
+        if (upstreamReq && !upstreamReq.destroyed) {
+          upstreamReq.destroy()
         }
       }
 
-      req.once('close', handleClientDisconnect)
-      res.once('close', handleClientDisconnect)
+      if (typeof req.once === 'function') {
+        req.once('close', handleClientDisconnect)
+      }
+      if (typeof res.once === 'function') {
+        res.once('close', handleClientDisconnect)
+      }
 
       const targetUrl = buildTargetUrl(fullAccount.baseApi, req)
-      logger.info(`🎯 Forwarding to: ${targetUrl}`)
+      logger.debug(`🎯 Forwarding to: ${targetUrl}`)
 
       const headers = this._buildUpstreamHeaders(req.headers, fullAccount)
       const isStream = Boolean(req.body?.stream)
-
-      const requestOptions = {
-        method: req.method || 'POST',
-        url: targetUrl,
-        headers,
-        data: req.body,
-        timeout: this.defaultTimeout,
-        responseType: isStream ? 'stream' : 'json',
-        validateStatus: () => true,
-        signal: abortController.signal
-      }
+      const outboundBuffer = Buffer.isBuffer(req.rawBody)
+        ? req.rawBody
+        : Buffer.from(JSON.stringify(req.body ?? {}), 'utf8')
 
       const proxyAgent = fullAccount.proxy ? ProxyHelper.createProxyAgent(fullAccount.proxy) : null
       if (proxyAgent) {
-        requestOptions.httpAgent = proxyAgent
-        requestOptions.httpsAgent = proxyAgent
-        requestOptions.proxy = false
-        logger.info(
+        logger.debug(
           `🌐 Using proxy for OpenAI-Responses: ${ProxyHelper.getProxyDescription(fullAccount.proxy)}`
         )
-      } else {
-        requestOptions.httpAgent = keepAliveHttpAgent
-        requestOptions.httpsAgent = keepAliveHttpsAgent
       }
 
-      logger.info('📤 OpenAI-Responses relay request', {
+      logger.debug('📤 OpenAI-Responses relay request', {
         accountId: account.id,
         accountName: account.name,
         targetUrl,
-        method: requestOptions.method,
+        method: req.method || 'POST',
         stream: isStream,
         model: req.body?.model || 'unknown',
         userAgent: headers['User-Agent'] || 'not set'
       })
 
-      const response = await axios(requestOptions)
+      const response = await this._sendNativeUpstreamRequest({
+        method: req.method || 'POST',
+        url: targetUrl,
+        headers,
+        bodyBuffer: outboundBuffer,
+        proxyAgent,
+        timeoutMs: this.defaultTimeout,
+        isStream,
+        onRequest: (nativeReq) => {
+          upstreamReq = nativeReq
+        },
+        onAfterWrite: () => {
+          req.rawBody = null
+        }
+      })
 
       if (response.status === 429) {
         const { resetsInSeconds, errorData } = await this._handle429Error(
@@ -381,7 +571,7 @@ class OpenAIResponsesRelayService {
         }
       }
 
-      if (isStream && response.data && typeof response.data.pipe === 'function') {
+      if (isStream && response.data && typeof response.data.on === 'function') {
         return this._handleStreamResponse(
           response,
           res,
@@ -398,8 +588,8 @@ class OpenAIResponsesRelayService {
 
       return this._handleNormalResponse(response, res, account, apiKeyData, req.body?.model, req)
     } catch (error) {
-      if (abortController && !abortController.signal.aborted) {
-        abortController.abort()
+      if (upstreamReq && !upstreamReq.destroyed) {
+        upstreamReq.destroy()
       }
 
       const errorInfo = {
@@ -540,7 +730,7 @@ class OpenAIResponsesRelayService {
 
         if (eventData.response.usage) {
           usageData = eventData.response.usage
-          logger.info('📊 Successfully captured usage data from OpenAI-Responses:', {
+          logger.debug('📊 Successfully captured usage data from OpenAI-Responses:', {
             input_tokens: usageData.input_tokens,
             output_tokens: usageData.output_tokens,
             total_tokens: usageData.total_tokens
@@ -565,10 +755,68 @@ class OpenAIResponsesRelayService {
       }
     }
 
-    response.data.on('data', (chunk) => {
+    const serviceTierSnapshot = req._serviceTier || req?.body?.service_tier || null
+    const captureFast =
+      typeof requestDetailService?.isCaptureEnabledFast === 'function'
+        ? requestDetailService.isCaptureEnabledFast()
+        : null
+    const previewFast =
+      typeof requestDetailService?.isBodyPreviewEnabledFast === 'function'
+        ? requestDetailService.isBodyPreviewEnabledFast()
+        : null
+    const streamDetailBody =
+      captureFast === false
+        ? undefined
+        : previewFast === false
+          ? extractMinimalReasoningBodyStub(req?.body)
+          : req?.body
+
+    const dataSource = response.data
+    let upstreamPaused = false
+    const handleDrain = () => {
+      upstreamPaused = false
+      if (dataSource && !dataSource.destroyed && typeof dataSource.resume === 'function') {
+        dataSource.resume()
+      }
+    }
+    const cleanupBackpressure = () => {
+      upstreamPaused = false
+      if (res && typeof res.removeListener === 'function') {
+        res.removeListener('drain', handleDrain)
+      }
+    }
+
+    const cleanup = () => {
+      streamEnded = true
+      cleanupBackpressure()
+      try {
+        dataSource?.unpipe?.(res)
+        dataSource?.destroy?.()
+        if (response.req && !response.req.destroyed) {
+          response.req.destroy()
+        }
+      } catch (_) {
+        // 忽略清理错误
+      }
+    }
+
+    dataSource.on('data', (chunk) => {
       try {
         if (!res.destroyed && !streamEnded) {
-          res.write(chunk)
+          const canContinue = res.write(chunk)
+          if (
+            canContinue === false &&
+            !upstreamPaused &&
+            dataSource &&
+            !dataSource.destroyed &&
+            typeof dataSource.pause === 'function'
+          ) {
+            upstreamPaused = true
+            dataSource.pause()
+            if (typeof res.once === 'function') {
+              res.once('drain', handleDrain)
+            }
+          }
         }
 
         const events = sseParser.feed(chunk)
@@ -582,8 +830,13 @@ class OpenAIResponsesRelayService {
       }
     })
 
-    response.data.on('end', async () => {
+    dataSource.on('end', async () => {
       streamEnded = true
+      cleanupBackpressure()
+      if (typeof req.removeListener === 'function') {
+        req.removeListener('close', cleanup)
+        req.removeListener('aborted', cleanup)
+      }
 
       const remaining = sseParser.getRemaining()
       if (remaining.trim()) {
@@ -606,7 +859,7 @@ class OpenAIResponsesRelayService {
           const totalTokens =
             usageData.total_tokens || totalInputTokens + outputTokens + cacheCreateTokens
           const modelToRecord = actualModel || requestedModel || 'gpt-4'
-          const serviceTier = req._serviceTier || req?.body?.service_tier || null
+          const serviceTier = serviceTierSnapshot
 
           await apiKeyService.recordUsage(
             apiKeyData.id,
@@ -618,8 +871,8 @@ class OpenAIResponsesRelayService {
             account.id,
             'openai-responses',
             serviceTier,
-            createRequestDetailMeta(req, {
-              requestBody: req.body,
+            buildConditionalResponsesDetailMeta(req, {
+              requestBody: streamDetailBody,
               stream: true,
               statusCode: res.statusCode
             })
@@ -675,15 +928,20 @@ class OpenAIResponsesRelayService {
         res.end()
       }
 
-      logger.info('Stream response completed', {
+      logger.debug('Stream response completed', {
         accountId: account.id,
         hasUsage: Boolean(usageData),
         actualModel: actualModel || 'unknown'
       })
     })
 
-    response.data.on('error', (streamError) => {
+    dataSource.on('error', (streamError) => {
       streamEnded = true
+      cleanupBackpressure()
+      if (typeof req.removeListener === 'function') {
+        req.removeListener('close', cleanup)
+        req.removeListener('aborted', cleanup)
+      }
       logger.error('Stream error:', streamError)
 
       req.removeListener('close', handleClientDisconnect)
@@ -695,16 +953,6 @@ class OpenAIResponsesRelayService {
         res.end()
       }
     })
-
-    const cleanup = () => {
-      streamEnded = true
-      try {
-        response.data?.unpipe?.(res)
-        response.data?.destroy?.()
-      } catch (_) {
-        // 忽略清理错误
-      }
-    }
 
     req.on('close', cleanup)
     req.on('aborted', cleanup)
@@ -738,7 +986,7 @@ class OpenAIResponsesRelayService {
           account.id,
           'openai-responses',
           serviceTier,
-          createRequestDetailMeta(req, {
+          buildConditionalResponsesDetailMeta(req, {
             requestBody: req?.body,
             stream: false,
             statusCode: response.status
@@ -772,7 +1020,7 @@ class OpenAIResponsesRelayService {
 
     res.status(response.status).json(responseData)
 
-    logger.info('Normal response completed', {
+    logger.debug('Normal response completed', {
       accountId: account.id,
       status: response.status,
       hasUsage: Boolean(usageData),

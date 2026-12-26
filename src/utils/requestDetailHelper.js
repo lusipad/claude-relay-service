@@ -563,6 +563,63 @@ function toTimestampMs(value) {
   return Number.isFinite(parsed) ? parsed : null
 }
 
+function extractMinimalReasoningBodyStub(body) {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    return undefined
+  }
+
+  let stub = null
+  if (typeof body.model === 'string' && body.model) {
+    stub = { model: body.model }
+  }
+  if (typeof body.stream === 'boolean') {
+    stub = stub || {}
+    stub.stream = body.stream
+  }
+  if (body.reasoning && typeof body.reasoning === 'object' && !Array.isArray(body.reasoning)) {
+    if (body.reasoning.effort !== undefined) {
+      stub = stub || {}
+      stub.reasoning = { effort: body.reasoning.effort }
+    }
+  }
+  if (body.reasoning_effort !== undefined) {
+    stub = stub || {}
+    stub.reasoning_effort = body.reasoning_effort
+  }
+  if (
+    body.output_config &&
+    typeof body.output_config === 'object' &&
+    !Array.isArray(body.output_config) &&
+    body.output_config.effort !== undefined
+  ) {
+    stub = stub || {}
+    stub.output_config = { effort: body.output_config.effort }
+  }
+  if (body.thinking !== undefined) {
+    stub = stub || {}
+    if (body.thinking && typeof body.thinking === 'object' && !Array.isArray(body.thinking)) {
+      stub.thinking = {
+        type: body.thinking.type,
+        enabled: body.thinking.enabled,
+        budget_tokens: body.thinking.budget_tokens
+      }
+    } else {
+      stub.thinking = body.thinking
+    }
+  }
+  if (
+    body.generationConfig?.thinkingConfig &&
+    typeof body.generationConfig.thinkingConfig === 'object'
+  ) {
+    stub = stub || {}
+    stub.generationConfig = {
+      thinkingConfig: { ...body.generationConfig.thinkingConfig }
+    }
+  }
+
+  return stub || undefined
+}
+
 function createRequestDetailMeta(req, overrides = {}) {
   const nowMs = Date.now()
   const statusCode = toFiniteNumber(overrides.statusCode)
@@ -570,7 +627,9 @@ function createRequestDetailMeta(req, overrides = {}) {
   const requestStartedAt = toFiniteNumber(overrides.requestStartedAt)
   const reqStartedAt = toFiniteNumber(req?.requestStartedAt)
   const effectiveStart = requestStartedAt ?? reqStartedAt
-  const requestBody = overrides.requestBody !== undefined ? overrides.requestBody : req?.body
+  const rawBody = overrides.requestBody !== undefined ? overrides.requestBody : req?.body
+  const requestBody =
+    overrides.includeBody === false ? extractMinimalReasoningBodyStub(rawBody) : rawBody
 
   return {
     requestId: overrides.requestId || req?.requestId || null,
@@ -580,7 +639,7 @@ function createRequestDetailMeta(req, overrides = {}) {
     stream:
       typeof overrides.stream === 'boolean'
         ? overrides.stream
-        : Boolean(requestBody && requestBody.stream === true),
+        : Boolean(rawBody && rawBody.stream === true),
     durationMs: durationMs ?? (effectiveStart ? Math.max(0, nowMs - effectiveStart) : null),
     requestStartedAt: effectiveStart ? new Date(effectiveStart).toISOString() : null,
     requestBody
@@ -710,6 +769,7 @@ function calculateCacheHitRate(
 module.exports = {
   sanitizeRequestBodySnapshot,
   extractRequestReasoningInfo,
+  extractMinimalReasoningBodyStub,
   resolveRequestDetailReasoning,
   createRequestDetailMeta,
   finalizeRequestDetailMeta,

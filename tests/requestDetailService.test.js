@@ -1844,4 +1844,47 @@ describe('requestDetailService', () => {
     )
     expect(exec).toHaveBeenCalled()
   })
+
+  test('isCaptureEnabledFast & 3s _captureEnabledCache short-circuit captureRequestDetail with zero getConfig calls when unmocked', async () => {
+    const fakeClient = {}
+    const origGetClient = redis.getClient
+    const origGetConfig = claudeRelayConfigService.getConfig
+    let getConfigCallCount = 0
+
+    try {
+      // Replace Jest mock functions with plain functions to exercise production 3s fast cache
+      redis.getClient = () => fakeClient
+      claudeRelayConfigService.getConfig = async () => {
+        getConfigCallCount += 1
+        return {
+          requestDetailCaptureEnabled: false,
+          requestDetailRetentionHours: 6,
+          requestDetailBodyPreviewEnabled: false
+        }
+      }
+      requestDetailService.clearCache()
+
+      const settings = await requestDetailService.getSettings()
+      expect(settings.captureEnabled).toBe(false)
+      expect(getConfigCallCount).toBe(1)
+
+      // Within 3s TTL, isCaptureEnabledFast() returns false synchronously and captureRequestDetail skips getConfig
+      expect(requestDetailService.isCaptureEnabledFast()).toBe(false)
+      expect(requestDetailService.isBodyPreviewEnabledFast()).toBe(false)
+
+      const res1 = await requestDetailService.captureRequestDetail({ requestId: 'r1' })
+      const res2 = await requestDetailService.captureRequestDetail({ requestId: 'r2' })
+      expect(res1).toEqual({ captured: false, reason: 'disabled' })
+      expect(res2).toEqual({ captured: false, reason: 'disabled' })
+      expect(getConfigCallCount).toBe(1)
+
+      // Advance past 3s TTL -> cache expires cleanly
+      jest.advanceTimersByTime(3001)
+      expect(requestDetailService.isCaptureEnabledFast()).toBeNull()
+    } finally {
+      requestDetailService.clearCache()
+      redis.getClient = origGetClient
+      claudeRelayConfigService.getConfig = origGetConfig
+    }
+  })
 })

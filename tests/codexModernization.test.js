@@ -5,16 +5,20 @@ const crypto = require('crypto')
 
 describe('Pure Native OpenAI Responses & Codex Pass-Through Relay', () => {
   let openaiRoutes
-  let axiosMock
   let unifiedOpenAIScheduler
   let openaiAccountService
   let openaiResponsesAccountService
   let apiKeyService
   let ProxyHelper
   let relayService
+  let httpsRequestSpy
+  let httpRequestSpy
+  let queuedUpstreamResponses
+  let capturedUpstreamCalls
 
   function createRes() {
-    const res = {
+    const emitter = new EventEmitter()
+    const res = Object.assign(emitter, {
       statusCode: 200,
       headers: {},
       chunks: [],
@@ -42,37 +46,122 @@ describe('Pure Native OpenAI Responses & Codex Pass-Through Relay', () => {
       }),
       end: jest.fn(() => {
         res.ended = true
-      }),
-      once: jest.fn(),
-      removeListener: jest.fn()
-    }
+      })
+    })
     return res
   }
 
-  function createMockSSEStream(chunks) {
-    const emitter = new EventEmitter()
-    emitter.pipe = jest.fn()
-    emitter.unpipe = jest.fn()
-    emitter.destroy = jest.fn()
-    const finishPromise = new Promise((resolve) => {
-      setImmediate(() => {
-        for (const chunk of chunks) {
-          emitter.emit('data', chunk)
-        }
-        emitter.emit('end')
-        setImmediate(resolve)
-      })
+  function enqueueJsonResponse({ status = 200, data = {}, headers = {} } = {}) {
+    queuedUpstreamResponses.push({
+      status,
+      headers: { 'content-type': 'application/json', ...headers },
+      chunks: [Buffer.from(typeof data === 'string' ? data : JSON.stringify(data), 'utf8')]
     })
-    return { stream: emitter, finishPromise }
+  }
+
+  function enqueueSSEStreamResponse(
+    chunks,
+    { status = 200, headers = {}, manualStream = null } = {}
+  ) {
+    let resolveFinish
+    const finishPromise = new Promise((resolve) => {
+      resolveFinish = resolve
+    })
+    queuedUpstreamResponses.push({
+      status,
+      headers: { 'content-type': 'text/event-stream', ...headers },
+      chunks,
+      isSSE: true,
+      manualStream,
+      onStreamDone: () => setImmediate(resolveFinish)
+    })
+    return { finishPromise }
+  }
+
+  function makeNativeRequestHandler(protocol) {
+    return (options, onResponse) => {
+      const mockReq = new EventEmitter()
+      mockReq.destroyed = false
+      const callRecord = {
+        protocol,
+        url: `${protocol}//${options.hostname}${options.path}`,
+        method: options.method || 'POST',
+        headers: options.headers || {},
+        agent: options.agent,
+        bodyBuffer: null,
+        parsedBody: null
+      }
+      capturedUpstreamCalls.push(callRecord)
+
+      mockReq.write = jest.fn((chunk) => {
+        callRecord.bodyBuffer = chunk
+        try {
+          const str = Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk)
+          callRecord.parsedBody = JSON.parse(str)
+        } catch {
+          callRecord.parsedBody = null
+        }
+      })
+
+      mockReq.destroy = jest.fn((err) => {
+        mockReq.destroyed = true
+        if (err) {
+          process.nextTick(() => mockReq.emit('error', err))
+        }
+      })
+
+      mockReq.end = jest.fn(() => {
+        const nextSpec = queuedUpstreamResponses.shift() || {
+          status: 200,
+          headers: {},
+          chunks: [Buffer.from('{}')]
+        }
+
+        if (nextSpec.manualStream) {
+          const streamRes = nextSpec.manualStream
+          streamRes.statusCode = nextSpec.status
+          streamRes.headers = nextSpec.headers
+          onResponse(streamRes)
+          return
+        }
+
+        const upstreamRes = new EventEmitter()
+        upstreamRes.statusCode = nextSpec.status
+        upstreamRes.headers = nextSpec.headers
+        upstreamRes.destroyed = false
+        upstreamRes.pause = jest.fn()
+        upstreamRes.resume = jest.fn()
+        upstreamRes.unpipe = jest.fn()
+        upstreamRes.destroy = jest.fn(() => {
+          upstreamRes.destroyed = true
+        })
+
+        onResponse(upstreamRes)
+
+        setImmediate(() => {
+          for (const chunk of nextSpec.chunks || []) {
+            if (!upstreamRes.destroyed) {
+              upstreamRes.emit('data', chunk)
+            }
+          }
+          if (!upstreamRes.destroyed) {
+            upstreamRes.emit('end')
+          }
+          if (typeof nextSpec.onStreamDone === 'function') {
+            nextSpec.onStreamDone()
+          }
+        })
+      })
+
+      return mockReq
+    }
   }
 
   beforeEach(() => {
     jest.resetModules()
+    queuedUpstreamResponses = []
+    capturedUpstreamCalls = []
 
-    axiosMock = jest.fn()
-    axiosMock.post = jest.fn()
-
-    jest.doMock('axios', () => axiosMock)
     jest.doMock('../src/utils/logger', () => ({
       info: jest.fn(),
       warn: jest.fn(),
@@ -122,9 +211,14 @@ describe('Pure Native OpenAI Responses & Codex Pass-Through Relay', () => {
     }))
     jest.doMock('../src/utils/requestDetailHelper', () => ({
       createRequestDetailMeta: jest.fn(() => null),
+      extractMinimalReasoningBodyStub: jest.fn(() => undefined),
       extractOpenAICacheReadTokens: jest.fn(
         (usage) => usage?.input_tokens_details?.cached_tokens || 0
       )
+    }))
+    jest.doMock('../src/services/requestDetailService', () => ({
+      isCaptureEnabledFast: jest.fn(() => false),
+      isBodyPreviewEnabledFast: jest.fn(() => false)
     }))
     jest.doMock('../src/utils/upstreamErrorHelper', () => ({
       markTempUnavailable: jest.fn().mockResolvedValue(),
@@ -132,7 +226,13 @@ describe('Pure Native OpenAI Responses & Codex Pass-Through Relay', () => {
       sanitizeErrorForClient: jest.fn((d) => d)
     }))
 
-    axiosMock = require('axios')
+    httpsRequestSpy = jest
+      .spyOn(https, 'request')
+      .mockImplementation(makeNativeRequestHandler('https:'))
+    httpRequestSpy = jest
+      .spyOn(http, 'request')
+      .mockImplementation(makeNativeRequestHandler('http:'))
+
     unifiedOpenAIScheduler = require('../src/services/scheduler/unifiedOpenAIScheduler')
     openaiAccountService = require('../src/services/account/openaiAccountService')
     openaiResponsesAccountService = require('../src/services/account/openaiResponsesAccountService')
@@ -140,6 +240,15 @@ describe('Pure Native OpenAI Responses & Codex Pass-Through Relay', () => {
     ProxyHelper = require('../src/utils/proxyHelper')
     relayService = require('../src/services/relay/openaiResponsesRelayService')
     openaiRoutes = require('../src/routes/openaiRoutes')
+  })
+
+  afterEach(() => {
+    if (httpsRequestSpy) {
+      httpsRequestSpy.mockRestore()
+    }
+    if (httpRequestSpy) {
+      httpRequestSpy.mockRestore()
+    }
   })
 
   describe('route registration & stripped legacy exports', () => {
@@ -194,13 +303,12 @@ describe('Pure Native OpenAI Responses & Codex Pass-Through Relay', () => {
       ['custom domain instructions', 'You are a domain-specific SQL assistant. Answer concisely.'],
       ['Codex instructions', 'You are Codex, based on GPT-5.6.']
     ])('passes %s through untouched without prompt injection', async (_label, instructionsVal) => {
-      axiosMock.post.mockResolvedValue({
+      enqueueJsonResponse({
         status: 200,
         data: {
           model: 'gpt-5.6',
           usage: { input_tokens: 15, output_tokens: 5, total_tokens: 20 }
-        },
-        headers: {}
+        }
       })
 
       const body = {
@@ -233,7 +341,6 @@ describe('Pure Native OpenAI Responses & Codex Pass-Through Relay', () => {
         apiKey: {
           id: 'key-1',
           permissions: ['openai'],
-          // Legacy toggles on stored key metadata must be completely ignored
           enableOpenAIResponsesCodexAdaptation: true,
           enableOpenAIResponsesPayloadRules: true,
           openaiResponsesPayloadRules: [{ action: 'set', path: 'instructions', value: 'MUTATED' }]
@@ -243,12 +350,12 @@ describe('Pure Native OpenAI Responses & Codex Pass-Through Relay', () => {
 
       await openaiRoutes.handleResponses(req, createRes())
 
-      // req.body itself is never mutated
       expect(req.body).toEqual(originalSnapshot)
 
-      expect(axiosMock.post).toHaveBeenCalledTimes(1)
-      const [endpoint, postedBody] = axiosMock.post.mock.calls[0]
-      expect(endpoint).toBe('https://chatgpt.com/backend-api/codex/responses')
+      expect(capturedUpstreamCalls).toHaveLength(1)
+      const call = capturedUpstreamCalls[0]
+      expect(call.url).toBe('https://chatgpt.com/backend-api/codex/responses')
+      const postedBody = call.parsedBody
 
       if (instructionsVal === undefined) {
         expect(Object.prototype.hasOwnProperty.call(postedBody, 'instructions')).toBe(false)
@@ -274,13 +381,12 @@ describe('Pure Native OpenAI Responses & Codex Pass-Through Relay', () => {
     ])(
       'preserves model "%s" 100% untouched for both scheduler selection and upstream payload',
       async (modelName) => {
-        axiosMock.post.mockResolvedValue({
+        enqueueJsonResponse({
           status: 200,
           data: {
             model: modelName,
             usage: { input_tokens: 10, output_tokens: 4, total_tokens: 14 }
-          },
-          headers: {}
+          }
         })
 
         const req = {
@@ -321,7 +427,7 @@ describe('Pure Native OpenAI Responses & Codex Pass-Through Relay', () => {
           modelName
         )
 
-        const [, postedBody] = axiosMock.post.mock.calls[0]
+        const postedBody = capturedUpstreamCalls[0].parsedBody
         expect(postedBody).toEqual({
           model: modelName,
           input: 'hello',
@@ -335,7 +441,6 @@ describe('Pure Native OpenAI Responses & Codex Pass-Through Relay', () => {
           store: false,
           stream: false
         })
-        // Original req.body.store stays untouched
         expect(req.body.store).toBe(true)
         expect(apiKeyService.recordUsage.mock.calls[0][8]).toBe('priority')
       }
@@ -412,10 +517,9 @@ describe('Pure Native OpenAI Responses & Codex Pass-Through Relay', () => {
     ])(
       'preserves client headers for %s with minimal fallback only when omitted',
       async (_clientLabel, incomingHeaders, expectedIdentityHeaders) => {
-        axiosMock.post.mockResolvedValue({
+        enqueueJsonResponse({
           status: 200,
-          data: { model: 'gpt-5.4', usage: { input_tokens: 5, output_tokens: 5 } },
-          headers: {}
+          data: { model: 'gpt-5.4', usage: { input_tokens: 5, output_tokens: 5 } }
         })
 
         const req = {
@@ -430,33 +534,32 @@ describe('Pure Native OpenAI Responses & Codex Pass-Through Relay', () => {
 
         await openaiRoutes.handleResponses(req, createRes())
 
-        const [, , cfg] = axiosMock.post.mock.calls[0]
-        expect(cfg.headers).toMatchObject({
+        const sentHeaders = capturedUpstreamCalls[0].headers
+        expect(sentHeaders).toMatchObject({
           ...expectedIdentityHeaders,
           authorization: 'Bearer oauth-access-token',
           'chatgpt-account-id': 'chatgpt-acct-1',
           host: 'chatgpt.com',
           accept: 'application/json',
+          'accept-encoding': 'identity',
           'content-type': 'application/json'
         })
         if (!incomingHeaders.version) {
-          expect(cfg.headers.version).toBeUndefined()
+          expect(sentHeaders.version).toBeUndefined()
         }
       }
     )
 
     test('routes /responses/compact & /v1/responses/compact as non-streaming JSON by default, omits store without mutating req.body, and reuses keep-alive https.Agent', async () => {
-      axiosMock.post.mockResolvedValue({
-        status: 200,
-        data: {
-          id: 'resp_cmp_1',
-          object: 'response.compaction',
-          model: 'gpt-5.4',
-          output: [],
-          usage: { input_tokens: 100, output_tokens: 25, total_tokens: 125 }
-        },
-        headers: {}
-      })
+      const compactResp = {
+        id: 'resp_cmp_1',
+        object: 'response.compaction',
+        model: 'gpt-5.4',
+        output: [],
+        usage: { input_tokens: 100, output_tokens: 25, total_tokens: 125 }
+      }
+      enqueueJsonResponse({ status: 200, data: compactResp })
+      enqueueJsonResponse({ status: 200, data: compactResp })
 
       const req1 = {
         method: 'POST',
@@ -476,51 +579,72 @@ describe('Pure Native OpenAI Responses & Codex Pass-Through Relay', () => {
         on: jest.fn()
       }
 
+      const req2Body = {
+        model: 'gpt-5.6',
+        input: [{ role: 'user', content: 'compact me too' }]
+      }
+      const req2RawBody = Buffer.from(JSON.stringify(req2Body), 'utf8')
       const req2 = {
         ...req1,
         path: '/responses/compact',
         originalUrl: '/openai/responses/compact',
-        body: {
-          model: 'gpt-5.6',
-          input: [{ role: 'user', content: 'compact me too' }]
-        }
+        body: req2Body,
+        rawBody: req2RawBody
       }
 
       await openaiRoutes.handleResponses(req1, createRes())
       await openaiRoutes.handleResponses(req2, createRes())
 
-      expect(axiosMock.post).toHaveBeenCalledTimes(2)
-      const [url1, body1, cfg1] = axiosMock.post.mock.calls[0]
-      const [url2, body2, cfg2] = axiosMock.post.mock.calls[1]
+      expect(capturedUpstreamCalls).toHaveLength(2)
+      const [call1, call2] = capturedUpstreamCalls
 
-      expect(url1).toBe('https://chatgpt.com/backend-api/codex/responses/compact')
-      expect(url2).toBe('https://chatgpt.com/backend-api/codex/responses/compact')
-      expect(body1.store).toBeUndefined()
+      expect(call1.url).toBe('https://chatgpt.com/backend-api/codex/responses/compact')
+      expect(call2.url).toBe('https://chatgpt.com/backend-api/codex/responses/compact')
+      expect(call1.parsedBody.store).toBeUndefined()
       expect(req1.body.store).toBe(true)
-      expect(body1.instructions).toBe('')
-      expect(body2.model).toBe('gpt-5.6')
-      expect(cfg1.headers.accept).toBe('application/json')
-      expect(cfg1.responseType).toBeUndefined()
+      expect(call1.parsedBody.instructions).toBe('')
+      expect(call2.parsedBody.model).toBe('gpt-5.6')
+      // req2 had no `store` property on compact route, so rawBody Buffer was passed zero-copy and cleared!
+      expect(call2.bodyBuffer).toBe(req2RawBody)
+      expect(req2.rawBody).toBeNull()
+      expect(call1.headers.accept).toBe('application/json')
 
-      expect(cfg1.httpsAgent).toBeInstanceOf(https.Agent)
-      expect(cfg1.httpsAgent.keepAlive).toBe(true)
-      expect(cfg1.httpsAgent.maxSockets).toBe(256)
-      expect(cfg1.httpsAgent.maxFreeSockets).toBe(64)
-      expect(cfg1.httpsAgent).toBe(cfg2.httpsAgent)
+      expect(call1.agent).toBeInstanceOf(https.Agent)
+      expect(call1.agent.keepAlive).toBe(true)
+      expect(call1.agent.maxSockets).toBe(256)
+      expect(call1.agent.maxFreeSockets).toBe(64)
+      expect(call1.agent).toBe(call2.agent)
     })
 
-    test('streams raw SSE chunks untouched to res.write while passively recording usage and x-codex-* quota snapshots', async () => {
+    test('reuses req.rawBody Buffer with zero JSON.stringify when store: false on /v1/responses and applies stream backpressure', async () => {
       const rawChunk1 = Buffer.from(
         'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"Hello"}\n\n'
       )
       const rawChunk2 = Buffer.from(
         'event: response.completed\ndata: {"type":"response.completed","response":{"model":"gpt-5.6","usage":{"input_tokens":50,"output_tokens":12,"total_tokens":62,"input_tokens_details":{"cached_tokens":20}}}}\n\n'
       )
-      const { stream, finishPromise } = createMockSSEStream([rawChunk1, rawChunk2])
 
-      axiosMock.post.mockResolvedValue({
+      const manualStream = new EventEmitter()
+      manualStream.destroyed = false
+      let streamDoneResolve
+      const finishPromise = new Promise((r) => {
+        streamDoneResolve = r
+      })
+      manualStream.pause = jest.fn()
+      manualStream.resume = jest.fn(() => {
+        setImmediate(() => {
+          manualStream.emit('data', rawChunk2)
+          manualStream.emit('end')
+          setImmediate(streamDoneResolve)
+        })
+      })
+      manualStream.destroy = jest.fn(() => {
+        manualStream.destroyed = true
+      })
+
+      enqueueSSEStreamResponse([], {
         status: 200,
-        data: stream,
+        manualStream,
         headers: {
           'x-request-id': 'req_codex_stream_1',
           'x-codex-primary-used-percent': '42.5',
@@ -529,64 +653,93 @@ describe('Pure Native OpenAI Responses & Codex Pass-Through Relay', () => {
         }
       })
 
+      const body = {
+        model: 'gpt-5.6',
+        input: 'hi',
+        store: false,
+        prompt_cache_key: 'cache-key-stream-1',
+        service_tier: 'priority'
+      }
+      const rawBody = Buffer.from(JSON.stringify(body), 'utf8')
+
       const req = {
         method: 'POST',
         path: '/v1/responses',
         originalUrl: '/openai/v1/responses',
         headers: {},
-        body: {
-          model: 'gpt-5.6',
-          input: 'hi',
-          prompt_cache_key: 'cache-key-stream-1',
-          service_tier: 'priority'
-        },
+        body,
+        rawBody,
         apiKey: { id: 'key-stream', permissions: ['openai'] },
-        on: jest.fn()
+        on: jest.fn(),
+        removeListener: jest.fn()
       }
       const res = createRes()
+      res.write = jest.fn((chunk) => {
+        res.headersSent = true
+        res.chunks.push(chunk)
+        if (res.chunks.length === 1) {
+          setImmediate(() => res.emit('drain'))
+          return false
+        }
+        return true
+      })
 
-      await openaiRoutes.handleResponses(req, res)
-      await finishPromise
+      const stringifySpy = jest.spyOn(JSON, 'stringify')
+      try {
+        await openaiRoutes.handleResponses(req, res)
+        // Emit first chunk after handleResponses attaches stream listeners
+        manualStream.emit('data', rawChunk1)
+        await finishPromise
 
-      const expectedHash = crypto.createHash('sha256').update('cache-key-stream-1').digest('hex')
-      expect(unifiedOpenAIScheduler.selectAccountForApiKey).toHaveBeenCalledWith(
-        req.apiKey,
-        expectedHash,
-        'gpt-5.6'
-      )
+        // Zero-copy rawBody Buffer sent directly and cleared immediately
+        expect(capturedUpstreamCalls[0].bodyBuffer).toBe(rawBody)
+        expect(req.rawBody).toBeNull()
+        expect(stringifySpy).not.toHaveBeenCalled()
 
-      // Raw Buffer chunks written straight through untouched
-      expect(res.chunks).toEqual([rawChunk1, rawChunk2])
-      expect(res.headers['x-request-id']).toBe('req_codex_stream_1')
-      expect(res.ended).toBe(true)
+        // Backpressure pause/drain verified
+        expect(manualStream.pause).toHaveBeenCalledTimes(1)
+        expect(manualStream.resume).toHaveBeenCalledTimes(1)
 
-      expect(openaiAccountService.updateCodexUsageSnapshot).toHaveBeenCalledWith(
-        'oauth-1',
-        expect.objectContaining({
-          primaryUsedPercent: 42.5,
-          primaryWindowMinutes: 300,
-          secondaryUsedPercent: 15
-        })
-      )
+        const expectedHash = crypto.createHash('sha256').update('cache-key-stream-1').digest('hex')
+        expect(unifiedOpenAIScheduler.selectAccountForApiKey).toHaveBeenCalledWith(
+          req.apiKey,
+          expectedHash,
+          'gpt-5.6'
+        )
 
-      // actualInputTokens = 50 - 20 = 30, cacheReadTokens = 20
-      expect(apiKeyService.recordUsage).toHaveBeenCalledWith(
-        'key-stream',
-        30,
-        12,
-        0,
-        20,
-        'gpt-5.6',
-        'oauth-1',
-        'openai',
-        'priority',
-        null
-      )
+        expect(res.chunks).toEqual([rawChunk1, rawChunk2])
+        expect(res.headers['x-request-id']).toBe('req_codex_stream_1')
+        expect(res.ended).toBe(true)
+
+        expect(openaiAccountService.updateCodexUsageSnapshot).toHaveBeenCalledWith(
+          'oauth-1',
+          expect.objectContaining({
+            primaryUsedPercent: 42.5,
+            primaryWindowMinutes: 300,
+            secondaryUsedPercent: 15
+          })
+        )
+
+        expect(apiKeyService.recordUsage).toHaveBeenCalledWith(
+          'key-stream',
+          30,
+          12,
+          0,
+          20,
+          'gpt-5.6',
+          'oauth-1',
+          'openai',
+          'priority',
+          null
+        )
+      } finally {
+        stringifySpy.mockRestore()
+      }
     })
   })
 
   describe('OpenAI-Responses (accountType="openai-responses") pure native pass-through', () => {
-    test('delegates from openaiRoutes to openaiResponsesRelayService and forwards payload & headers untouched', async () => {
+    test('delegates from openaiRoutes to openaiResponsesRelayService and forwards rawBody Buffer zero-copy & headers untouched', async () => {
       unifiedOpenAIScheduler.selectAccountForApiKey.mockResolvedValue({
         accountId: 'resp-acct-1',
         accountType: 'openai-responses'
@@ -600,7 +753,7 @@ describe('Pure Native OpenAI Responses & Codex Pass-Through Relay', () => {
       })
       ProxyHelper.createProxyAgent.mockReturnValue(null)
 
-      axiosMock.mockResolvedValueOnce({
+      enqueueJsonResponse({
         status: 200,
         data: {
           id: 'resp_1',
@@ -621,6 +774,7 @@ describe('Pure Native OpenAI Responses & Codex Pass-Through Relay', () => {
         store: true,
         stream: false
       }
+      const rawBody = Buffer.from(JSON.stringify(originalPayload), 'utf8')
 
       const req = {
         method: 'POST',
@@ -632,6 +786,8 @@ describe('Pure Native OpenAI Responses & Codex Pass-Through Relay', () => {
           'x-api-key': 'cr_client_api_key',
           connection: 'keep-alive',
           'transfer-encoding': 'chunked',
+          'content-length': '999999',
+          'accept-encoding': 'gzip, br',
           'cf-ray': '89abcdef',
           'user-agent': 'OpenAI/Python 1.99.0',
           'openai-beta': 'responses=v1',
@@ -639,6 +795,7 @@ describe('Pure Native OpenAI Responses & Codex Pass-Through Relay', () => {
           session_id: 'sess-resp-1'
         },
         body: { ...originalPayload },
+        rawBody,
         apiKey: { id: 'key-resp', permissions: ['openai'] },
         on: jest.fn(),
         once: jest.fn(),
@@ -646,48 +803,57 @@ describe('Pure Native OpenAI Responses & Codex Pass-Through Relay', () => {
       }
       const res = createRes()
 
-      await openaiRoutes.handleResponses(req, res)
+      const stringifySpy = jest.spyOn(JSON, 'stringify')
+      try {
+        await openaiRoutes.handleResponses(req, res)
 
-      expect(axiosMock).toHaveBeenCalledTimes(1)
-      const opts = axiosMock.mock.calls[0][0]
-      expect(opts.url).toBe('https://api.openai.com/v1/responses')
-      expect(opts.method).toBe('POST')
-      // Payload forwarded 100% untouched (even store: true is preserved for standard Responses API!)
-      expect(opts.data).toEqual(originalPayload)
+        expect(capturedUpstreamCalls).toHaveLength(1)
+        const call = capturedUpstreamCalls[0]
+        expect(call.url).toBe('https://api.openai.com/v1/responses')
+        expect(call.method).toBe('POST')
+        // Zero-copy rawBody Buffer forwarded directly with 0 JSON.stringify calls and req.rawBody cleared!
+        expect(call.bodyBuffer).toBe(rawBody)
+        expect(req.rawBody).toBeNull()
+        expect(stringifySpy).not.toHaveBeenCalled()
+        expect(call.parsedBody).toEqual(originalPayload)
 
-      // Auth replaced, hop-by-hop/host/CDN stripped, client headers preserved without duplicate case keys
-      expect(opts.headers.Authorization).toBe('Bearer sk-upstream-secret')
-      expect(opts.headers.authorization).toBeUndefined()
-      expect(opts.headers['x-api-key']).toBeUndefined()
-      expect(opts.headers.host).toBeUndefined()
-      expect(opts.headers.connection).toBeUndefined()
-      expect(opts.headers['transfer-encoding']).toBeUndefined()
-      expect(opts.headers['cf-ray']).toBeUndefined()
-      expect(opts.headers['User-Agent']).toBe('OpenAI/Python 1.99.0')
-      expect(opts.headers['user-agent']).toBeUndefined()
-      expect(opts.headers['openai-beta']).toBe('responses=v1')
-      expect(opts.headers.originator).toBe('custom_sdk')
-      expect(opts.headers.session_id).toBe('sess-resp-1')
+        expect(call.headers.Authorization).toBe('Bearer sk-upstream-secret')
+        expect(call.headers.authorization).toBeUndefined()
+        expect(call.headers['x-api-key']).toBeUndefined()
+        expect(call.headers.host).toBeUndefined()
+        expect(call.headers.connection).toBeUndefined()
+        expect(call.headers['transfer-encoding']).toBeUndefined()
+        expect(call.headers['content-length']).toBeUndefined()
+        expect(call.headers['Content-Length']).toBe(String(rawBody.length))
+        expect(call.headers['Accept-Encoding']).toBe('identity')
+        expect(call.headers['cf-ray']).toBeUndefined()
+        expect(call.headers['User-Agent']).toBe('OpenAI/Python 1.99.0')
+        expect(call.headers['user-agent']).toBeUndefined()
+        expect(call.headers['openai-beta']).toBe('responses=v1')
+        expect(call.headers.originator).toBe('custom_sdk')
+        expect(call.headers.session_id).toBe('sess-resp-1')
 
-      expect(opts.httpAgent).toBeInstanceOf(http.Agent)
-      expect(opts.httpsAgent).toBeInstanceOf(https.Agent)
-      expect(opts.httpsAgent.keepAlive).toBe(true)
-      expect(res.headers['x-request-id']).toBe('req_oai_1')
-      expect(apiKeyService.recordUsage).toHaveBeenCalledWith(
-        'key-resp',
-        24,
-        8,
-        0,
-        0,
-        'gpt-5.6',
-        'resp-acct-1',
-        'openai-responses',
-        'priority',
-        null
-      )
+        expect(call.agent).toBeInstanceOf(https.Agent)
+        expect(call.agent.keepAlive).toBe(true)
+        expect(res.headers['x-request-id']).toBe('req_oai_1')
+        expect(apiKeyService.recordUsage).toHaveBeenCalledWith(
+          'key-resp',
+          24,
+          8,
+          0,
+          0,
+          'gpt-5.6',
+          'resp-acct-1',
+          'openai-responses',
+          'priority',
+          null
+        )
+      } finally {
+        stringifySpy.mockRestore()
+      }
     })
 
-    test('forwards /v1/responses/compact, streams SSE raw chunks passively, and clears sticky session on 401', async () => {
+    test('forwards /v1/responses/compact, streams SSE raw chunks with pause/drain backpressure, and clears sticky session on 401', async () => {
       openaiResponsesAccountService.getAccount.mockResolvedValue({
         id: 'resp-acct-1',
         name: 'Responses Upstream',
@@ -697,22 +863,30 @@ describe('Pure Native OpenAI Responses & Codex Pass-Through Relay', () => {
       })
       ProxyHelper.createProxyAgent.mockReturnValue(null)
 
-      const sseChunk = Buffer.from(
+      const sseChunk1 = Buffer.from(
+        'data: {"type":"response.output_text.delta","delta":"Part1"}\n\n'
+      )
+      const sseChunk2 = Buffer.from(
         'data: {"type":"response.completed","response":{"model":"gpt-5.4","usage":{"input_tokens":30,"output_tokens":10,"total_tokens":40}}}\n\n'
       )
-      const { stream, finishPromise } = createMockSSEStream([sseChunk])
+      const manualStream = new EventEmitter()
+      manualStream.destroyed = false
+      let resolveStreamDone
+      const finishPromise = new Promise((r) => {
+        resolveStreamDone = r
+      })
+      manualStream.pause = jest.fn()
+      manualStream.resume = jest.fn(() => {
+        setImmediate(() => {
+          manualStream.emit('data', sseChunk2)
+          manualStream.emit('end')
+          setImmediate(resolveStreamDone)
+        })
+      })
+      manualStream.destroy = jest.fn()
 
-      axiosMock
-        .mockResolvedValueOnce({
-          status: 200,
-          data: stream,
-          headers: {}
-        })
-        .mockResolvedValueOnce({
-          status: 401,
-          data: { error: { message: 'Invalid key' } },
-          headers: {}
-        })
+      enqueueSSEStreamResponse([], { status: 200, manualStream })
+      enqueueJsonResponse({ status: 401, data: { error: { message: 'Invalid key' } } })
 
       const streamReq = {
         method: 'POST',
@@ -729,15 +903,28 @@ describe('Pure Native OpenAI Responses & Codex Pass-Through Relay', () => {
         removeListener: jest.fn()
       }
       const streamRes = createRes()
+      streamRes.write = jest.fn((chunk) => {
+        streamRes.headersSent = true
+        streamRes.chunks.push(chunk)
+        if (streamRes.chunks.length === 1) {
+          setImmediate(() => streamRes.emit('drain'))
+          return false
+        }
+        return true
+      })
+
       await relayService.handleRequest(
         streamReq,
         streamRes,
         { id: 'resp-acct-1', name: 'Responses Upstream' },
         { id: 'key-1' }
       )
+      manualStream.emit('data', sseChunk1)
       await finishPromise
 
-      expect(streamRes.chunks).toEqual([sseChunk])
+      expect(manualStream.pause).toHaveBeenCalledTimes(1)
+      expect(manualStream.resume).toHaveBeenCalledTimes(1)
+      expect(streamRes.chunks).toEqual([sseChunk1, sseChunk2])
       expect(apiKeyService.recordUsage).toHaveBeenCalledWith(
         'key-1',
         30,
@@ -772,11 +959,10 @@ describe('Pure Native OpenAI Responses & Codex Pass-Through Relay', () => {
         { id: 'key-1' }
       )
 
-      const opts1 = axiosMock.mock.calls[0][0]
-      const opts2 = axiosMock.mock.calls[1][0]
-      expect(opts1.url).toBe('https://api.openai.com/v1/responses')
-      expect(opts2.url).toBe('https://api.openai.com/v1/responses/compact')
-      expect(opts1.httpsAgent).toBe(opts2.httpsAgent)
+      const [call1, call2] = capturedUpstreamCalls
+      expect(call1.url).toBe('https://api.openai.com/v1/responses')
+      expect(call2.url).toBe('https://api.openai.com/v1/responses/compact')
+      expect(call1.agent).toBe(call2.agent)
 
       const expectedHash = crypto.createHash('sha256').update('cache-session-xyz').digest('hex')
       expect(unifiedOpenAIScheduler._deleteSessionMapping).toHaveBeenCalledWith(expectedHash)

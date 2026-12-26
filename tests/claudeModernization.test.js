@@ -754,4 +754,146 @@ describe('Pure Native Anthropic Messages Pass-Through Claude Relay Suite', () =>
       }
     })
   })
+
+  describe('5. Zero-Copy rawBody Buffer Pass-Through, Immediate HTTP 200 Memory Release & Backpressure', () => {
+    it('sends unmodified rawBody Buffer directly to https.request with zero JSON.stringify, frees bodyStore immediately on HTTP 200, and applies pause/drain backpressure', async () => {
+      claudeAccountService.getAccount.mockResolvedValue({
+        id: 'acc-zerocopy-1',
+        name: 'ZeroCopy Stream Account',
+        useUnifiedUserAgent: 'false',
+        useUnifiedClientId: 'false'
+      })
+      claudeAccountService.getValidAccessToken.mockResolvedValue('oat-zerocopy-token')
+
+      const payload = {
+        model: 'claude-opus-5-6',
+        max_tokens: 4096,
+        stream: true,
+        messages: [{ role: 'user', content: 'large context payload'.repeat(50) }]
+      }
+      const rawBody = Buffer.from(JSON.stringify(payload), 'utf8')
+      const clientReq = { rawBody }
+
+      let writtenOutbound = null
+      let bodyStoreSizeAtFirstChunk = -1
+      let bodyStoreSizeAfterHeaders = -1
+      let rawBodyAfterWrite = undefined
+      let pauseCalls = 0
+      let resumeCalls = 0
+      let destroyCalls = 0
+
+      const chunk1 = Buffer.from(
+        'event: message_start\ndata: {"type":"message_start","message":{"model":"claude-opus-5-6","usage":{"input_tokens":100}}}\n\n'
+      )
+      const chunk2 = Buffer.from(
+        'event: message_delta\ndata: {"type":"message_delta","usage":{"output_tokens":20}}\n\n'
+      )
+
+      const httpsRequestSpy = jest
+        .spyOn(https, 'request')
+        .mockImplementation((reqOptions, onResponse) => {
+          const mockReq = new EventEmitter()
+          mockReq.write = jest.fn((data) => {
+            writtenOutbound = data
+          })
+          mockReq.end = jest.fn(() => {
+            rawBodyAfterWrite = clientReq.rawBody
+            const upstreamRes = new EventEmitter()
+            upstreamRes.statusCode = 200
+            upstreamRes.headers = { 'content-type': 'text/event-stream' }
+            upstreamRes.destroyed = false
+            upstreamRes.pause = jest.fn(() => {
+              pauseCalls += 1
+            })
+            upstreamRes.resume = jest.fn(() => {
+              resumeCalls += 1
+              process.nextTick(() => {
+                upstreamRes.emit('data', chunk2)
+                upstreamRes.emit('end')
+              })
+            })
+            upstreamRes.destroy = jest.fn(() => {
+              destroyCalls += 1
+              upstreamRes.destroyed = true
+            })
+            expect(reqOptions.headers['content-length']).toBe(String(rawBody.length))
+            onResponse(upstreamRes)
+            bodyStoreSizeAfterHeaders = claudeRelayService.bodyStore.size
+            process.nextTick(() => {
+              bodyStoreSizeAtFirstChunk = claudeRelayService.bodyStore.size
+              upstreamRes.emit('data', chunk1)
+            })
+          })
+          mockReq.destroy = jest.fn()
+          return mockReq
+        })
+
+      const stringifySpy = jest.spyOn(JSON, 'stringify')
+
+      try {
+        const resStream = new EventEmitter()
+        let writeCount = 0
+        Object.assign(resStream, {
+          headersSent: true,
+          destroyed: false,
+          writableEnded: false,
+          writable: true,
+          write: jest.fn(() => {
+            writeCount += 1
+            if (writeCount === 1) {
+              // Simulate slow client TCP buffer saturation on first chunk
+              process.nextTick(() => {
+                resStream.emit('drain')
+              })
+              return false
+            }
+            return true
+          }),
+          end: jest.fn(function () {
+            this.writableEnded = true
+          })
+        })
+
+        let capturedUsage = null
+        await claudeRelayService.relayStreamRequestWithUsageCapture(
+          payload,
+          { id: 'k-zc', name: 'ZCKey' },
+          resStream,
+          { 'user-agent': 'anthropic-sdk/1.0.0' },
+          (u) => {
+            capturedUsage = u
+          },
+          null,
+          {
+            accountId: 'acc-zerocopy-1',
+            accountType: 'claude-official',
+            sessionHash: 'zc-sess',
+            rawBody,
+            clientRequest: clientReq
+          }
+        )
+
+        // 1. Exact same rawBody Buffer sent directly with ZERO JSON.stringify of request payload
+        expect(Buffer.isBuffer(writtenOutbound)).toBe(true)
+        expect(writtenOutbound).toBe(rawBody)
+        const payloadStringifyCalls = stringifySpy.mock.calls.filter(([arg]) => arg === payload)
+        expect(payloadStringifyCalls).toHaveLength(0)
+
+        // 2. clientRequest.rawBody cleared immediately after upstream req.write(), and bodyStore freed immediately on HTTP 200
+        expect(rawBodyAfterWrite).toBeNull()
+        expect(bodyStoreSizeAfterHeaders).toBe(0)
+        expect(bodyStoreSizeAtFirstChunk).toBe(0)
+        expect(claudeRelayService.bodyStore.size).toBe(0)
+
+        // 3. Backpressure: paused on write() === false and resumed on 'drain'
+        expect(pauseCalls).toBe(1)
+        expect(resumeCalls).toBe(1)
+        expect(destroyCalls).toBe(0)
+        expect(capturedUsage).toMatchObject({ input_tokens: 100, output_tokens: 20 })
+      } finally {
+        stringifySpy.mockRestore()
+        httpsRequestSpy.mockRestore()
+      }
+    })
+  })
 })

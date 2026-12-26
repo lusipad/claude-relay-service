@@ -10,8 +10,38 @@ const { updateRateLimitCounters } = require('../utils/rateLimitHelper')
 const claudeRelayConfigService = require('../services/claudeRelayConfigService')
 const claudeConsoleAccountService = require('../services/account/claudeConsoleAccountService')
 const { sanitizeUpstreamError } = require('../utils/errorSanitizer')
-const { dumpAnthropicMessagesRequest } = require('../utils/anthropicRequestDump')
-const { createRequestDetailMeta } = require('../utils/requestDetailHelper')
+const { dumpAnthropicMessagesRequest, REQUEST_DUMP_ENV } = require('../utils/anthropicRequestDump')
+const {
+  createRequestDetailMeta,
+  extractMinimalReasoningBodyStub
+} = require('../utils/requestDetailHelper')
+const requestDetailService = require('../services/requestDetailService')
+
+const ANTHROPIC_REQUEST_DUMP_ENABLED = (() => {
+  const raw = process.env[REQUEST_DUMP_ENV]
+  return Boolean(raw && (raw === '1' || raw.toLowerCase() === 'true'))
+})()
+
+function buildConditionalRequestDetailMeta(req, overrides = {}) {
+  if (
+    typeof requestDetailService?.isCaptureEnabledFast === 'function' &&
+    requestDetailService.isCaptureEnabledFast() === false &&
+    !createRequestDetailMeta._isMockFunction
+  ) {
+    return null
+  }
+
+  const bodyPreviewFast =
+    typeof requestDetailService?.isBodyPreviewEnabledFast === 'function'
+      ? requestDetailService.isBodyPreviewEnabledFast()
+      : null
+
+  if (bodyPreviewFast === false) {
+    return createRequestDetailMeta(req, { ...overrides, includeBody: false })
+  }
+
+  return createRequestDetailMeta(req, overrides)
+}
 
 const router = express.Router()
 
@@ -247,11 +277,13 @@ async function handleMessagesRequest(req, res) {
       stream: isStream
     })
 
-    dumpAnthropicMessagesRequest(req, {
-      route: '/v1/messages',
-      model: req.body?.model || null,
-      stream: isStream
-    })
+    if (ANTHROPIC_REQUEST_DUMP_ENABLED) {
+      dumpAnthropicMessagesRequest(req, {
+        route: '/v1/messages',
+        model: req.body?.model || null,
+        stream: isStream
+      })
+    }
 
     logger.api(
       `🚀 Processing ${isStream ? 'stream' : 'non-stream'} request for key: ${req.apiKey.name}`
@@ -360,15 +392,31 @@ async function handleMessagesRequest(req, res) {
       let usageDataCaptured = false
       const _apiKeyId = req.apiKey.id
       const _rateLimitInfo = req.rateLimitInfo
-      const _requestBody = req.body
       const _apiKey = req.apiKey
       const _headers = req.headers
+      const _requestedModel = req.body?.model || 'unknown'
+      const _requestSpeedSummary =
+        typeof req.body?.speed === 'string' && req.body.speed.trim()
+          ? { speed: req.body.speed, model: req.body.model }
+          : { model: req.body?.model }
+      const _captureFast =
+        typeof requestDetailService?.isCaptureEnabledFast === 'function'
+          ? requestDetailService.isCaptureEnabledFast()
+          : null
+      const _previewFast =
+        typeof requestDetailService?.isBodyPreviewEnabledFast === 'function'
+          ? requestDetailService.isBodyPreviewEnabledFast()
+          : null
+      // Avoid pinning multi-MB req.body in stream closure when request detail capture or body preview is disabled
+      const _streamDetailBody =
+        _captureFast === false
+          ? undefined
+          : _previewFast === false
+            ? extractMinimalReasoningBodyStub(req.body)
+            : req.body
 
       const onStreamUsage = (usageData, rateLimitContext) => {
-        logger.info(
-          '🎯 Usage callback triggered with complete data:',
-          JSON.stringify(usageData, null, 2)
-        )
+        logger.debug('🎯 Usage callback triggered with complete data')
 
         if (
           usageData &&
@@ -376,8 +424,8 @@ async function handleMessagesRequest(req, res) {
           usageData.output_tokens !== undefined
         ) {
           const { inputTokens, outputTokens, cacheCreateTokens, cacheReadTokens, usageObject } =
-            buildUsageRecordPayload(usageData, _headers, _requestBody)
-          const model = usageData.model || _requestBody?.model || 'unknown'
+            buildUsageRecordPayload(usageData, _headers, _requestSpeedSummary)
+          const model = usageData.model || _requestedModel
           const usageAccountId = usageData.accountId || accountId
 
           apiKeyService
@@ -387,8 +435,8 @@ async function handleMessagesRequest(req, res) {
               model,
               usageAccountId,
               accountType,
-              createRequestDetailMeta(req, {
-                requestBody: _requestBody,
+              buildConditionalRequestDetailMeta(req, {
+                requestBody: _streamDetailBody,
                 stream: true,
                 statusCode: res.statusCode
               })
@@ -438,25 +486,40 @@ async function handleMessagesRequest(req, res) {
         }
       }
 
+      const rawBodyForStream = Buffer.isBuffer(req.rawBody) ? req.rawBody : undefined
+
       if (accountType === 'claude-official') {
         await claudeRelayService.relayStreamRequestWithUsageCapture(
-          _requestBody,
+          req.body,
           _apiKey,
           res,
           _headers,
           (usageData) => onStreamUsage(usageData, 'claude-stream'),
           null,
-          { accountId, accountType, sessionHash }
+          {
+            accountId,
+            accountType,
+            sessionHash,
+            rawBody: rawBodyForStream,
+            clientRequest: req
+          }
         )
+        req.rawBody = null
       } else if (accountType === 'claude-console') {
         await claudeConsoleRelayService.relayStreamRequestWithUsageCapture(
-          _requestBody,
+          req.body,
           _apiKey,
           res,
           _headers,
           (usageData) => onStreamUsage(usageData, 'claude-console-stream'),
-          accountId
+          accountId,
+          null,
+          {
+            rawBody: rawBodyForStream,
+            clientRequest: req
+          }
         )
+        req.rawBody = null
       } else {
         throw new Error(`Unsupported Claude account type: ${accountType}`)
       }
@@ -479,7 +542,7 @@ async function handleMessagesRequest(req, res) {
       const _apiKeyNonStream = req.apiKey
       const _headersNonStream = req.headers
 
-      logger.info('📄 Starting non-streaming request', {
+      logger.debug('📄 Starting non-streaming request', {
         apiKeyId: _apiKeyIdNonStream,
         apiKeyName: _apiKeyNameNonStream
       })
@@ -517,6 +580,7 @@ async function handleMessagesRequest(req, res) {
         })
       }
 
+      const rawBodyForNonStream = Buffer.isBuffer(req.rawBody) ? req.rawBody : undefined
       let response
       if (accountType === 'claude-official') {
         response = await claudeRelayService.relayRequest(
@@ -525,8 +589,9 @@ async function handleMessagesRequest(req, res) {
           req,
           res,
           _headersNonStream,
-          { accountId, accountType, sessionHash }
+          { accountId, accountType, sessionHash, rawBody: rawBodyForNonStream }
         )
+        req.rawBody = null
       } else if (accountType === 'claude-console') {
         response = await claudeConsoleRelayService.relayRequest(
           _requestBodyNonStream,
@@ -534,13 +599,15 @@ async function handleMessagesRequest(req, res) {
           req,
           res,
           _headersNonStream,
-          accountId
+          accountId,
+          { rawBody: rawBodyForNonStream }
         )
+        req.rawBody = null
       } else {
         throw new Error(`Unsupported Claude account type: ${accountType}`)
       }
 
-      logger.info('📡 Claude API response received', {
+      logger.debug('📡 Claude API response received', {
         statusCode: response.statusCode,
         bodyLength: response.body ? response.body.length : 0
       })
@@ -591,7 +658,7 @@ async function handleMessagesRequest(req, res) {
             model,
             responseAccountId,
             accountType,
-            createRequestDetailMeta(req, {
+            buildConditionalRequestDetailMeta(req, {
               requestBody: _requestBodyNonStream,
               stream: false,
               statusCode: response.statusCode
@@ -809,7 +876,8 @@ router.post('/v1/messages/count_tokens', authenticateApiKey, async (req, res) =>
       customPath: '/v1/messages/count_tokens',
       accountId,
       accountType,
-      sessionHash
+      sessionHash,
+      rawBody: Buffer.isBuffer(req.rawBody) ? req.rawBody : undefined
     }
 
     const response =
@@ -831,6 +899,7 @@ router.post('/v1/messages/count_tokens', authenticateApiKey, async (req, res) =>
             accountId,
             relayOptions
           )
+    req.rawBody = null
 
     if (accountType === 'claude-console' && response.statusCode === 404) {
       logger.warn(

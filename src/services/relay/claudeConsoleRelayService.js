@@ -1,7 +1,7 @@
 const http = require('http')
 const https = require('https')
+const zlib = require('zlib')
 const { StringDecoder } = require('string_decoder')
-const axios = require('axios')
 const { v4: uuidv4 } = require('uuid')
 const claudeConsoleAccountService = require('../account/claudeConsoleAccountService')
 const redis = require('../../models/redis')
@@ -22,7 +22,7 @@ const {
   mergeBetaHeaders
 } = require('../claudeCodeHeadersService')
 
-// Persistent keep-alive agents for direct (non-proxy) axios calls to eliminate per-request TLS handshakes
+// Persistent keep-alive agents for direct (non-proxy) native HTTP/HTTPS calls to eliminate per-request TLS handshakes
 const directConsoleHttpsAgent = new https.Agent({
   keepAlive: true,
   maxSockets: 256,
@@ -36,6 +36,10 @@ const directConsoleHttpAgent = new http.Agent({
 })
 
 const MANAGED_CONSOLE_HEADER_KEYS = new Set([
+  'host',
+  'connection',
+  'content-length',
+  'accept-encoding',
   'user-agent',
   'content-type',
   'anthropic-version',
@@ -43,6 +47,27 @@ const MANAGED_CONSOLE_HEADER_KEYS = new Set([
   'authorization',
   'x-api-key'
 ])
+
+function decompressConsoleBuffer(buf, contentEncoding) {
+  if (!buf || buf.length === 0 || !contentEncoding) {
+    return buf
+  }
+  const enc = String(contentEncoding).toLowerCase().trim()
+  try {
+    if (enc === 'gzip' || enc === 'x-gzip') {
+      return zlib.gunzipSync(buf)
+    }
+    if (enc === 'deflate') {
+      return zlib.inflateSync(buf)
+    }
+    if (enc === 'br' && typeof zlib.brotliDecompressSync === 'function') {
+      return zlib.brotliDecompressSync(buf)
+    }
+  } catch (err) {
+    logger.warn(`⚠️ Failed to decompress Console ${enc} payload: ${err.message}`)
+  }
+  return buf
+}
 
 class ClaudeConsoleRelayService {
   constructor() {
@@ -112,6 +137,7 @@ class ClaudeConsoleRelayService {
 
     const headers = {
       'Content-Type': clientContentType || 'application/json',
+      'Accept-Encoding': 'identity',
       'anthropic-version': clientVersion || config?.claude?.apiVersion || DEFAULT_ANTHROPIC_VERSION,
       'User-Agent': userAgent,
       ...cleanFiltered
@@ -135,6 +161,70 @@ class ClaudeConsoleRelayService {
     return headers
   }
 
+  _sendNativeConsoleRequest({
+    url,
+    headers,
+    bodyBuffer,
+    proxyAgent,
+    timeoutMs,
+    onRequest,
+    onAfterWrite
+  }) {
+    const parsedUrl = new URL(url)
+    const isHttps = parsedUrl.protocol === 'https:'
+    const transport = isHttps ? https : http
+    const hostname =
+      parsedUrl.hostname.startsWith('[') && parsedUrl.hostname.endsWith(']')
+        ? parsedUrl.hostname.slice(1, -1)
+        : parsedUrl.hostname
+    const agent = proxyAgent || (isHttps ? this.directHttpsAgent : this.directHttpAgent)
+    const requestHeaders = {
+      ...headers,
+      'Content-Length': String(bodyBuffer.length),
+      'Accept-Encoding': 'identity'
+    }
+
+    return new Promise((resolve, reject) => {
+      const req = transport.request(
+        {
+          hostname,
+          port: parsedUrl.port || (isHttps ? 443 : 80),
+          path: `${parsedUrl.pathname}${parsedUrl.search}`,
+          method: 'POST',
+          headers: requestHeaders,
+          agent,
+          timeout: timeoutMs
+        },
+        (res) => {
+          resolve({ req, res })
+        }
+      )
+
+      if (typeof onRequest === 'function') {
+        onRequest(req)
+      }
+
+      req.on('timeout', () => {
+        const timeoutErr = new Error(`timeout of ${timeoutMs}ms exceeded`)
+        timeoutErr.code = 'ETIMEDOUT'
+        req.destroy(timeoutErr)
+      })
+
+      req.on('error', (err) => {
+        reject(err)
+      })
+
+      let outbound = bodyBuffer
+      bodyBuffer = null
+      req.write(outbound)
+      outbound = null
+      if (typeof onAfterWrite === 'function') {
+        onAfterWrite()
+      }
+      req.end()
+    })
+  }
+
   // 🚀 转发非流式请求到 Claude Console API（纯透传）
   async relayRequest(
     requestBody,
@@ -145,7 +235,8 @@ class ClaudeConsoleRelayService {
     accountId,
     options = {}
   ) {
-    let abortController = null
+    let upstreamReq = null
+    let clientDisconnected = false
     let account = null
     const requestId = uuidv4()
     let concurrencyAcquired = false
@@ -214,7 +305,7 @@ class ClaudeConsoleRelayService {
 
       const autoProtectionDisabled = account.disableAutoProtection === true
 
-      logger.info(
+      logger.debug(
         `📤 Processing Claude Console API request for key: ${apiKeyData.name || apiKeyData.id}, account: ${account.name} (${accountId}), request: ${requestId}`
       )
 
@@ -260,15 +351,25 @@ class ClaudeConsoleRelayService {
       }
 
       const outboundRequestBody = this._prepareConsoleRequestBody(requestBody, mappedModel)
+      const rawBodyCandidate = Buffer.isBuffer(options.rawBody)
+        ? options.rawBody
+        : Buffer.isBuffer(clientRequest?.rawBody)
+          ? clientRequest.rawBody
+          : null
+      const bodyBuffer =
+        outboundRequestBody === requestBody && rawBodyCandidate
+          ? rawBodyCandidate
+          : Buffer.from(JSON.stringify(outboundRequestBody ?? {}), 'utf8')
 
       const proxyAgent = claudeConsoleAccountService._createProxyAgent(account.proxy)
 
-      abortController = new AbortController()
-
       const handleClientDisconnect = () => {
+        clientDisconnected = true
         logger.info('🔌 Client disconnected, aborting Claude Console Claude request')
-        if (abortController && !abortController.signal.aborted) {
-          abortController.abort()
+        if (upstreamReq && !upstreamReq.destroyed) {
+          const abortErr = new Error('Client disconnected')
+          abortErr.name = 'AbortError'
+          upstreamReq.destroy(abortErr)
         }
       }
 
@@ -301,26 +402,59 @@ class ClaudeConsoleRelayService {
         logger.debug(`[DEBUG] Filtered client headers: ${JSON.stringify(filteredHeaders)}`)
       }
 
-      const requestConfig = {
-        method: 'POST',
+      const { res: upstreamRes } = await this._sendNativeConsoleRequest({
         url: apiEndpoint,
-        data: outboundRequestBody,
         headers: upstreamHeaders,
-        timeout: config.requestTimeout || 600000,
-        signal: abortController.signal,
-        validateStatus: () => true
+        bodyBuffer,
+        proxyAgent,
+        timeoutMs: config.requestTimeout || 600000,
+        onRequest: (req) => {
+          upstreamReq = req
+        },
+        onAfterWrite: () => {
+          options.rawBody = null
+          if (clientRequest) {
+            clientRequest.rawBody = null
+          }
+          if (options.clientRequest) {
+            options.clientRequest.rawBody = null
+          }
+        }
+      })
+
+      const rawResponseText = await new Promise((resolveBody, rejectBody) => {
+        const chunks = []
+        upstreamRes.on('data', (chunk) => {
+          chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk)))
+        })
+        upstreamRes.on('end', () => {
+          const combined = Buffer.concat(chunks)
+          const decompressed = decompressConsoleBuffer(
+            combined,
+            upstreamRes.headers?.['content-encoding']
+          )
+          resolveBody(decompressed.toString('utf8'))
+        })
+        upstreamRes.on('error', rejectBody)
+      })
+
+      let parsedErrorData = null
+      if (upstreamRes.statusCode < 200 || upstreamRes.statusCode >= 300) {
+        try {
+          parsedErrorData = JSON.parse(rawResponseText)
+        } catch {
+          parsedErrorData = rawResponseText
+        }
       }
 
-      if (proxyAgent) {
-        requestConfig.httpAgent = proxyAgent
-        requestConfig.httpsAgent = proxyAgent
-        requestConfig.proxy = false
-      } else {
-        requestConfig.httpAgent = this.directHttpAgent
-        requestConfig.httpsAgent = this.directHttpsAgent
+      const response = {
+        status: upstreamRes.statusCode,
+        headers: upstreamRes.headers || {},
+        data:
+          upstreamRes.statusCode >= 200 && upstreamRes.statusCode < 300
+            ? rawResponseText
+            : parsedErrorData
       }
-
-      const response = await axios(requestConfig)
 
       if (queueLockAcquired && queueRequestId && accountId) {
         try {
@@ -466,6 +600,7 @@ class ClaudeConsoleRelayService {
       }
     } catch (error) {
       if (
+        clientDisconnected ||
         error.name === 'AbortError' ||
         error.name === 'CanceledError' ||
         error.code === 'ECONNABORTED' ||
@@ -593,7 +728,7 @@ class ClaudeConsoleRelayService {
         throw new Error('Claude Console Claude account not found')
       }
 
-      logger.info(
+      logger.debug(
         `📡 Processing streaming Claude Console API request for key: ${apiKeyData.name || apiKeyData.id}, account: ${account.name} (${accountId}), request: ${requestId}`
       )
 
@@ -659,6 +794,10 @@ class ClaudeConsoleRelayService {
       }
 
       const outboundRequestBody = this._prepareConsoleRequestBody(requestBody, mappedModel)
+      const streamRequestOptions = {
+        ...options,
+        bodyModified: outboundRequestBody !== requestBody
+      }
 
       const proxyAgent = claudeConsoleAccountService._createProxyAgent(account.proxy)
 
@@ -671,7 +810,7 @@ class ClaudeConsoleRelayService {
         accountId,
         usageCallback,
         streamTransformer,
-        options,
+        streamRequestOptions,
         async () => {
           if (queueLockAcquired && queueRequestId && accountId) {
             try {
@@ -753,7 +892,10 @@ class ClaudeConsoleRelayService {
   ) {
     return new Promise((resolve, reject) => {
       let aborted = false
-      const abortController = new AbortController()
+      let upstreamReq = null
+      let activeDataSource = null
+      let activeCleanupBackpressure = null
+      const defaultModel = body?.model || account?.defaultModel || null
 
       const cleanUrl = account.apiUrl.replace(/\/$/, '')
       const apiEndpoint = cleanUrl.endsWith('/v1/messages') ? cleanUrl : `${cleanUrl}/v1/messages`
@@ -771,30 +913,59 @@ class ClaudeConsoleRelayService {
         logger.debug(`[DEBUG] Filtered client headers: ${JSON.stringify(filteredHeaders)}`)
       }
 
-      const requestConfig = {
-        method: 'POST',
+      const rawBodyCandidate = Buffer.isBuffer(requestOptions.rawBody)
+        ? requestOptions.rawBody
+        : Buffer.isBuffer(requestOptions.clientRequest?.rawBody)
+          ? requestOptions.clientRequest.rawBody
+          : null
+      const bodyBuffer =
+        !requestOptions.bodyModified && rawBodyCandidate
+          ? rawBodyCandidate
+          : Buffer.from(JSON.stringify(body ?? {}), 'utf8')
+      body = null
+
+      const handleStreamClientClose = () => {
+        logger.debug('🔌 Client disconnected, cleaning up Claude Console stream')
+        aborted = true
+        if (activeCleanupBackpressure) {
+          activeCleanupBackpressure()
+        }
+        if (
+          activeDataSource &&
+          !activeDataSource.destroyed &&
+          typeof activeDataSource.destroy === 'function'
+        ) {
+          activeDataSource.destroy()
+        }
+        if (upstreamReq && !upstreamReq.destroyed) {
+          upstreamReq.destroy()
+        }
+      }
+
+      responseStream.on('close', handleStreamClientClose)
+
+      this._sendNativeConsoleRequest({
         url: apiEndpoint,
-        data: body,
         headers: upstreamHeaders,
-        timeout: config.requestTimeout || 600000,
-        responseType: 'stream',
-        signal: abortController.signal,
-        validateStatus: () => true
-      }
-
-      if (proxyAgent) {
-        requestConfig.httpAgent = proxyAgent
-        requestConfig.httpsAgent = proxyAgent
-        requestConfig.proxy = false
-      } else {
-        requestConfig.httpAgent = this.directHttpAgent
-        requestConfig.httpsAgent = this.directHttpsAgent
-      }
-
-      const request = axios(requestConfig)
-
-      request
-        .then(async (response) => {
+        bodyBuffer,
+        proxyAgent,
+        timeoutMs: config.requestTimeout || 600000,
+        onRequest: (req) => {
+          upstreamReq = req
+        },
+        onAfterWrite: () => {
+          requestOptions.rawBody = null
+          if (requestOptions.clientRequest) {
+            requestOptions.clientRequest.rawBody = null
+          }
+        }
+      })
+        .then(async ({ res: upstreamRes }) => {
+          const response = {
+            status: upstreamRes.statusCode,
+            headers: upstreamRes.headers || {},
+            data: upstreamRes
+          }
           logger.debug(`🌊 Claude Console Claude stream response status: ${response.status}`)
 
           if (response.status !== 200) {
@@ -808,7 +979,14 @@ class ClaudeConsoleRelayService {
             })
 
             response.data.on('end', async () => {
-              const fullErrorData = Buffer.concat(errorChunks).toString('utf8')
+              if (typeof responseStream.removeListener === 'function') {
+                responseStream.removeListener('close', handleStreamClientClose)
+              }
+              const decompressedErr = decompressConsoleBuffer(
+                Buffer.concat(errorChunks),
+                response.headers?.['content-encoding']
+              )
+              const fullErrorData = decompressedErr.toString('utf8')
               const autoProtectionDisabled = account.disableAutoProtection === true
               logger.error(
                 `📝 [Stream] Upstream error response from ${account?.name || accountId}: ${fullErrorData.substring(0, 500)}`
@@ -944,7 +1122,7 @@ class ClaudeConsoleRelayService {
           const decoder = new StringDecoder('utf8')
           let finalUsageReported = false
           const collectedUsageData = {
-            model: body?.model || account?.defaultModel || null
+            model: defaultModel
           }
 
           const parseConsoleSseLine = (rawLine) => {
@@ -1019,7 +1197,7 @@ class ClaudeConsoleRelayService {
                   !finalUsageReported
                 ) {
                   if (!collectedUsageData.model) {
-                    collectedUsageData.model = body?.model || account?.defaultModel || null
+                    collectedUsageData.model = defaultModel
                   }
                   if (usageCallback && typeof usageCallback === 'function') {
                     usageCallback({ ...collectedUsageData, accountId })
@@ -1032,16 +1210,60 @@ class ClaudeConsoleRelayService {
             }
           }
 
-          response.data.on('data', (chunk) => {
+          const upstreamEncoding = String(response.headers?.['content-encoding'] || '')
+            .toLowerCase()
+            .trim()
+          let dataSource = response.data
+          if (upstreamEncoding === 'gzip' || upstreamEncoding === 'x-gzip') {
+            dataSource = response.data.pipe(zlib.createGunzip())
+          } else if (upstreamEncoding === 'deflate') {
+            dataSource = response.data.pipe(zlib.createInflate())
+          }
+
+          let upstreamPaused = false
+          const handleDrain = () => {
+            upstreamPaused = false
+            if (dataSource && !dataSource.destroyed && typeof dataSource.resume === 'function') {
+              dataSource.resume()
+            }
+          }
+          const writeStreamChunk = (chunkToWrite) => {
+            const canContinue = responseStream.write(chunkToWrite)
+            if (
+              canContinue === false &&
+              !upstreamPaused &&
+              dataSource &&
+              !dataSource.destroyed &&
+              typeof dataSource.pause === 'function'
+            ) {
+              upstreamPaused = true
+              dataSource.pause()
+              if (typeof responseStream.once === 'function') {
+                responseStream.once('drain', handleDrain)
+              }
+            }
+            return canContinue
+          }
+          const cleanupBackpressure = () => {
+            upstreamPaused = false
+            if (responseStream && typeof responseStream.removeListener === 'function') {
+              responseStream.removeListener('drain', handleDrain)
+            }
+          }
+
+          activeDataSource = dataSource
+          activeCleanupBackpressure = cleanupBackpressure
+
+          dataSource.on('data', (chunk) => {
             try {
               if (aborted) {
                 return
               }
 
-              // 1. 原生块直写：常规转发直接将原始 chunk 写给客户端，零行切分/重组
+              // 1. 原生块直写：常规转发直接将原始 chunk 写给客户端，零行切分/重组 + 流背压控制
               if (!streamTransformer) {
                 if (isStreamWritable(responseStream)) {
-                  responseStream.write(chunk)
+                  writeStreamChunk(chunk)
                 } else {
                   logger.warn(
                     `⚠️ [Console] Client disconnected during stream for account: ${account?.name || accountId}`
@@ -1057,7 +1279,7 @@ class ClaudeConsoleRelayService {
               if (streamTransformer && lines.length > 0 && isStreamWritable(responseStream)) {
                 const transformed = streamTransformer(`${lines.join('\n')}\n`)
                 if (transformed) {
-                  responseStream.write(transformed)
+                  writeStreamChunk(transformed)
                 }
               }
 
@@ -1088,7 +1310,11 @@ class ClaudeConsoleRelayService {
             }
           })
 
-          response.data.on('end', () => {
+          dataSource.on('end', () => {
+            cleanupBackpressure()
+            if (typeof responseStream.removeListener === 'function') {
+              responseStream.removeListener('close', handleStreamClientClose)
+            }
             try {
               buffer += decoder.end()
               if (buffer.trim()) {
@@ -1113,7 +1339,7 @@ class ClaudeConsoleRelayService {
                     collectedUsageData.output_tokens = 0
                   }
                   if (!collectedUsageData.model) {
-                    collectedUsageData.model = body?.model || account?.defaultModel || null
+                    collectedUsageData.model = defaultModel
                   }
                   if (usageCallback && typeof usageCallback === 'function') {
                     usageCallback({ ...collectedUsageData, accountId })
@@ -1145,7 +1371,11 @@ class ClaudeConsoleRelayService {
             }
           })
 
-          response.data.on('error', (error) => {
+          dataSource.on('error', (error) => {
+            cleanupBackpressure()
+            if (typeof responseStream.removeListener === 'function') {
+              responseStream.removeListener('close', handleStreamClientClose)
+            }
             if (aborted) {
               resolve()
               return
@@ -1175,6 +1405,12 @@ class ClaudeConsoleRelayService {
           })
         })
         .catch((error) => {
+          if (activeCleanupBackpressure) {
+            activeCleanupBackpressure()
+          }
+          if (typeof responseStream.removeListener === 'function') {
+            responseStream.removeListener('close', handleStreamClientClose)
+          }
           if (aborted) {
             resolve()
             return
@@ -1250,14 +1486,6 @@ class ClaudeConsoleRelayService {
 
           reject(error)
         })
-
-      responseStream.on('close', () => {
-        logger.debug('🔌 Client disconnected, cleaning up Claude Console stream')
-        aborted = true
-        if (!abortController.signal.aborted) {
-          abortController.abort()
-        }
-      })
     })
   }
 

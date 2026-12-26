@@ -230,7 +230,7 @@ class ClaudeRelayService {
     let bodyStoreIdNonStream = null
 
     try {
-      logger.info('🔍 API Key data received:', {
+      logger.debug('🔍 API Key data received:', {
         apiKeyName: apiKeyData.name,
         enableModelRestriction: apiKeyData.enableModelRestriction,
         restrictedModels: apiKeyData.restrictedModels,
@@ -295,7 +295,7 @@ class ClaudeRelayService {
       const { accountId, accountType } = accountSelection
       selectedAccountId = accountId
 
-      logger.info(
+      logger.debug(
         `📤 Processing API request for key: ${apiKeyData.name || apiKeyData.id}, account: ${accountId} (${accountType})${sessionHash ? `, session: ${sessionHash}` : ''}`
       )
 
@@ -399,10 +399,17 @@ class ClaudeRelayService {
 
       const accessToken = await claudeAccountService.getValidAccessToken(accountId)
 
+      let rawBody = Buffer.isBuffer(options.rawBody)
+        ? options.rawBody
+        : Buffer.isBuffer(clientRequest?.rawBody)
+          ? clientRequest.rawBody
+          : null
       const processedBody = this._processRequestBody(requestBody, account)
-      const originalBodyString = JSON.stringify(processedBody)
+      const bodyModified = processedBody !== requestBody
       bodyStoreIdNonStream = ++this._bodyStoreIdCounter
-      this.bodyStore.set(bodyStoreIdNonStream, originalBodyString)
+      if (!bodyModified && rawBody) {
+        this.bodyStore.set(bodyStoreIdNonStream, rawBody)
+      }
 
       const proxyAgent = await this._getProxyAgent(accountId, account)
 
@@ -428,12 +435,17 @@ class ClaudeRelayService {
 
       do {
         let retryRequestBody
+        const attemptRawBody = !initialAttemptConsumed ? rawBody : null
+        rawBody = null
         if (!initialAttemptConsumed) {
           initialAttemptConsumed = true
           retryRequestBody = processedBody
         } else {
           try {
-            retryRequestBody = JSON.parse(this.bodyStore.get(bodyStoreIdNonStream))
+            const storedRetry = this.bodyStore.get(bodyStoreIdNonStream)
+            retryRequestBody = JSON.parse(
+              Buffer.isBuffer(storedRetry) ? storedRetry.toString('utf8') : storedRetry
+            )
           } catch (parseError) {
             logger.error(`❌ Failed to parse body for retry: ${parseError.message}`)
             throw new Error(`Request body parse failed: ${parseError.message}`)
@@ -451,7 +463,10 @@ class ClaudeRelayService {
           {
             ...options,
             account,
-            bodyStoreId: bodyStoreIdNonStream
+            bodyStoreId: bodyStoreIdNonStream,
+            bodyModified,
+            rawBody: attemptRawBody,
+            clientRequest
           }
         )
 
@@ -908,13 +923,40 @@ class ClaudeRelayService {
 
     const requestPayload = extensionResult.body
     const transformedHeaders = extensionResult.headers || {}
+    const identityModified = requestPayload !== body
+    const bodyModified = Boolean(requestOptions.bodyModified) || identityModified
 
-    const cachedBodyString =
-      requestPayload === body &&
-      requestOptions.bodyStoreId &&
-      this.bodyStore.get(requestOptions.bodyStoreId)
-    const bodyString = cachedBodyString || JSON.stringify(requestPayload)
-    const contentLength = Buffer.byteLength(bodyString, 'utf8')
+    const storedEntry = requestOptions.bodyStoreId
+      ? this.bodyStore.get(requestOptions.bodyStoreId)
+      : null
+
+    let bodyBuffer = null
+    let bodyString = null
+
+    if (!bodyModified && Buffer.isBuffer(requestOptions.rawBody)) {
+      // Zero-copy fast path: zero JSON.stringify and zero Buffer.byteLength UTF-8 scan
+      bodyBuffer = requestOptions.rawBody
+    } else if (!identityModified && Buffer.isBuffer(storedEntry)) {
+      bodyBuffer = storedEntry
+    } else if (!identityModified && typeof storedEntry === 'string') {
+      bodyString = storedEntry
+      bodyBuffer = Buffer.from(storedEntry, 'utf8')
+    } else {
+      const serialized = JSON.stringify(requestPayload)
+      bodyString = serialized
+      bodyBuffer = Buffer.from(serialized, 'utf8')
+    }
+
+    if (requestOptions.bodyStoreId && !storedEntry) {
+      const retryBuffer = !identityModified
+        ? bodyBuffer
+        : !requestOptions.bodyModified && Buffer.isBuffer(requestOptions.rawBody)
+          ? requestOptions.rawBody
+          : Buffer.from(JSON.stringify(body), 'utf8')
+      this.bodyStore.set(requestOptions.bodyStoreId, retryBuffer)
+    }
+
+    const contentLength = bodyBuffer.length
 
     const clientAnthropicVersion = this._getHeaderValueCaseInsensitive(
       clientHeaders,
@@ -965,7 +1007,9 @@ class ClaudeRelayService {
 
     return {
       requestPayload,
+      bodyBuffer,
       bodyString,
+      bodyModified,
       headers
     }
   }
@@ -1026,8 +1070,10 @@ class ClaudeRelayService {
       return prepared.abortResponse
     }
 
-    let { bodyString } = prepared
+    let { bodyBuffer } = prepared
     const { headers } = prepared
+    prepared.bodyBuffer = null
+    prepared.bodyString = null
 
     return new Promise((resolve, reject) => {
       let requestPath = url.pathname
@@ -1127,8 +1173,12 @@ class ClaudeRelayService {
         reject(new Error('Request timeout'))
       })
 
-      req.write(bodyString)
-      bodyString = null
+      req.write(bodyBuffer)
+      bodyBuffer = null
+      requestOptions.rawBody = null
+      if (requestOptions.clientRequest) {
+        requestOptions.clientRequest.rawBody = null
+      }
       req.end()
     })
   }
@@ -1149,7 +1199,7 @@ class ClaudeRelayService {
     let bodyStoreId = null
 
     try {
-      logger.info('🔍 [Stream] API Key data received:', {
+      logger.debug('🔍 [Stream] API Key data received:', {
         apiKeyName: apiKeyData.name,
         enableModelRestriction: apiKeyData.enableModelRestriction,
         restrictedModels: apiKeyData.restrictedModels,
@@ -1289,7 +1339,7 @@ class ClaudeRelayService {
         }
       }
 
-      logger.info(
+      logger.debug(
         `📡 Processing streaming API request with usage capture for key: ${apiKeyData.name || apiKeyData.id}, account: ${accountId} (${accountType})${sessionHash ? `, session: ${sessionHash}` : ''}`
       )
 
@@ -1327,12 +1377,27 @@ class ClaudeRelayService {
 
       const accessToken = await claudeAccountService.getValidAccessToken(accountId)
 
+      let rawBody = Buffer.isBuffer(options.rawBody)
+        ? options.rawBody
+        : Buffer.isBuffer(options.clientRequest?.rawBody)
+          ? options.clientRequest.rawBody
+          : null
       const processedBody = this._processRequestBody(requestBody, account)
-      const originalBodyString = JSON.stringify(processedBody)
+      const bodyModified = processedBody !== requestBody
       bodyStoreId = ++this._bodyStoreIdCounter
-      this.bodyStore.set(bodyStoreId, originalBodyString)
+      if (!bodyModified && rawBody) {
+        this.bodyStore.set(bodyStoreId, rawBody)
+      }
 
       const proxyAgent = await this._getProxyAgent(accountId, account)
+      const streamOptions = {
+        ...options,
+        account,
+        bodyStoreId,
+        bodyModified,
+        rawBody
+      }
+      rawBody = null
 
       await this._makeClaudeStreamRequestWithUsageCapture(
         processedBody,
@@ -1349,11 +1414,7 @@ class ClaudeRelayService {
         accountType,
         sessionHash,
         streamTransformer,
-        {
-          ...options,
-          account,
-          bodyStoreId
-        },
+        streamOptions,
         isDedicatedOfficialAccount,
         async () => {
           if (queueLockAcquired && queueRequestId && selectedAccountId) {
@@ -1421,6 +1482,8 @@ class ClaudeRelayService {
 
     const requestModelFamily = getRateLimitModelFamily(body?.model)
     const isOpusModelRequest = requestModelFamily === 'opus'
+    const requestedModel = body?.model || 'unknown'
+    const isAgentViewAuxiliaryRequest = this._isAgentViewAuxiliaryRequest(body, clientHeaders)
 
     const prepared = await this._prepareRequestHeadersAndPayload(
       body,
@@ -1440,10 +1503,15 @@ class ClaudeRelayService {
       return prepared.abortResponse
     }
 
-    let { bodyString } = prepared
+    let { bodyBuffer } = prepared
     const { headers } = prepared
+    prepared.bodyBuffer = null
+    prepared.bodyString = null
+    prepared.requestPayload = null
 
     return new Promise((resolve, reject) => {
+      let activeDataSource = null
+      let activeCleanupBackpressure = null
       const url = this._parsedApiUrl
       const options = {
         hostname: url.hostname,
@@ -1551,10 +1619,6 @@ class ClaudeRelayService {
               const rateLimitResetTimestamp = Number.isNaN(parsedResetTimestamp)
                 ? null
                 : parsedResetTimestamp
-              const isAgentViewAuxiliaryRequest = this._isAgentViewAuxiliaryRequest(
-                body,
-                clientHeaders
-              )
               if (isAgentViewAuxiliaryRequest) {
                 logger.warn(
                   `🚫 [Stream] Agent View auxiliary request hit 429 for account ${accountId}; skipping account-level rate-limit marking`
@@ -1669,7 +1733,10 @@ class ClaudeRelayService {
                 }
                 let retryBody
                 try {
-                  retryBody = JSON.parse(this.bodyStore.get(requestOptions.bodyStoreId))
+                  const storedRetry = this.bodyStore.get(requestOptions.bodyStoreId)
+                  retryBody = JSON.parse(
+                    Buffer.isBuffer(storedRetry) ? storedRetry.toString('utf8') : storedRetry
+                  )
                 } catch (parseError) {
                   logger.error(`❌ Failed to parse body for 403 retry: ${parseError.message}`)
                   throw new Error(`403 retry body parse failed: ${parseError.message}`)
@@ -1823,6 +1890,11 @@ class ClaudeRelayService {
           return
         }
 
+        // Release multi-MB request body from bodyStore IMMEDIATELY upon HTTP 200 (403 retry can no longer occur)
+        if (requestOptions.bodyStoreId) {
+          this.bodyStore.delete(requestOptions.bodyStoreId)
+        }
+
         if (onResponseStart && typeof onResponseStart === 'function') {
           try {
             await onResponseStart()
@@ -1836,7 +1908,6 @@ class ClaudeRelayService {
         const allUsageData = []
         let currentUsageData = {}
         let rateLimitDetected = false
-        const requestedModel = body?.model || 'unknown'
 
         const parseSseLine = (rawLine) => {
           const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine
@@ -1933,9 +2004,41 @@ class ClaudeRelayService {
 
         const upstreamEncoding = res.headers['content-encoding']
         let dataSource = res
+        let upstreamPaused = false
+        const handleStreamDrain = () => {
+          upstreamPaused = false
+          if (dataSource && !dataSource.destroyed && typeof dataSource.resume === 'function') {
+            dataSource.resume()
+          }
+        }
+        const writeStreamChunk = (chunkToWrite) => {
+          const canContinue = responseStream.write(chunkToWrite)
+          if (
+            canContinue === false &&
+            !upstreamPaused &&
+            dataSource &&
+            !dataSource.destroyed &&
+            typeof dataSource.pause === 'function'
+          ) {
+            upstreamPaused = true
+            dataSource.pause()
+            if (typeof responseStream.once === 'function') {
+              responseStream.once('drain', handleStreamDrain)
+            }
+          }
+          return canContinue
+        }
+        const cleanupBackpressure = () => {
+          upstreamPaused = false
+          if (responseStream && typeof responseStream.removeListener === 'function') {
+            responseStream.removeListener('drain', handleStreamDrain)
+          }
+        }
+
         if (upstreamEncoding === 'gzip') {
           dataSource = res.pipe(zlib.createGunzip())
           dataSource.on('error', (err) => {
+            cleanupBackpressure()
             logger.error('❌ Gzip decompression error in stream:', err.message)
             if (isStreamWritable(responseStream)) {
               responseStream.end()
@@ -1944,6 +2047,7 @@ class ClaudeRelayService {
         } else if (upstreamEncoding === 'deflate') {
           dataSource = res.pipe(zlib.createInflate())
           dataSource.on('error', (err) => {
+            cleanupBackpressure()
             logger.error('❌ Deflate decompression error in stream:', err.message)
             if (isStreamWritable(responseStream)) {
               responseStream.end()
@@ -1951,12 +2055,15 @@ class ClaudeRelayService {
           })
         }
 
+        activeDataSource = dataSource
+        activeCleanupBackpressure = cleanupBackpressure
+
         dataSource.on('data', (chunk) => {
           try {
-            // 1. 原生块直写：常规转发（无测试转换器）直接把解压后的原始 chunk 写给客户端，零行切分/重组/重序列化
+            // 1. 原生块直写：常规转发（无测试转换器）直接把解压后的原始 chunk 写给客户端，零行切分/重组/重序列化 + 流背压控制
             if (!streamTransformer) {
               if (isStreamWritable(responseStream)) {
-                responseStream.write(chunk)
+                writeStreamChunk(chunk)
               } else {
                 logger.warn(
                   `⚠️ [Official] Client disconnected during stream for account: ${accountId}`
@@ -1972,7 +2079,7 @@ class ClaudeRelayService {
             if (streamTransformer && lines.length > 0 && isStreamWritable(responseStream)) {
               const transformed = streamTransformer(`${lines.join('\n')}\n`)
               if (transformed) {
-                responseStream.write(transformed)
+                writeStreamChunk(transformed)
               }
             }
 
@@ -1995,6 +2102,10 @@ class ClaudeRelayService {
         })
 
         dataSource.on('end', async () => {
+          cleanupBackpressure()
+          if (typeof responseStream.removeListener === 'function') {
+            responseStream.removeListener('close', handleResponseStreamClose)
+          }
           try {
             buffer += decoder.end()
             if (buffer.trim()) {
@@ -2109,7 +2220,7 @@ class ClaudeRelayService {
               logger.warn(
                 `🚫 [Stream] Account ${accountId} hit ${requestModelFamily} limit, resets at ${new Date(parsedResetTimestamp * 1000).toISOString()}`
               )
-            } else if (this._isAgentViewAuxiliaryRequest(body, clientHeaders)) {
+            } else if (isAgentViewAuxiliaryRequest) {
               logger.warn(
                 `🚫 [Stream] Agent View auxiliary request hit rate limit at stream end for account ${accountId}; skipping account-level rate-limit marking`
               )
@@ -2260,15 +2371,32 @@ class ClaudeRelayService {
         reject(new Error('Request timeout'))
       })
 
-      responseStream.on('close', () => {
+      const handleResponseStreamClose = () => {
         logger.debug('🔌 Client disconnected, cleaning up stream')
+        if (activeCleanupBackpressure) {
+          activeCleanupBackpressure()
+        }
+        if (
+          activeDataSource &&
+          !activeDataSource.destroyed &&
+          typeof activeDataSource.destroy === 'function'
+        ) {
+          activeDataSource.destroy()
+        }
         if (!req.destroyed) {
           req.destroy(new Error('Client disconnected'))
         }
-      })
+      }
 
-      req.write(bodyString)
-      bodyString = null
+      responseStream.on('close', handleResponseStreamClose)
+
+      req.write(bodyBuffer)
+      bodyBuffer = null
+      body = null
+      requestOptions.rawBody = null
+      if (requestOptions.clientRequest) {
+        requestOptions.clientRequest.rawBody = null
+      }
       req.end()
     })
   }
