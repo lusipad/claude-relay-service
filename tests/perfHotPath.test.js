@@ -181,6 +181,14 @@ function createInstrumentedRedisClient() {
       hashes.set(key, h)
       return next
     },
+    hincrbyfloat: (key, field, increment) => {
+      const h = hashes.get(key) || {}
+      const next = (parseFloat(h[field] || '0') || 0) + Number(increment)
+      const str = String(next)
+      h[field] = str
+      hashes.set(key, h)
+      return str
+    },
     sadd: (key, ...members) => {
       let s = sets.get(key)
       if (!s) {
@@ -595,7 +603,7 @@ describe('Core Hot-Path Performance & Correctness Suite', () => {
       expect(turn1.req.rateLimitInfo.currentRequests).toBe(1)
       expect(client._stats.roundTrips).toBe(2)
 
-      // 第 2 次请求（窗口内放行）：1 次读取 pipeline + 1 次 INCR = 2 次往返
+      // 第 2 次请求（窗口内放行）：单次 pipeline 同时执行 4×GET + 1×INCR = 仅 1 次往返（对比旧版 2 次往返）
       client._resetStats()
       const turn2 = makeReqRes()
       let nextCalled2 = false
@@ -604,9 +612,9 @@ describe('Core Hot-Path Performance & Correctness Suite', () => {
       })
       expect(nextCalled2).toBe(true)
       expect(turn2.req.rateLimitInfo.currentRequests).toBe(2)
-      expect(client._stats.roundTrips).toBe(2)
+      expect(client._stats.roundTrips).toBe(1)
 
-      // 第 3 次请求（达到上限 2 -> 429）：仅 1 次读取 pipeline 即可拒绝
+      // 第 3 次请求（达到上限 2 -> 429）：拒绝并精确回滚推测性 INCR，确保 Redis 计数严格维持在 2
       client._resetStats()
       const turn3 = makeReqRes()
       let nextCalled3 = false
@@ -615,13 +623,187 @@ describe('Core Hot-Path Performance & Correctness Suite', () => {
       })
       expect(nextCalled3).toBe(false)
       expect(turn3.res.statusCode).toBe(429)
-      expect(client._stats.roundTrips).toBe(1)
+      expect(client._stores.kv.get(`rate_limit:requests:${created.id}`)).toBe('2')
+      expect(client._stats.roundTrips).toBeLessThanOrEqual(2)
 
-      // 验证 requestLogger 默认不劫持 res.json 持有响应体
+      // 验证 requestLogger 默认不劫持 res.json 持有响应体，且对 /health 与 /metrics 零开销快速跳过
       const logTurn = makeReqRes()
       const origJson = logTurn.res.json
       authMiddleware.requestLogger(logTurn.req, logTurn.res, () => {})
       expect(logTurn.res.json).toBe(origJson)
+
+      for (const fastSkipPath of ['/health', '/metrics']) {
+        const probeTurn = makeReqRes()
+        probeTurn.req.path = fastSkipPath
+        probeTurn.req.originalUrl = fastSkipPath
+        probeTurn.res.setHeader = jest.fn()
+        let probeNext = false
+        authMiddleware.requestLogger(probeTurn.req, probeTurn.res, () => {
+          probeNext = true
+        })
+        expect(probeNext).toBe(true)
+        expect(probeTurn.res.setHeader).not.toHaveBeenCalled()
+        expect(probeTurn.res.on).not.toHaveBeenCalled()
+      }
+    })
+
+    it('uses zero per-request timers via shared lease wheel, supports fake-timer maxRefreshCount expiry, and avoids parsing lazy req.body when req._envelope.model exists', async () => {
+      jest.useFakeTimers()
+      const prevMaxLifetime = process.env.CONCURRENCY_MAX_LIFETIME_MINUTES
+      process.env.CONCURRENCY_MAX_LIFETIME_MINUTES = '1' // 60s -> maxRefreshCount = 2 at 30s interval
+
+      try {
+        const created = await apiKeyService.generateApiKey({
+          name: 'Zero-Timer-Lease-Key',
+          concurrencyLimit: 64,
+          weeklyOpusCostLimit: 100
+        })
+
+        // 注入 ZSET 版 eval 支持（覆盖 incrConcurrency / refreshConcurrencyLease / decrConcurrency）
+        client.eval.mockImplementation(async (script, _numKeys, key, ...argv) => {
+          client._stats.totalCommands++
+          client._stats.roundTrips++
+          let z = client._stores.zsets.get(key)
+          if (script.includes('ZSCORE')) {
+            const [member, expireAt, now] = argv
+            if (!z) {
+              return 0
+            }
+            for (const [m, s] of z.entries()) {
+              if (s <= Number(now)) {
+                z.delete(m)
+              }
+            }
+            if (!z.has(String(member))) {
+              return 0
+            }
+            z.set(String(member), Number(expireAt))
+            return 1
+          }
+          if (script.includes('ZADD')) {
+            const [member, expireAt, now] = argv
+            if (!z) {
+              z = new Map()
+              client._stores.zsets.set(key, z)
+            }
+            for (const [m, s] of z.entries()) {
+              if (s <= Number(now)) {
+                z.delete(m)
+              }
+            }
+            z.set(String(member), Number(expireAt))
+            return z.size
+          }
+          if (script.includes('ZREM')) {
+            const [member, now] = argv
+            if (z && member) {
+              z.delete(String(member))
+              for (const [m, s] of z.entries()) {
+                if (s <= Number(now)) {
+                  z.delete(m)
+                }
+              }
+              if (z.size === 0) {
+                client._stores.zsets.delete(key)
+              }
+              return z.size
+            }
+            return 0
+          }
+          return z ? z.size : 0
+        })
+
+        const setIntervalSpy = jest.spyOn(global, 'setInterval')
+        const activeHandles = []
+        const seenRequestIds = new Set()
+
+        // 16 个并发请求：全部共用唯一个进程级租约时间轮定时器（setInterval 仅调用 1 次而非 16 次），且不触发惰性 req.body getter
+        for (let i = 0; i < 16; i++) {
+          const finishHandlers = []
+          const req = {
+            method: 'POST',
+            path: '/v1/messages',
+            originalUrl: '/v1/messages',
+            ip: '127.0.0.1',
+            headers: { 'x-api-key': created.apiKey, 'user-agent': 'perf-lease/1.0' },
+            _envelope: { model: 'claude-opus-4-6' },
+            get(h) {
+              return this.headers[h.toLowerCase()]
+            },
+            once: jest.fn(),
+            removeListener: jest.fn()
+          }
+          Object.defineProperty(req, 'body', {
+            configurable: true,
+            get() {
+              throw new Error(
+                'Lazy req.body getter must NOT be triggered when req._envelope.model is present'
+              )
+            }
+          })
+          const res = {
+            statusCode: 200,
+            setHeader: jest.fn(),
+            set: jest.fn(),
+            status(c) {
+              this.statusCode = c
+              return this
+            },
+            json: jest.fn(),
+            once: jest.fn((evt, fn) => {
+              if (evt === 'finish') {
+                finishHandlers.push(fn)
+              }
+            }),
+            removeListener: jest.fn()
+          }
+
+          let authed = false
+          await authMiddleware.authenticateApiKey(req, res, () => {
+            authed = true
+          })
+          expect(authed).toBe(true)
+          expect(req.concurrencyInfo.requestId).toMatch(/^[0-9a-f]{12}-[0-9a-z]+$/)
+          seenRequestIds.add(req.concurrencyInfo.requestId)
+          activeHandles.push({ req, res, finishHandlers })
+        }
+
+        expect(seenRequestIds.size).toBe(16)
+        expect(setIntervalSpy).toHaveBeenCalledTimes(1)
+        expect(authMiddleware._getActiveLeaseCount()).toBe(16)
+        expect(authMiddleware._hasActiveLeaseTimer()).toBe(true)
+
+        // 先结束前 15 个请求，仅保留 1 个长连接验证续期与超时强制回收
+        for (let i = 0; i < 15; i++) {
+          activeHandles[i].finishHandlers.forEach((fn) => fn())
+        }
+        await Promise.resolve()
+        expect(authMiddleware._getActiveLeaseCount()).toBe(1)
+        expect(authMiddleware._hasActiveLeaseTimer()).toBe(true)
+
+        const refreshSpy = jest.spyOn(redis, 'refreshConcurrencyLease')
+        jest.advanceTimersByTime(30000)
+        await Promise.resolve()
+        expect(refreshSpy).toHaveBeenCalledTimes(1)
+
+        jest.advanceTimersByTime(30000)
+        await Promise.resolve()
+        expect(refreshSpy).toHaveBeenCalledTimes(2)
+
+        // 第 3 次触发超过 maxRefreshCount=2，自动强制释放租约并停止全局定时器（空闲 0 定时器）
+        jest.advanceTimersByTime(30000)
+        await Promise.resolve()
+        expect(authMiddleware._getActiveLeaseCount()).toBe(0)
+        expect(authMiddleware._hasActiveLeaseTimer()).toBe(false)
+        expect(client._stores.zsets.has(`concurrency:${created.id}`)).toBe(false)
+      } finally {
+        if (prevMaxLifetime === undefined) {
+          delete process.env.CONCURRENCY_MAX_LIFETIME_MINUTES
+        } else {
+          process.env.CONCURRENCY_MAX_LIFETIME_MINUTES = prevMaxLifetime
+        }
+        jest.useRealTimers()
+      }
     })
   })
 
@@ -716,21 +898,61 @@ describe('Core Hot-Path Performance & Correctness Suite', () => {
       expect(client._stats.roundTrips).toBeLessThanOrEqual(5)
       expect(client._stats.totalCommands).toBeLessThan(45)
 
-      // 稳态同会话粘性复用（无并发上限账号）：仅需 1 次 GET 会话映射 + 1 次 TTL 检查 = 2 次往返 / 2 条命令（对比旧版 ~25+ 条命令）
+      // 稳态同会话粘性复用（无并发上限账号）：首次读取映射仅需 1 次 GET（temp_unavailable 已命中内存缓存 = 0 TTL），热命中后为 0 条 Redis 命令 / 0 次往返
       const unlimitedAcctId = consoleIds[5]
       await scheduler._setSessionMapping('sess-sticky-fast', unlimitedAcctId, 'claude-console')
       client._resetStats()
-      const stickyPick = await scheduler.selectAccountForApiKey(
+      const stickyPickColdMapping = await scheduler.selectAccountForApiKey(
         { id: 'k-claude', name: 'ClaudeKey' },
         'sess-sticky-fast',
         'claude-sonnet-4-5-20250929'
       )
-      expect(stickyPick).toEqual({
+      expect(stickyPickColdMapping).toEqual({
         accountId: unlimitedAcctId,
         accountType: 'claude-console'
       })
-      expect(client._stats.totalCommands).toBe(2)
-      expect(client._stats.roundTrips).toBe(2)
+      expect(client._stats.totalCommands).toBe(1)
+      expect(client._stats.roundTrips).toBe(1)
+
+      // 热缓存命中（即使开启 renewalThresholdMinutes 续期阈值，60s 节流门也抑制重复 TTL 查询）：严格 0 命令 / 0 往返
+      const appConfig = require('../config/config')
+      const prevSessionCfg = appConfig.session
+      appConfig.session = {
+        ...(prevSessionCfg || {}),
+        stickyTtlHours: 1,
+        renewalThresholdMinutes: 30
+      }
+      try {
+        await scheduler._extendSessionMappingTTL('sess-sticky-fast')
+        client._resetStats()
+        const stickyPickWarmZeroRtt = await scheduler.selectAccountForApiKey(
+          { id: 'k-claude', name: 'ClaudeKey' },
+          'sess-sticky-fast',
+          'claude-sonnet-4-5-20250929'
+        )
+        expect(stickyPickWarmZeroRtt).toEqual({
+          accountId: unlimitedAcctId,
+          accountType: 'claude-console'
+        })
+        expect(client._stats.totalCommands).toBe(0)
+        expect(client._stats.roundTrips).toBe(0)
+      } finally {
+        appConfig.session = prevSessionCfg
+      }
+
+      // 粘性映射即时失效验证：重设映射与 clearSessionMapping 立即驱逐旧缓存
+      await scheduler._setSessionMapping('sess-sticky-fast', consoleIds[6], 'claude-console')
+      const stickyRemapped = await scheduler.selectAccountForApiKey(
+        { id: 'k-claude', name: 'ClaudeKey' },
+        'sess-sticky-fast',
+        'claude-sonnet-4-5-20250929'
+      )
+      expect(stickyRemapped).toEqual({
+        accountId: consoleIds[6],
+        accountType: 'claude-console'
+      })
+      await scheduler.clearSessionMapping('sess-sticky-fast')
+      expect(await scheduler._getSessionMapping('sess-sticky-fast')).toBeNull()
 
       // 即时失效验证：将 consoleIds[2] 标记为 unauthorized 后，下一次新会话立刻跳过它选择 consoleIds[3]
       await claudeConsoleAccountService.markAccountUnauthorized(consoleIds[2])
@@ -1640,6 +1862,418 @@ describe('Core Hot-Path Performance & Correctness Suite', () => {
 
       expect(compactedCosts).toEqual(baselineCosts)
       pricingService.cleanup()
+    })
+  })
+
+  describe('8. True (hashKey, field) Delta-Folding @ c=64 & 0-RTT temp_unavailable / OpenAI Sticky / OAuth AccessToken Caches', () => {
+    beforeEach(() => {
+      jest.resetModules()
+      jest.dontMock('../src/models/redis')
+      jest.dontMock('../src/utils/upstreamErrorHelper')
+      jest.dontMock('../src/services/accountGroupService')
+      jest.dontMock('../src/services/account/openaiAccountService')
+    })
+
+    it('folds c=8 and c=64 concurrent usage calls into 1 HINCRBY per unique (hashKey, field) (<1 cmd/req @ c=64) with 100% bit-for-bit identical Redis data and rollback on error', async () => {
+      const redis = require('../src/models/redis')
+      const batchClient = createInstrumentedRedisClient()
+      redis.client = batchClient
+      redis.isConnected = true
+
+      // 先执行 1 次预热初始化，再测单次稳态命令数作为 1x 基准
+      await redis.incrementTokenUsage(
+        'fold-key-1',
+        100,
+        60,
+        40,
+        0,
+        20,
+        'claude-sonnet-4-5-20250929',
+        0,
+        0,
+        false,
+        0,
+        0
+      )
+      batchClient._resetStats()
+      await redis.incrementTokenUsage(
+        'fold-key-1',
+        100,
+        60,
+        40,
+        0,
+        20,
+        'claude-sonnet-4-5-20250929',
+        0,
+        0,
+        false,
+        0,
+        0
+      )
+      const singleSteadyCmds = batchClient._stats.totalCommands
+
+      // c=8 同轮微批折叠：8 个并发请求的总 HINCRBY 命令数与 1 个请求完全相等（精确 8x 压缩，每个唯一 (hashKey, field) 仅 1 条命令），1 RTT
+      batchClient._resetStats()
+      await Promise.all(
+        Array.from({ length: 8 }, (_, idx) =>
+          redis.incrementTokenUsage(
+            'fold-key-1',
+            100 + idx,
+            60 + idx,
+            40,
+            0,
+            20,
+            'claude-sonnet-4-5-20250929',
+            0,
+            0,
+            false,
+            0,
+            0
+          )
+        )
+      )
+      expect(batchClient._stats.roundTrips).toBe(1)
+      expect(batchClient._stats.totalCommands).toBe(singleSteadyCmds)
+
+      // 缓存命中型请求（input=0, output=0, cacheRead=200）：15 个统计 Hash 共 44 个非零 (hashKey, field)
+      // c=8 折叠为 44/8 = 5.5 cmds/req（精确 8x 压缩），c=64 折叠为 44/64 = 0.6875 cmds/req (<1 cmd/req!)
+      batchClient._resetStats()
+      await Promise.all(
+        Array.from({ length: 8 }, () =>
+          redis.incrementTokenUsage(
+            'fold-key-1',
+            0,
+            0,
+            0,
+            0,
+            200,
+            'claude-sonnet-4-5-20250929',
+            0,
+            0,
+            false,
+            0,
+            0
+          )
+        )
+      )
+      expect(batchClient._stats.totalCommands).toBe(44)
+      expect(batchClient._stats.totalCommands / 8).toBeLessThanOrEqual(5.5)
+
+      batchClient._resetStats()
+      await Promise.all(
+        Array.from({ length: 64 }, () =>
+          redis.incrementTokenUsage(
+            'fold-key-1',
+            0,
+            0,
+            0,
+            0,
+            200,
+            'claude-sonnet-4-5-20250929',
+            0,
+            0,
+            false,
+            0,
+            0
+          )
+        )
+      )
+      expect(batchClient._stats.roundTrips).toBe(1)
+      expect(batchClient._stats.totalCommands / 64).toBeLessThan(1)
+
+      // c=64 同轮微批折叠：<1 cmd/req，且与逐条顺序执行的参考客户端 100% 逐字段一致
+      const optClient = createInstrumentedRedisClient()
+      const refClient = createInstrumentedRedisClient()
+
+      const calls64 = Array.from({ length: 64 }, (_, i) => ({
+        keyId: 'fold-64-key',
+        accountId: 'fold-64-acc',
+        tokens: 200 + (i % 5) * 10,
+        inputTokens: 120 + (i % 5) * 10,
+        outputTokens: 80,
+        cacheCreateTokens: i % 4 === 0 ? 50 : 0,
+        cacheReadTokens: 100,
+        ephemeral5mTokens: i % 4 === 0 ? 50 : 0,
+        ephemeral1hTokens: 0,
+        model: 'claude-opus-4-6',
+        isLongContextRequest: i === 7 || i === 31,
+        realCost: 0.0025,
+        ratedCost: 0.0035,
+        hashFloatDelta: 0.125
+      }))
+
+      // 预热第 0 条后再测量 64 并发同轮折叠命令数
+      redis.client = optClient
+      const seed = calls64[0]
+      await Promise.all([
+        redis.incrementTokenUsage(
+          seed.keyId,
+          seed.tokens,
+          seed.inputTokens,
+          seed.outputTokens,
+          seed.cacheCreateTokens,
+          seed.cacheReadTokens,
+          seed.model,
+          seed.ephemeral5mTokens,
+          seed.ephemeral1hTokens,
+          true,
+          seed.realCost,
+          seed.ratedCost
+        ),
+        redis.incrementAccountUsage(
+          seed.accountId,
+          seed.tokens,
+          seed.inputTokens,
+          seed.outputTokens,
+          seed.cacheCreateTokens,
+          seed.cacheReadTokens,
+          seed.ephemeral5mTokens,
+          seed.ephemeral1hTokens,
+          seed.model,
+          true
+        ),
+        redis.incrementDailyCost(seed.keyId, seed.ratedCost, seed.realCost),
+        redis.incrementWeeklyOpusCost(seed.keyId, seed.ratedCost, seed.realCost, 1, 0),
+        redis.incrementHashFloatCounter('custom:float:hash', 'score', seed.hashFloatDelta, 3600),
+        redis.addUsageRecord(seed.keyId, { seq: -1, tokens: seed.tokens }, 200)
+      ])
+
+      // 单独验证全字段（含 input + output + cacheCreate + 5m + 1M 长上下文 + real/rated 微美元费用，共 121 个唯一 (hashKey, field)）
+      // c=64 incrementTokenUsage 折叠率：7744 条未折叠命令精确折叠为 121 条（64x 压缩，< 2 cmds/req），1 RTT
+      optClient._resetStats()
+      await Promise.all(
+        calls64.map((c) =>
+          redis.incrementTokenUsage(
+            c.keyId,
+            c.tokens,
+            c.inputTokens,
+            c.outputTokens,
+            c.cacheCreateTokens,
+            c.cacheReadTokens,
+            c.model,
+            c.ephemeral5mTokens,
+            c.ephemeral1hTokens,
+            c.isLongContextRequest,
+            c.realCost,
+            c.ratedCost
+          )
+        )
+      )
+      expect(optClient._stats.roundTrips).toBe(1)
+      expect(optClient._stats.totalCommands).toBe(121)
+      expect(optClient._stats.totalCommands / 64).toBeLessThan(2)
+
+      // 再并发折叠 accountUsage + dailyCost + weeklyOpusCost + hashFloat + addUsageRecord
+      await Promise.all(
+        calls64.map((c, idx) =>
+          Promise.all([
+            redis.incrementAccountUsage(
+              c.accountId,
+              c.tokens,
+              c.inputTokens,
+              c.outputTokens,
+              c.cacheCreateTokens,
+              c.cacheReadTokens,
+              c.ephemeral5mTokens,
+              c.ephemeral1hTokens,
+              c.model,
+              c.isLongContextRequest
+            ),
+            redis.incrementDailyCost(c.keyId, c.ratedCost, c.realCost),
+            redis.incrementWeeklyOpusCost(c.keyId, c.ratedCost, c.realCost, 1, 0),
+            redis.incrementHashFloatCounter('custom:float:hash', 'score', c.hashFloatDelta, 7200),
+            redis.addUsageRecord(c.keyId, { seq: idx, tokens: c.tokens }, 200)
+          ])
+        )
+      )
+
+      // 参考客户端逐条顺序执行（每轮独立 flush），校验 Hash / Set / List / TTL / Float 100% 等价
+      redis.client = refClient
+      const allSeq = [
+        { ...seed, isLongContextRequest: true, seq: -1 },
+        ...calls64.map((c, i) => ({ ...c, seq: i }))
+      ]
+      for (const c of allSeq) {
+        await redis.incrementTokenUsage(
+          c.keyId,
+          c.tokens,
+          c.inputTokens,
+          c.outputTokens,
+          c.cacheCreateTokens,
+          c.cacheReadTokens,
+          c.model,
+          c.ephemeral5mTokens,
+          c.ephemeral1hTokens,
+          c.isLongContextRequest,
+          c.realCost,
+          c.ratedCost
+        )
+        await redis.incrementAccountUsage(
+          c.accountId,
+          c.tokens,
+          c.inputTokens,
+          c.outputTokens,
+          c.cacheCreateTokens,
+          c.cacheReadTokens,
+          c.ephemeral5mTokens,
+          c.ephemeral1hTokens,
+          c.model,
+          c.isLongContextRequest
+        )
+        await redis.incrementDailyCost(c.keyId, c.ratedCost, c.realCost)
+        await redis.incrementWeeklyOpusCost(c.keyId, c.ratedCost, c.realCost, 1, 0)
+        await redis.incrementHashFloatCounter(
+          'custom:float:hash',
+          'score',
+          c.hashFloatDelta,
+          c.seq === -1 ? 3600 : 7200
+        )
+        await redis.addUsageRecord(c.keyId, { seq: c.seq, tokens: c.tokens }, 200)
+      }
+
+      expect(optClient._stores.hashes).toEqual(refClient._stores.hashes)
+      expect(optClient._stores.sets).toEqual(refClient._stores.sets)
+      expect(optClient._stores.lists).toEqual(refClient._stores.lists)
+      for (const [k, v] of refClient._stores.kv.entries()) {
+        expect(parseFloat(optClient._stores.kv.get(k))).toBeCloseTo(parseFloat(v), 9)
+      }
+
+      // 验证 pipeline.exec() 抛错时正确回滚 _initializedUsageKeysByClient，后续重试仍补全 EXPIRE 与基线字段
+      const errClient = createInstrumentedRedisClient()
+      redis.client = errClient
+      errClient.pipeline.mockImplementationOnce(() => {
+        const failing = {
+          exec: async () => {
+            throw new Error('simulated pipeline failure')
+          }
+        }
+        return new Proxy(failing, {
+          get(target, prop) {
+            return prop in target ? target[prop] : () => failing
+          }
+        })
+      })
+      await expect(
+        redis.incrementTokenUsage('rollback-key', 50, 30, 20, 0, 0, 'claude-sonnet-4-5')
+      ).rejects.toThrow('simulated pipeline failure')
+
+      await redis.incrementTokenUsage('rollback-key', 50, 30, 20, 0, 0, 'claude-sonnet-4-5')
+      expect(errClient._stores.hashes.get('usage:rollback-key').totalCacheCreateTokens).toBe('0')
+      expect(errClient._stats.byCommand.expire).toBeGreaterThan(0)
+    })
+
+    it('achieves 0-RTT warm hits and immediate invalidation for temp_unavailable, OpenAI sticky sessions, and Claude getValidAccessToken', async () => {
+      const localHotCache = require('../src/utils/hotPathCache')
+      localHotCache.setEnabled(true)
+      localHotCache.invalidateAll()
+
+      const client = createInstrumentedRedisClient()
+      const redis = require('../src/models/redis')
+      redis.client = client
+      redis.isConnected = true
+
+      const upstreamErrorHelper = require('../src/utils/upstreamErrorHelper')
+      const claudeAccountService = require('../src/services/account/claudeAccountService')
+      const openaiResponsesAccountService = require('../src/services/account/openaiResponsesAccountService')
+      const openaiScheduler = require('../src/services/scheduler/unifiedOpenAIScheduler')
+
+      // 1) temp_unavailable 0-RTT 热命中 + mark / clear / reset 即时失效
+      const coldMap = await redis.batchIsTempUnavailable(['a1', 'a2', 'a3'], 'claude-official')
+      expect(Array.from(coldMap.values())).toEqual([false, false, false])
+      client._resetStats()
+
+      const warmMap = await redis.batchIsTempUnavailable(['a1', 'a2', 'a3'], 'claude-official')
+      expect(Array.from(warmMap.values())).toEqual([false, false, false])
+      expect(await upstreamErrorHelper.isTempUnavailable('a1', 'claude-official')).toBe(false)
+      expect(client._stats.totalCommands).toBe(0)
+      expect(client._stats.roundTrips).toBe(0)
+
+      await upstreamErrorHelper.markTempUnavailable('a2', 'claude-official', 503, 60)
+      expect(await upstreamErrorHelper.isTempUnavailable('a2', 'claude-official')).toBe(true)
+      expect((await redis.batchIsTempUnavailable(['a1', 'a2'], 'claude-official')).get('a2')).toBe(
+        true
+      )
+
+      await upstreamErrorHelper.clearTempUnavailable('a2', 'claude-official')
+      expect(await upstreamErrorHelper.isTempUnavailable('a2', 'claude-official')).toBe(false)
+
+      await upstreamErrorHelper.markTempUnavailable('a3', 'claude-official', 529, 120)
+      expect(await upstreamErrorHelper.isTempUnavailable('a3', 'claude-official')).toBe(true)
+      await upstreamErrorHelper.resetTempUnavailable()
+      expect(await upstreamErrorHelper.isTempUnavailable('a3', 'claude-official')).toBe(false)
+
+      // 2) OpenAI 粘性会话 0-RTT 热命中与即时失效
+      const oaResp = await openaiResponsesAccountService.createAccount({
+        name: 'OA-Sticky-ZeroRTT',
+        baseApi: 'https://api.example.com/v1',
+        apiKey: 'sk-oa-sticky-1',
+        priority: 10
+      })
+      await openaiScheduler.selectAccountForApiKey(
+        { id: 'k-oa', name: 'OAKey' },
+        'oa-sess-1',
+        'gpt-5'
+      )
+      // 预热粘性映射读取缓存后，连续命中应为 0 命令 / 0 往返
+      await openaiScheduler.selectAccountForApiKey(
+        { id: 'k-oa', name: 'OAKey' },
+        'oa-sess-1',
+        'gpt-5'
+      )
+      client._resetStats()
+      const warmOaSticky = await openaiScheduler.selectAccountForApiKey(
+        { id: 'k-oa', name: 'OAKey' },
+        'oa-sess-1',
+        'gpt-5'
+      )
+      expect(warmOaSticky).toEqual({ accountId: oaResp.id, accountType: 'openai-responses' })
+      expect(client._stats.totalCommands).toBe(0)
+      expect(client._stats.roundTrips).toBe(0)
+
+      await openaiScheduler.clearSessionMapping('oa-sess-1')
+      expect(await openaiScheduler._getSessionMapping('oa-sess-1')).toBeNull()
+
+      // 3) Claude OAuth getValidAccessToken 0-RTT 热命中、60s 临期不缓存、以及 update/unauthorized/delete 即时失效
+      const futureExpiry = Date.now() + 3600 * 1000
+      const createdOAuth = await claudeAccountService.createAccount({
+        name: 'OAuth-FastToken',
+        claudeAiOauth: {
+          accessToken: 'oat-initial-token-123',
+          refreshToken: 'ort-refresh-token-123',
+          expiresAt: futureExpiry,
+          scopes: ['user:inference']
+        }
+      })
+
+      // 16 并发获取有效 accessToken -> singleflight 合并，随后热命中 0 Redis 命令 / 0 往返
+      const coldTokens = await Promise.all(
+        Array.from({ length: 16 }, () => claudeAccountService.getValidAccessToken(createdOAuth.id))
+      )
+      expect(coldTokens.every((t) => t === 'oat-initial-token-123')).toBe(true)
+
+      client._resetStats()
+      const warmToken = await claudeAccountService.getValidAccessToken(createdOAuth.id)
+      expect(warmToken).toBe('oat-initial-token-123')
+      expect(client._stats.totalCommands).toBe(0)
+      expect(client._stats.roundTrips).toBe(0)
+
+      // updateAccount 更新 OAuth 凭证后必须即时失效旧 token 缓存
+      await claudeAccountService.updateAccount(createdOAuth.id, {
+        claudeAiOauth: {
+          accessToken: 'oat-updated-token-456',
+          refreshToken: 'ort-refresh-token-456',
+          expiresAt: Date.now() + 7200 * 1000,
+          scopes: ['user:inference']
+        }
+      })
+      const afterUpdateToken = await claudeAccountService.getValidAccessToken(createdOAuth.id)
+      expect(afterUpdateToken).toBe('oat-updated-token-456')
+
+      // deleteAccount 后必须即时失效，立刻抛出 Account not found
+      await claudeAccountService.deleteAccount(createdOAuth.id)
+      await expect(claudeAccountService.getValidAccessToken(createdOAuth.id)).rejects.toThrow(
+        'Account not found'
+      )
     })
   })
 })

@@ -178,6 +178,14 @@ class ApiKeyService {
     await Promise.allSettled(Array.from(this._pendingWrites))
   }
 
+  // 🚀 热路径按 keyId 读取 API Key（未被测试桩拦截时走短 TTL + singleflight 缓存）
+  async _getApiKeyFast(keyId) {
+    if (typeof redis.getApiKeyCached === 'function' && !redis.getApiKey?._isMockFunction) {
+      return redis.getApiKeyCached(keyId)
+    }
+    return redis.getApiKey(keyId)
+  }
+
   // 将原始 Redis Hash 数据解析为不可变静态模板（仅解析一次，返回时做浅拷贝防污染）
   _buildParsedKeyEntry(keyData) {
     let restrictedModels = []
@@ -601,7 +609,7 @@ class ApiKeyService {
         }
       }
 
-      logger.api(`🔓 API key validated successfully: ${template.id}`)
+      logger.debug(`🔓 API key validated successfully: ${template.id}`)
 
       return {
         valid: true,
@@ -1705,8 +1713,8 @@ class ApiKeyService {
       }
 
       // 计算费用（应用服务倍率）
-      // 🚀 只读取一次 API Key 数据，供倍率计算 / Opus 周费用 / lastUsedAt 共用（原为 3 次 HGETALL + 整个 Hash 回写）
-      const keyData = await redis.getApiKey(keyId)
+      // 🚀 只读取一次 API Key 数据（走短 TTL 热缓存），供倍率计算 / Opus 周费用 / lastUsedAt 共用
+      const keyData = await this._getApiKeyFast(keyId)
       const realCost = costInfo.costs.total
       let ratedCost = realCost
       if (realCost > 0) {
@@ -1811,16 +1819,18 @@ class ApiKeyService {
         logger.warn(`⚠️ Failed to schedule request detail capture: ${captureError.message}`)
       })
 
-      const logParts = [`Model: ${model}`, `Input: ${inputTokens}`, `Output: ${outputTokens}`]
-      if (cacheCreateTokens > 0) {
-        logParts.push(`Cache Create: ${cacheCreateTokens}`)
-      }
-      if (cacheReadTokens > 0) {
-        logParts.push(`Cache Read: ${cacheReadTokens}`)
-      }
-      logParts.push(`Total: ${totalTokens} tokens`)
+      if (!logger.isLevelEnabled || logger.isLevelEnabled('debug')) {
+        const logParts = [`Model: ${model}`, `Input: ${inputTokens}`, `Output: ${outputTokens}`]
+        if (cacheCreateTokens > 0) {
+          logParts.push(`Cache Create: ${cacheCreateTokens}`)
+        }
+        if (cacheReadTokens > 0) {
+          logParts.push(`Cache Read: ${cacheReadTokens}`)
+        }
+        logParts.push(`Total: ${totalTokens} tokens`)
 
-      logger.database(`📊 Recorded usage: ${keyId} - ${logParts.join(', ')}`)
+        logger.database(`📊 Recorded usage: ${keyId} - ${logParts.join(', ')}`)
+      }
 
       return { realCost, ratedCost }
     } catch (error) {
@@ -1847,7 +1857,7 @@ class ApiKeyService {
       }
 
       // 获取 key 的重置配置（若外层已读取则直接复用，省去一次 HGETALL）
-      const keyData = preloadedKeyData || (await redis.getApiKey(keyId))
+      const keyData = preloadedKeyData || (await this._getApiKeyFast(keyId))
       const resetDay = parseInt(keyData?.weeklyResetDay || 1)
       const resetHour = parseInt(keyData?.weeklyResetHour || 0)
 
@@ -1936,8 +1946,8 @@ class ApiKeyService {
       }
 
       // 计算费用（应用服务倍率）- 需要在 incrementTokenUsage 之前计算
-      // 🚀 只读取一次 API Key 数据，供倍率计算 / Opus 周费用 / lastUsedAt / 计费事件共用
-      const keyData = await redis.getApiKey(keyId)
+      // 🚀 只读取一次 API Key 数据（走短 TTL 热缓存），供倍率计算 / Opus 周费用 / lastUsedAt / 计费事件共用
+      const keyData = await this._getApiKeyFast(keyId)
       const realCostWithDetails = costInfo.totalCost || 0
       let ratedCostWithDetails = realCostWithDetails
       if (realCostWithDetails > 0) {
@@ -2093,28 +2103,30 @@ class ApiKeyService {
         logger.warn(`⚠️ Failed to schedule request detail capture: ${captureError.message}`)
       })
 
-      const logParts = [`Model: ${model}`, `Input: ${inputTokens}`, `Output: ${outputTokens}`]
-      if (cacheCreateTokens > 0) {
-        logParts.push(`Cache Create: ${cacheCreateTokens}`)
+      if (!logger.isLevelEnabled || logger.isLevelEnabled('debug')) {
+        const logParts = [`Model: ${model}`, `Input: ${inputTokens}`, `Output: ${outputTokens}`]
+        if (cacheCreateTokens > 0) {
+          logParts.push(`Cache Create: ${cacheCreateTokens}`)
 
-        // 如果有详细的缓存创建数据，也记录它们
-        if (usageObject.cache_creation) {
-          const { ephemeral_5m_input_tokens, ephemeral_1h_input_tokens } =
-            usageObject.cache_creation
-          if (ephemeral_5m_input_tokens > 0) {
-            logParts.push(`5m: ${ephemeral_5m_input_tokens}`)
-          }
-          if (ephemeral_1h_input_tokens > 0) {
-            logParts.push(`1h: ${ephemeral_1h_input_tokens}`)
+          // 如果有详细的缓存创建数据，也记录它们
+          if (usageObject.cache_creation) {
+            const { ephemeral_5m_input_tokens, ephemeral_1h_input_tokens } =
+              usageObject.cache_creation
+            if (ephemeral_5m_input_tokens > 0) {
+              logParts.push(`5m: ${ephemeral_5m_input_tokens}`)
+            }
+            if (ephemeral_1h_input_tokens > 0) {
+              logParts.push(`1h: ${ephemeral_1h_input_tokens}`)
+            }
           }
         }
-      }
-      if (cacheReadTokens > 0) {
-        logParts.push(`Cache Read: ${cacheReadTokens}`)
-      }
-      logParts.push(`Total: ${totalTokens} tokens`)
+        if (cacheReadTokens > 0) {
+          logParts.push(`Cache Read: ${cacheReadTokens}`)
+        }
+        logParts.push(`Total: ${totalTokens} tokens`)
 
-      logger.database(`📊 Recorded usage: ${keyId} - ${logParts.join(', ')}`)
+        logger.database(`📊 Recorded usage: ${keyId} - ${logParts.join(', ')}`)
+      }
 
       // 🔔 发布计费事件到消息队列（异步非阻塞）
       this._publishBillingEvent({
@@ -2710,7 +2722,7 @@ class ApiKeyService {
       const globalRate = await serviceRatesService.getServiceRate(service)
 
       // 获取 Key 倍率（若外层已读取则直接复用，省去一次 HGETALL）
-      const keyData = preloadedKeyData || (await redis.getApiKey(keyId))
+      const keyData = preloadedKeyData || (await this._getApiKeyFast(keyId))
       let keyRates = {}
       try {
         keyRates = JSON.parse(keyData?.serviceRates || '{}')

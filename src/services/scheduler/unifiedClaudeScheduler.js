@@ -6,7 +6,20 @@ const logger = require('../../utils/logger')
 const { isOpus45OrNewer, getRateLimitModelFamily } = require('../../utils/modelHelper')
 const { isSchedulable, sortAccountsByPriority } = require('../../utils/commonHelper')
 const upstreamErrorHelper = require('../../utils/upstreamErrorHelper')
+const hotPathCache = require('../../utils/hotPathCache')
 const config = require('../../../config/config')
+
+// 🚀 Claude 粘性会话映射进程内热缓存（默认 2s TTL，写/删/限流/封禁/401 即时失效）与 60s 续期节流
+const claudeStickySessionCache = hotPathCache.createCache('scheduler:claude:sticky_session', {
+  ttlMs: 2000,
+  ttlEnv: 'HOT_CACHE_STICKY_SESSION_TTL_MS',
+  maxEntries: 50000
+})
+const claudeStickyExtendThrottle = hotPathCache.createThrottle('scheduler:claude:sticky_extend', {
+  intervalMs: 60000,
+  intervalEnv: 'HOT_CACHE_STICKY_EXTEND_INTERVAL_MS',
+  maxEntries: 50000
+})
 
 /**
  * Check if account is Pro (not Max)
@@ -217,11 +230,11 @@ class UnifiedClaudeScheduler {
       // 🔒 全局会话绑定：仅 claude-official 类型受强制绑定限制
       if (forcedAccount && forcedAccount.accountId && forcedAccount.accountType) {
         if (forcedAccount.accountType !== 'claude-official') {
-          logger.info(
+          logger.debug(
             `🔗 Session binding ignored for non-official account type: ${forcedAccount.accountType}, proceeding with normal scheduling`
           )
         } else {
-          logger.info(
+          logger.debug(
             `🔗 Forced session binding detected: ${forcedAccount.accountId} (${forcedAccount.accountType})`
           )
 
@@ -232,7 +245,7 @@ class UnifiedClaudeScheduler {
           )
 
           if (isAvailable) {
-            logger.info(
+            logger.debug(
               `✅ Using forced session binding account: ${forcedAccount.accountId} (${forcedAccount.accountType})`
             )
             return {
@@ -260,7 +273,7 @@ class UnifiedClaudeScheduler {
       if (apiKeyData.claudeAccountId) {
         if (apiKeyData.claudeAccountId.startsWith('group:')) {
           const groupId = apiKeyData.claudeAccountId.replace('group:', '')
-          logger.info(
+          logger.debug(
             `🎯 API key ${apiKeyData.name} is bound to group ${groupId}, selecting from group`
           )
           return await this.selectAccountFromGroup(groupId, sessionHash, effectiveModel)
@@ -352,7 +365,7 @@ class UnifiedClaudeScheduler {
               throw dedicatedUnavailableError('not_schedulable')
             }
           } else {
-            logger.info(
+            logger.debug(
               `🎯 Using bound dedicated Claude OAuth account: ${boundAccount.name} (${apiKeyData.claudeAccountId}) for API key ${apiKeyData.name}`
             )
             return {
@@ -383,7 +396,7 @@ class UnifiedClaudeScheduler {
               `⏱️ Bound Claude Console account ${boundConsoleAccount.id} is temporarily unavailable, falling back to pool`
             )
           } else {
-            logger.info(
+            logger.debug(
               `🎯 Using bound dedicated Claude Console account: ${boundConsoleAccount.name} (${apiKeyData.claudeConsoleAccountId}) for API key ${apiKeyData.name}`
             )
             return {
@@ -409,7 +422,7 @@ class UnifiedClaudeScheduler {
           )
           if (isAvailable) {
             await this._extendSessionMappingTTL(sessionHash)
-            logger.info(
+            logger.debug(
               `🎯 Using sticky session account: ${mappedAccount.accountId} (${mappedAccount.accountType}) for session ${sessionHash}`
             )
             return mappedAccount
@@ -442,12 +455,12 @@ class UnifiedClaudeScheduler {
           selectedAccount.accountId,
           selectedAccount.accountType
         )
-        logger.info(
+        logger.debug(
           `🎯 Created new sticky session mapping: ${selectedAccount.name} (${selectedAccount.accountId}, ${selectedAccount.accountType}) for session ${sessionHash}`
         )
       }
 
-      logger.info(
+      logger.debug(
         `🎯 Selected account: ${selectedAccount.name} (${selectedAccount.accountId}, ${selectedAccount.accountType}) with priority ${selectedAccount.priority} for API key ${apiKeyData.name}`
       )
 
@@ -514,7 +527,7 @@ class UnifiedClaudeScheduler {
               `⚠️ Bound Claude OAuth account ${apiKeyData.claudeAccountId} is not schedulable (schedulable: ${boundAccount?.schedulable})`
             )
           } else {
-            logger.info(
+            logger.debug(
               `🎯 Using bound dedicated Claude OAuth account: ${boundAccount.name} (${apiKeyData.claudeAccountId})`
             )
             return [
@@ -570,7 +583,7 @@ class UnifiedClaudeScheduler {
         ])
 
         if (!isTempUnavailable && !isRateLimited && !isQuotaExceeded) {
-          logger.info(
+          logger.debug(
             `🎯 Using bound dedicated Claude Console account: ${boundConsoleAccount.name} (${apiKeyData.claudeConsoleAccountId})`
           )
           return [
@@ -651,7 +664,7 @@ class UnifiedClaudeScheduler {
 
     // 4. 获取 Claude Console 共享池账户（短 TTL 缓存 + 批量状态/费用/并发 pipeline）
     const consoleAccounts = await this._getAllConsoleAccountsFast()
-    logger.info(`📋 Found ${consoleAccounts.length} total Claude Console accounts`)
+    logger.debug(`📋 Found ${consoleAccounts.length} total Claude Console accounts`)
 
     let consoleAccountsEligibleCount = 0
     let consoleAccountsExcludedByConcurrency = 0
@@ -833,9 +846,11 @@ class UnifiedClaudeScheduler {
       }
     }
 
-    logger.info(
-      `📊 Total available accounts: ${availableAccounts.length} (Claude: ${availableAccounts.filter((a) => a.accountType === 'claude-official').length}, Console: ${availableAccounts.filter((a) => a.accountType === 'claude-console').length})`
-    )
+    if (!logger.isLevelEnabled || logger.isLevelEnabled('debug')) {
+      logger.debug(
+        `📊 Total available accounts: ${availableAccounts.length} (Claude: ${availableAccounts.filter((a) => a.accountType === 'claude-official').length}, Console: ${availableAccounts.filter((a) => a.accountType === 'claude-console').length})`
+      )
+    }
 
     if (availableAccounts.length === 0) {
       if (
@@ -1002,9 +1017,53 @@ class UnifiedClaudeScheduler {
     }
   }
 
-  // 🔗 获取会话映射
+  // 🚀 失效粘性会话缓存（支持按 sessionHash、按 accountId 或全量清空）
+  _invalidateStickySessionCache(sessionHash = null, accountId = null) {
+    if (sessionHash) {
+      claudeStickySessionCache.delete(sessionHash)
+      claudeStickyExtendThrottle.release(sessionHash)
+    }
+    if (accountId) {
+      for (const [hash, entry] of Array.from(claudeStickySessionCache.entries.entries())) {
+        if (entry?.value?.accountId === accountId) {
+          claudeStickySessionCache.delete(hash)
+          claudeStickyExtendThrottle.release(hash)
+        }
+      }
+    }
+    if (!sessionHash && !accountId) {
+      claudeStickySessionCache.clear()
+      claudeStickyExtendThrottle.reset()
+    }
+  }
+
+  // 🔗 获取会话映射（进程内 2s 热缓存 + singleflight，命中时 0 Redis 命令）
   async _getSessionMapping(sessionHash) {
     const client = redis.getClientSafe()
+    if (claudeStickySessionCache.isActive()) {
+      const cached = await claudeStickySessionCache.getOrLoad(
+        sessionHash,
+        async () => {
+          const mappingData = await client.get(`${this.SESSION_MAPPING_PREFIX}${sessionHash}`)
+          if (!mappingData) {
+            return null
+          }
+          try {
+            const parsed = JSON.parse(mappingData)
+            return parsed && typeof parsed === 'object' ? Object.freeze({ ...parsed }) : null
+          } catch (error) {
+            logger.warn('⚠️ Failed to parse session mapping:', error)
+            return null
+          }
+        },
+        {
+          scope: client,
+          shouldCache: (val) => val !== null && val !== undefined
+        }
+      )
+      return cached ? { ...cached } : null
+    }
+
     const mappingData = await client.get(`${this.SESSION_MAPPING_PREFIX}${sessionHash}`)
 
     if (mappingData) {
@@ -1019,20 +1078,25 @@ class UnifiedClaudeScheduler {
     return null
   }
 
-  // 💾 设置会话映射
+  // 💾 设置会话映射（写入前后即时失效热缓存并重置续期节流计时）
   async _setSessionMapping(sessionHash, accountId, accountType) {
+    this._invalidateStickySessionCache(sessionHash)
     const client = redis.getClientSafe()
     const mappingData = JSON.stringify({ accountId, accountType })
     const appConfig = require('../../../config/config')
     const ttlHours = appConfig.session?.stickyTtlHours || 1
     const ttlSeconds = Math.max(1, Math.floor(ttlHours * 60 * 60))
     await client.setex(`${this.SESSION_MAPPING_PREFIX}${sessionHash}`, ttlSeconds, mappingData)
+    this._invalidateStickySessionCache(sessionHash)
+    claudeStickyExtendThrottle.tryAcquire(sessionHash)
   }
 
   // 🗑️ 删除会话映射
   async _deleteSessionMapping(sessionHash) {
+    this._invalidateStickySessionCache(sessionHash)
     const client = redis.getClientSafe()
     await client.del(`${this.SESSION_MAPPING_PREFIX}${sessionHash}`)
+    this._invalidateStickySessionCache(sessionHash)
   }
 
   /**
@@ -1045,6 +1109,7 @@ class UnifiedClaudeScheduler {
       return
     }
 
+    this._invalidateStickySessionCache(sessionHash)
     try {
       await this._deleteSessionMapping(sessionHash)
       logger.info(
@@ -1056,7 +1121,7 @@ class UnifiedClaudeScheduler {
     }
   }
 
-  // 🔁 续期统一调度会话映射 TTL（针对 unified_claude_session_mapping:* 键）
+  // 🔁 续期统一调度会话映射 TTL（按 sessionHash 内存节流至最多每 60s 检查一次）
   async _extendSessionMappingTTL(sessionHash) {
     try {
       const appConfig = require('../../../config/config')
@@ -1067,11 +1132,16 @@ class UnifiedClaudeScheduler {
         return true
       }
 
+      if (!claudeStickyExtendThrottle.tryAcquire(sessionHash)) {
+        return true
+      }
+
       const client = redis.getClientSafe()
       const key = `${this.SESSION_MAPPING_PREFIX}${sessionHash}`
       const remainingTTL = await client.ttl(key)
 
       if (remainingTTL === -2) {
+        claudeStickyExtendThrottle.release(sessionHash)
         return false
       }
       if (remainingTTL === -1) {
@@ -1093,6 +1163,7 @@ class UnifiedClaudeScheduler {
       }
       return true
     } catch (error) {
+      claudeStickyExtendThrottle.release(sessionHash)
       logger.error('❌ Failed to extend unified session TTL:', error)
       return false
     }
@@ -1107,9 +1178,12 @@ class UnifiedClaudeScheduler {
     statusCode = 500
   ) {
     try {
+      this._invalidateStickySessionCache(sessionHash, accountId)
       await upstreamErrorHelper.markTempUnavailable(accountId, accountType, statusCode, ttlSeconds)
       if (sessionHash) {
         await this._deleteSessionMapping(sessionHash)
+      } else {
+        this._invalidateStickySessionCache(null, accountId)
       }
       return { success: true }
     } catch (error) {
@@ -1131,6 +1205,7 @@ class UnifiedClaudeScheduler {
     rateLimitResetTimestamp = null
   ) {
     try {
+      this._invalidateStickySessionCache(sessionHash, accountId)
       if (accountType === 'claude-official') {
         await claudeAccountService.markAccountRateLimited(
           accountId,
@@ -1143,6 +1218,8 @@ class UnifiedClaudeScheduler {
 
       if (sessionHash) {
         await this._deleteSessionMapping(sessionHash)
+      } else {
+        this._invalidateStickySessionCache(null, accountId)
       }
 
       return { success: true }
@@ -1158,6 +1235,7 @@ class UnifiedClaudeScheduler {
   // ✅ 移除账户的限流状态
   async removeAccountRateLimit(accountId, accountType) {
     try {
+      this._invalidateStickySessionCache(null, accountId)
       if (accountType === 'claude-official') {
         await claudeAccountService.removeAccountRateLimit(accountId)
       } else if (accountType === 'claude-console') {
@@ -1193,15 +1271,21 @@ class UnifiedClaudeScheduler {
   // 🚫 标记账户为未授权状态（401错误）
   async markAccountUnauthorized(accountId, accountType, sessionHash = null) {
     try {
+      this._invalidateStickySessionCache(sessionHash, accountId)
       if (accountType === 'claude-official') {
         await claudeAccountService.markAccountUnauthorized(accountId, sessionHash)
 
         if (sessionHash) {
           await this._deleteSessionMapping(sessionHash)
+        } else {
+          this._invalidateStickySessionCache(null, accountId)
         }
 
         logger.warn(`🚫 Account ${accountId} marked as unauthorized due to consecutive 401 errors`)
       } else {
+        if (sessionHash) {
+          await this._deleteSessionMapping(sessionHash)
+        }
         logger.info(
           `ℹ️ Skipping unauthorized marking for non-Claude OAuth account: ${accountId} (${accountType})`
         )
@@ -1220,15 +1304,21 @@ class UnifiedClaudeScheduler {
   // 🚫 标记账户为被封锁状态（403错误）
   async markAccountBlocked(accountId, accountType, sessionHash = null) {
     try {
+      this._invalidateStickySessionCache(sessionHash, accountId)
       if (accountType === 'claude-official') {
         await claudeAccountService.markAccountBlocked(accountId, sessionHash)
 
         if (sessionHash) {
           await this._deleteSessionMapping(sessionHash)
+        } else {
+          this._invalidateStickySessionCache(null, accountId)
         }
 
         logger.warn(`🚫 Account ${accountId} marked as blocked due to 403 error`)
       } else {
+        if (sessionHash) {
+          await this._deleteSessionMapping(sessionHash)
+        }
         logger.info(
           `ℹ️ Skipping blocked marking for non-Claude OAuth account: ${accountId} (${accountType})`
         )
@@ -1244,7 +1334,9 @@ class UnifiedClaudeScheduler {
   // 🚫 标记 Claude Console 账户为封锁状态
   async blockConsoleAccount(accountId, reason) {
     try {
+      this._invalidateStickySessionCache(null, accountId)
       await claudeConsoleAccountService.blockAccount(accountId, reason)
+      this._invalidateStickySessionCache(null, accountId)
       return { success: true }
     } catch (error) {
       logger.error(`❌ Failed to block console account: ${accountId}`, error)
@@ -1260,7 +1352,7 @@ class UnifiedClaudeScheduler {
         throw new Error(`Group ${groupId} not found`)
       }
 
-      logger.info(`👥 Selecting account from group: ${group.name} (${group.platform})`)
+      logger.debug(`👥 Selecting account from group: ${group.name} (${group.platform})`)
 
       if (sessionHash) {
         const mappedAccount = await this._getSessionMapping(sessionHash)
@@ -1274,7 +1366,7 @@ class UnifiedClaudeScheduler {
             )
             if (isAvailable) {
               await this._extendSessionMappingTTL(sessionHash)
-              logger.info(
+              logger.debug(
                 `🎯 Using sticky session account from group: ${mappedAccount.accountId} (${mappedAccount.accountType}) for session ${sessionHash}`
               )
               return mappedAccount
@@ -1422,12 +1514,12 @@ class UnifiedClaudeScheduler {
           selectedAccount.accountId,
           selectedAccount.accountType
         )
-        logger.info(
+        logger.debug(
           `🎯 Created new sticky session mapping in group: ${selectedAccount.name} (${selectedAccount.accountId}, ${selectedAccount.accountType}) for session ${sessionHash}`
         )
       }
 
-      logger.info(
+      logger.debug(
         `🎯 Selected account from group ${group.name}: ${selectedAccount.name} (${selectedAccount.accountId}, ${selectedAccount.accountType}) with priority ${selectedAccount.priority}`
       )
 

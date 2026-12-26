@@ -1,10 +1,40 @@
 const logger = require('./logger')
+const hotPathCache = require('./hotPathCache')
 const { normalizeTempUnavailablePolicyFromAccountData } = require('./tempUnavailablePolicy')
 
 const TEMP_UNAVAILABLE_PREFIX = 'temp_unavailable'
 const ERROR_HISTORY_PREFIX = 'error_history'
 const ERROR_HISTORY_MAX = 5000
 const ERROR_HISTORY_TTL = 3 * 24 * 60 * 60 // 3天
+
+// 🚀 账户 temp_unavailable 热路径缓存（默认 2s TTL，按 Redis client 实例隔离，写/删/重置即时失效）
+const tempUnavailableCache = hotPathCache.createCache('upstream:temp_unavailable', {
+  ttlMs: 2000,
+  ttlEnv: 'HOT_CACHE_TEMP_UNAVAILABLE_TTL_MS',
+  maxEntries: 20000
+})
+
+const invalidateTempUnavailableCache = (accountId = null, accountType = null) => {
+  if (accountId && accountType) {
+    tempUnavailableCache.delete(`${accountType}:${accountId}`)
+    return
+  }
+  if (accountId) {
+    const suffix = `:${accountId}`
+    for (const cacheKey of Array.from(tempUnavailableCache.entries.keys())) {
+      if (cacheKey.endsWith(suffix)) {
+        tempUnavailableCache.delete(cacheKey)
+      }
+    }
+    for (const inflightKey of Array.from(tempUnavailableCache.inflight.keys())) {
+      if (inflightKey.endsWith(suffix)) {
+        tempUnavailableCache.delete(inflightKey)
+      }
+    }
+    return
+  }
+  tempUnavailableCache.clear()
+}
 
 // 默认 TTL（秒）
 const DEFAULT_TTL = {
@@ -316,10 +346,12 @@ const markTempUnavailable = async (
     })
 
     const key = `${TEMP_UNAVAILABLE_PREFIX}:${accountType}:${accountId}`
+    invalidateTempUnavailableCache(accountId, accountType)
     if (policyDecision.skip) {
       const redis = getRedis()
       const client = redis.getClientSafe()
       await client.del(key).catch(() => {})
+      invalidateTempUnavailableCache(accountId, accountType)
       logger.info(
         `⏭️ [UpstreamError] Skip temp-unavailable for account ${accountId} (${accountType}), reason: ${policyDecision.reason}`
       )
@@ -364,6 +396,7 @@ const markTempUnavailable = async (
         expiresAt: expiresAtIso
       })
     )
+    invalidateTempUnavailableCache(accountId, accountType)
 
     logger.warn(
       `⏱️ [UpstreamError] Account ${accountId} (${accountType}) marked temporarily unavailable for ${ttlSeconds}s (${statusCode} ${errorType}), recovers at ${expiresAtIso}`
@@ -387,6 +420,41 @@ const isTempUnavailable = async (accountId, accountType) => {
   try {
     const redis = getRedis()
     const client = redis.getClientSafe()
+    const cacheKey = `${accountType}:${accountId}`
+
+    if (tempUnavailableCache.isActive()) {
+      const cached = tempUnavailableCache.get(cacheKey, client)
+      if (cached !== undefined) {
+        tempUnavailableCache.stats.hits++
+        return cached
+      }
+      return await tempUnavailableCache.getOrLoad(
+        cacheKey,
+        async () => {
+          const versionAtStart = tempUnavailableCache._version(cacheKey)
+          const key = `${TEMP_UNAVAILABLE_PREFIX}:${accountType}:${accountId}`
+          const ttl = await client.ttl(key)
+
+          if (ttl === -1) {
+            logger.warn(
+              `⚠️ [UpstreamError] Found temp_unavailable key without TTL for account ${accountId} (${accountType}), auto-clearing`
+            )
+            await client.del(key)
+          }
+
+          const unavailable = ttl > 0
+          if (tempUnavailableCache._version(cacheKey) === versionAtStart) {
+            const entryTtlMs = unavailable
+              ? Math.min(tempUnavailableCache.ttlMs, ttl * 1000)
+              : tempUnavailableCache.ttlMs
+            tempUnavailableCache.set(cacheKey, unavailable, { scope: client, ttlMs: entryTtlMs })
+          }
+          return unavailable
+        },
+        { scope: client, shouldCache: () => false }
+      )
+    }
+
     const key = `${TEMP_UNAVAILABLE_PREFIX}:${accountType}:${accountId}`
     const ttl = await client.ttl(key)
 
@@ -415,6 +483,7 @@ const isTempUnavailable = async (accountId, accountType) => {
 
 // 清除临时不可用状态
 const clearTempUnavailable = async (accountId, accountType) => {
+  invalidateTempUnavailableCache(accountId, accountType)
   try {
     const redis = getRedis()
     const client = redis.getClientSafe()
@@ -422,6 +491,35 @@ const clearTempUnavailable = async (accountId, accountType) => {
     await client.del(key)
   } catch (error) {
     logger.error(`❌ [UpstreamError] Failed to clear temp unavailable for ${accountId}:`, error)
+  } finally {
+    invalidateTempUnavailableCache(accountId, accountType)
+  }
+}
+
+// 重置指定账户或全局的临时不可用状态
+const resetTempUnavailable = async (accountId = null, accountType = null) => {
+  invalidateTempUnavailableCache(accountId, accountType)
+  if (accountId && accountType) {
+    await clearTempUnavailable(accountId, accountType)
+    return
+  }
+  try {
+    const redis = getRedis()
+    const client = redis.getClientSafe()
+    const pattern = accountId
+      ? `${TEMP_UNAVAILABLE_PREFIX}:*:${accountId}`
+      : `${TEMP_UNAVAILABLE_PREFIX}:*`
+    const keys =
+      typeof redis.scanKeys === 'function'
+        ? await redis.scanKeys(pattern)
+        : await client.keys(pattern)
+    if (Array.isArray(keys) && keys.length > 0) {
+      await client.del(...keys)
+    }
+  } catch (error) {
+    logger.error('❌ [UpstreamError] Failed to reset temp unavailable statuses:', error)
+  } finally {
+    invalidateTempUnavailableCache(accountId, accountType)
   }
 }
 
@@ -516,6 +614,8 @@ module.exports = {
   markTempUnavailable,
   isTempUnavailable,
   clearTempUnavailable,
+  resetTempUnavailable,
+  invalidateTempUnavailableCache,
   getAllTempUnavailable,
   classifyError,
   parseRetryAfter,
