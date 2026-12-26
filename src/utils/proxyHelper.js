@@ -1,21 +1,146 @@
+const http = require('http')
+const https = require('https')
 const { SocksProxyAgent } = require('socks-proxy-agent')
 const { HttpsProxyAgent } = require('https-proxy-agent')
 const logger = require('./logger')
 const config = require('../../config/config')
 
+// 代理 Agent 缓存上限：动态代理配置（如按账户轮换的代理）也不会无限增长导致内存泄漏
+const AGENT_CACHE_MAX_SIZE = 500
+
+// 连接池默认值（Keep-Alive 复用 TCP/TLS 连接，避免每个请求重复握手）
+const DEFAULT_KEEP_ALIVE_MSECS = 30000
+const DEFAULT_MAX_SOCKETS = 256
+const DEFAULT_MAX_FREE_SOCKETS = 64
+const DEFAULT_SCHEDULING = 'lifo'
+
+const KEY_SEP = '\u0000'
+
+const isPositiveNumber = (value) => typeof value === 'number' && Number.isFinite(value) && value > 0
+const isNonNegativeNumber = (value) =>
+  typeof value === 'number' && Number.isFinite(value) && value >= 0
+
 /**
  * 统一的代理创建工具
- * 支持 SOCKS5 和 HTTP/HTTPS 代理，可配置 IPv4/IPv6
+ * 支持 SOCKS5 和 HTTP/HTTPS 代理，可配置 IPv4/IPv6 与持久 Keep-Alive 连接池
  */
 class ProxyHelper {
-  // 缓存代理 Agent，避免重复创建浪费连接
+  // 缓存代理 Agent，避免重复创建浪费连接（有界，按最久未使用淘汰）
   static _agentCache = new Map()
+  static _agentCacheMaxSize = AGENT_CACHE_MAX_SIZE
+  static _defaultHttpAgent = null
+  static _defaultHttpsAgent = null
+
+  /**
+   * 解析连接池配置（Keep-Alive 默认开启，仅当 keepAlive === false 时关闭）
+   * @param {object} [callOptions] - createProxyAgent 调用方传入的覆盖选项
+   * @returns {object} 传给 Agent 构造函数的公共选项
+   * @private
+   */
+  static _resolveAgentPoolOptions(callOptions = {}) {
+    const proxySettings = config.proxy || {}
+    const rawKeepAlive =
+      callOptions && typeof callOptions.keepAlive === 'boolean'
+        ? callOptions.keepAlive
+        : proxySettings.keepAlive
+    const keepAlive = rawKeepAlive !== false
+    const options = { keepAlive }
+
+    if (keepAlive) {
+      options.keepAliveMsecs = DEFAULT_KEEP_ALIVE_MSECS
+      options.maxSockets = DEFAULT_MAX_SOCKETS
+      options.maxFreeSockets = DEFAULT_MAX_FREE_SOCKETS
+      options.scheduling = DEFAULT_SCHEDULING
+    }
+
+    if (isPositiveNumber(proxySettings.maxSockets)) {
+      options.maxSockets = proxySettings.maxSockets
+    }
+
+    if (isNonNegativeNumber(proxySettings.maxFreeSockets)) {
+      options.maxFreeSockets = proxySettings.maxFreeSockets
+    }
+
+    if (isPositiveNumber(proxySettings.timeout)) {
+      options.timeout = proxySettings.timeout
+    }
+
+    return options
+  }
+
+  /**
+   * 构造确定性的缓存键（字符串拼接，避免每个请求 JSON.stringify 一个临时对象）
+   * @private
+   */
+  static _buildCacheKey(proxy, family, poolOptions) {
+    return (
+      proxy.type +
+      KEY_SEP +
+      proxy.host +
+      KEY_SEP +
+      proxy.port +
+      KEY_SEP +
+      (proxy.username || '') +
+      KEY_SEP +
+      (proxy.password || '') +
+      KEY_SEP +
+      family +
+      KEY_SEP +
+      poolOptions.keepAlive +
+      KEY_SEP +
+      poolOptions.maxSockets +
+      KEY_SEP +
+      poolOptions.maxFreeSockets +
+      KEY_SEP +
+      poolOptions.timeout
+    )
+  }
+
+  /**
+   * 仅销毁 Agent 的空闲 socket（被淘汰的 Agent 可能仍有进行中的请求，不能 destroy() 整个 Agent）
+   * @private
+   */
+  static _destroyFreeSockets(agent) {
+    const freeSockets = agent && agent.freeSockets
+    if (!freeSockets) {
+      return
+    }
+    for (const name of Object.keys(freeSockets)) {
+      const sockets = freeSockets[name]
+      if (!sockets) {
+        continue
+      }
+      for (const socket of sockets.slice()) {
+        try {
+          socket.destroy()
+        } catch (_) {
+          // ignore
+        }
+      }
+    }
+  }
+
+  /**
+   * 写入有界缓存，超出上限时淘汰最久未使用的条目
+   * @private
+   */
+  static _cacheAgent(cacheKey, agent) {
+    const cache = ProxyHelper._agentCache
+    while (cache.size >= ProxyHelper._agentCacheMaxSize && cache.size > 0) {
+      const oldestKey = cache.keys().next().value
+      const oldestAgent = cache.get(oldestKey)
+      cache.delete(oldestKey)
+      ProxyHelper._destroyFreeSockets(oldestAgent)
+    }
+    cache.set(cacheKey, agent)
+  }
 
   /**
    * 创建代理 Agent
    * @param {object|string|null} proxyConfig - 代理配置对象或 JSON 字符串
    * @param {object} options - 额外选项
    * @param {boolean|number} options.useIPv4 - 是否使用 IPv4 (true=IPv4, false=IPv6, undefined=auto)
+   * @param {boolean} [options.keepAlive] - 可选覆盖 Keep-Alive 开关
    * @returns {Agent|null} 代理 Agent 实例或 null
    */
   static createProxyAgent(proxyConfig, options = {}) {
@@ -28,62 +153,27 @@ class ProxyHelper {
       const proxy = typeof proxyConfig === 'string' ? JSON.parse(proxyConfig) : proxyConfig
 
       // 验证必要字段
-      if (!proxy.type || !proxy.host || !proxy.port) {
+      if (!proxy || !proxy.type || !proxy.host || !proxy.port) {
         logger.warn('⚠️ Invalid proxy configuration: missing required fields (type, host, port)')
         return null
       }
 
       // 获取 IPv4/IPv6 配置
-      const useIPv4 = ProxyHelper._getIPFamilyPreference(options.useIPv4)
+      const useIPv4 = ProxyHelper._getIPFamilyPreference(options && options.useIPv4)
 
       // 配置连接池与 Keep-Alive
-      const proxySettings = config.proxy || {}
-      const agentCommonOptions = {}
-
-      if (typeof proxySettings.keepAlive === 'boolean') {
-        agentCommonOptions.keepAlive = proxySettings.keepAlive
-      }
-
-      if (
-        typeof proxySettings.maxSockets === 'number' &&
-        Number.isFinite(proxySettings.maxSockets) &&
-        proxySettings.maxSockets > 0
-      ) {
-        agentCommonOptions.maxSockets = proxySettings.maxSockets
-      }
-
-      if (
-        typeof proxySettings.maxFreeSockets === 'number' &&
-        Number.isFinite(proxySettings.maxFreeSockets) &&
-        proxySettings.maxFreeSockets >= 0
-      ) {
-        agentCommonOptions.maxFreeSockets = proxySettings.maxFreeSockets
-      }
-
-      if (
-        typeof proxySettings.timeout === 'number' &&
-        Number.isFinite(proxySettings.timeout) &&
-        proxySettings.timeout > 0
-      ) {
-        agentCommonOptions.timeout = proxySettings.timeout
-      }
+      const agentCommonOptions = ProxyHelper._resolveAgentPoolOptions(options)
 
       // 缓存键：保证相同配置的代理可复用
-      const cacheKey = JSON.stringify({
-        type: proxy.type,
-        host: proxy.host,
-        port: proxy.port,
-        username: proxy.username,
-        password: proxy.password,
-        family: useIPv4,
-        keepAlive: agentCommonOptions.keepAlive,
-        maxSockets: agentCommonOptions.maxSockets,
-        maxFreeSockets: agentCommonOptions.maxFreeSockets,
-        timeout: agentCommonOptions.timeout
-      })
+      const cacheKey = ProxyHelper._buildCacheKey(proxy, useIPv4, agentCommonOptions)
 
-      if (ProxyHelper._agentCache.has(cacheKey)) {
-        return ProxyHelper._agentCache.get(cacheKey)
+      const cache = ProxyHelper._agentCache
+      const cached = cache.get(cacheKey)
+      if (cached !== undefined) {
+        // 刷新 LRU 位置
+        cache.delete(cacheKey)
+        cache.set(cacheKey, cached)
+        return cached
       }
 
       // 构建认证信息
@@ -117,13 +207,108 @@ class ProxyHelper {
       }
 
       if (agent) {
-        ProxyHelper._agentCache.set(cacheKey, agent)
+        ProxyHelper._cacheAgent(cacheKey, agent)
       }
 
       return agent
     } catch (error) {
       logger.warn('⚠️ Failed to create proxy agent:', error.message)
       return null
+    }
+  }
+
+  /**
+   * 直连上游时使用的共享 Keep-Alive 选项
+   * @private
+   */
+  static _directAgentOptions() {
+    const proxySettings = config.proxy || {}
+    const options = {
+      keepAlive: true,
+      keepAliveMsecs: DEFAULT_KEEP_ALIVE_MSECS,
+      maxSockets: isPositiveNumber(proxySettings.maxSockets)
+        ? proxySettings.maxSockets
+        : DEFAULT_MAX_SOCKETS,
+      maxFreeSockets: isNonNegativeNumber(proxySettings.maxFreeSockets)
+        ? proxySettings.maxFreeSockets
+        : DEFAULT_MAX_FREE_SOCKETS,
+      scheduling: DEFAULT_SCHEDULING
+    }
+    return options
+  }
+
+  /**
+   * 获取直连 HTTP 上游的共享 Keep-Alive Agent（单例）
+   * @returns {http.Agent}
+   */
+  static getDefaultHttpAgent() {
+    if (!ProxyHelper._defaultHttpAgent) {
+      ProxyHelper._defaultHttpAgent = new http.Agent(ProxyHelper._directAgentOptions())
+    }
+    return ProxyHelper._defaultHttpAgent
+  }
+
+  /**
+   * 获取直连 HTTPS 上游的共享 Keep-Alive Agent（单例，复用 TLS 会话与连接）
+   * @returns {https.Agent}
+   */
+  static getDefaultHttpsAgent() {
+    if (!ProxyHelper._defaultHttpsAgent) {
+      ProxyHelper._defaultHttpsAgent = new https.Agent(ProxyHelper._directAgentOptions())
+    }
+    return ProxyHelper._defaultHttpsAgent
+  }
+
+  /**
+   * 获取 axios 请求使用的 Agent 配置（代理与直连均复用持久 Keep-Alive 连接池）
+   * @param {object|string|null} proxyConfig - 代理配置
+   * @param {object} options - 透传给 createProxyAgent 的选项
+   * @returns {{httpAgent: object, httpsAgent: object, proxy: false}}
+   */
+  static getAxiosAgentConfig(proxyConfig, options = {}) {
+    const proxyAgent = proxyConfig ? ProxyHelper.createProxyAgent(proxyConfig, options) : null
+    if (proxyAgent) {
+      return { httpAgent: proxyAgent, httpsAgent: proxyAgent, proxy: false }
+    }
+    return {
+      httpAgent: ProxyHelper.getDefaultHttpAgent(),
+      httpsAgent: ProxyHelper.getDefaultHttpsAgent(),
+      proxy: false
+    }
+  }
+
+  /**
+   * 连接池诊断信息
+   * @returns {{cachedProxyAgents: number, maxCachedProxyAgents: number}}
+   */
+  static getAgentCacheStats() {
+    return {
+      cachedProxyAgents: ProxyHelper._agentCache.size,
+      maxCachedProxyAgents: ProxyHelper._agentCacheMaxSize
+    }
+  }
+
+  /**
+   * 销毁所有缓存的 Agent（用于优雅关闭与测试）
+   */
+  static destroyAgents() {
+    for (const agent of ProxyHelper._agentCache.values()) {
+      try {
+        agent.destroy()
+      } catch (_) {
+        // ignore
+      }
+    }
+    ProxyHelper._agentCache.clear()
+    for (const key of ['_defaultHttpAgent', '_defaultHttpsAgent']) {
+      if (ProxyHelper[key]) {
+        try {
+          ProxyHelper[key].destroy()
+        } catch (_) {
+          // ignore
+        }
+        ProxyHelper[key] = null
+      }
     }
   }
 

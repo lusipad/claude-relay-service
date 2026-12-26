@@ -3,6 +3,8 @@ const crypto = require('crypto')
 const ProxyHelper = require('../../utils/proxyHelper')
 const logger = require('../../utils/logger')
 const { filterForOpenAI } = require('../../utils/headerFilter')
+const { SSELineSplitter } = require('../../utils/sseParser')
+const { isStreamWritable } = require('../../utils/streamHelper')
 const grokAccountService = require('../account/grokAccountService')
 const grokScheduler = require('../scheduler/grokScheduler')
 const apiKeyService = require('../apiKeyService')
@@ -115,7 +117,10 @@ class GrokRelayService {
         signal: abortController.signal
       }
 
-      if (fullAccount.proxy) {
+      // 代理与直连均复用连接池中的 Keep-Alive Agent，避免每个请求重新握手
+      if (typeof ProxyHelper.getAxiosAgentConfig === 'function') {
+        Object.assign(requestOptions, ProxyHelper.getAxiosAgentConfig(fullAccount.proxy || null))
+      } else if (fullAccount.proxy && typeof ProxyHelper.createProxyAgent === 'function') {
         const proxyAgent = ProxyHelper.createProxyAgent(fullAccount.proxy)
         if (proxyAgent) {
           requestOptions.httpAgent = proxyAgent
@@ -261,19 +266,11 @@ class GrokRelayService {
 
     let usageData = null
     let actualModel = requestedModel
-    let buffer = ''
+    // 增量行切分：每个 chunk 只解析新到达的完整行（原实现每个 chunk 都重新解析整个累计 buffer，O(N^2)）
+    const usageLineSplitter = new SSELineSplitter()
     // 'end' 与 'error' 都可能触发，用量只能记一次
     let usageRecorded = false
-    const recordUsageOnce = async () => {
-      if (usageRecorded) {
-        return
-      }
-      usageRecorded = true
-      await this._recordUsage(account, apiKeyData, usageData, actualModel, req)
-    }
-
-    const parseSSEForUsage = (data) => {
-      const lines = data.split('\n')
+    const parseSSEForUsage = (lines) => {
       for (const line of lines) {
         if (!line.startsWith('data:')) {
           continue
@@ -304,11 +301,22 @@ class GrokRelayService {
       }
     }
 
+    const recordUsageOnce = async () => {
+      if (usageRecorded) {
+        return
+      }
+      usageRecorded = true
+      // 流结束时解析最后一个未以换行结尾的行
+      const rest = usageLineSplitter.flush()
+      if (rest) {
+        parseSSEForUsage([rest])
+      }
+      await this._recordUsage(account, apiKeyData, usageData, actualModel, req)
+    }
+
     response.data.on('data', (chunk) => {
-      const text = chunk.toString()
-      buffer += text
-      parseSSEForUsage(buffer)
-      if (!res.destroyed) {
+      parseSSEForUsage(usageLineSplitter.push(chunk))
+      if (isStreamWritable(res)) {
         res.write(chunk)
       }
     })
@@ -316,7 +324,7 @@ class GrokRelayService {
     response.data.on('end', async () => {
       req.removeListener('close', handleClientDisconnect)
       res.removeListener('close', handleClientDisconnect)
-      if (!res.destroyed) {
+      if (isStreamWritable(res)) {
         res.end()
       }
       await recordUsageOnce()
@@ -326,7 +334,7 @@ class GrokRelayService {
       logger.error('Grok stream error:', error.message)
       req.removeListener('close', handleClientDisconnect)
       res.removeListener('close', handleClientDisconnect)
-      if (!res.destroyed) {
+      if (isStreamWritable(res)) {
         res.end()
       }
       // 流中断时也要把已经捕获到的 usage 记下来 —— 客户端在收尾前断开或上游报错，

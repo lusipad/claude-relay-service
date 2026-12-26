@@ -1,6 +1,7 @@
 const axios = require('axios')
 const ProxyHelper = require('../../utils/proxyHelper')
 const logger = require('../../utils/logger')
+const { SSELineSplitter } = require('../../utils/sseParser')
 const config = require('../../../config/config')
 const apiKeyService = require('../apiKeyService')
 
@@ -11,6 +12,26 @@ const DEFAULT_MODEL = 'models/gemini-2.0-flash-exp'
 // 创建代理 agent（使用统一的代理工具）
 function createProxyAgent(proxyConfig) {
   return ProxyHelper.createProxyAgent(proxyConfig)
+}
+
+// 为 axios 请求挂载上游 Agent：有代理时使用缓存的代理 Agent，否则使用共享的 Keep-Alive 直连 Agent，
+// 避免每个请求重新建立 TCP/TLS 连接
+function applyUpstreamAgents(axiosConfig, proxy, label) {
+  const proxyAgent = createProxyAgent(proxy)
+  if (proxyAgent) {
+    axiosConfig.httpAgent = proxyAgent
+    axiosConfig.httpsAgent = proxyAgent
+    axiosConfig.proxy = false
+    logger.info(
+      `🌐 Using proxy for Gemini ${label} request: ${ProxyHelper.getProxyDescription(proxy)}`
+    )
+  } else {
+    if (typeof ProxyHelper.getAxiosAgentConfig === 'function') {
+      Object.assign(axiosConfig, ProxyHelper.getAxiosAgentConfig(null))
+    }
+    logger.debug(`🌐 No proxy configured for Gemini ${label} request`)
+  }
+  return axiosConfig
 }
 
 // 转换 OpenAI 消息格式到 Gemini 格式
@@ -113,7 +134,8 @@ async function* handleStreamResponse(
   accountId = null,
   requestMeta = null
 ) {
-  let buffer = ''
+  // 增量行切分：只扫描新 chunk，未完成的行单独暂存；StringDecoder 保证多字节 UTF-8 不被截断
+  const lineSplitter = new SSELineSplitter()
   let totalUsage = {
     promptTokenCount: 0,
     candidatesTokenCount: 0,
@@ -122,11 +144,8 @@ async function* handleStreamResponse(
 
   try {
     for await (const chunk of response.data) {
-      buffer += chunk.toString()
-
       // 处理 SSE 格式的数据
-      const lines = buffer.split('\n')
-      buffer = lines.pop() || '' // 保留最后一个不完整的行
+      const lines = lineSplitter.push(chunk)
 
       for (const line of lines) {
         if (!line.trim()) {
@@ -189,6 +208,7 @@ async function* handleStreamResponse(
     }
 
     // 处理剩余的 buffer
+    const buffer = lineSplitter.flush()
     if (buffer.trim()) {
       try {
         let jsonData = buffer.trim()
@@ -286,16 +306,8 @@ async function sendGeminiRequest({
     timeout: config.requestTimeout || 600000
   }
 
-  // 添加代理配置
-  const proxyAgent = createProxyAgent(proxy)
-  if (proxyAgent) {
-    // 只设置 httpsAgent，因为目标 URL 是 HTTPS (cloudcode.googleapis.com)
-    axiosConfig.httpsAgent = proxyAgent
-    axiosConfig.proxy = false
-    logger.info(`🌐 Using proxy for Gemini API request: ${ProxyHelper.getProxyDescription(proxy)}`)
-  } else {
-    logger.debug('🌐 No proxy configured for Gemini API request')
-  }
+  // 添加代理配置（代理与直连均复用连接池中的 Keep-Alive Agent）
+  applyUpstreamAgents(axiosConfig, proxy, 'API')
 
   // 添加 AbortController 信号支持
   if (signal) {
@@ -400,17 +412,7 @@ async function getAvailableModels(accessToken, proxy, projectId, location = 'us-
     timeout: config.requestTimeout || 600000
   }
 
-  const proxyAgent = createProxyAgent(proxy)
-  if (proxyAgent) {
-    // 只设置 httpsAgent，因为目标 URL 是 HTTPS (cloudcode.googleapis.com)
-    axiosConfig.httpsAgent = proxyAgent
-    axiosConfig.proxy = false
-    logger.info(
-      `🌐 Using proxy for Gemini models request: ${ProxyHelper.getProxyDescription(proxy)}`
-    )
-  } else {
-    logger.debug('🌐 No proxy configured for Gemini models request')
-  }
+  applyUpstreamAgents(axiosConfig, proxy, 'models')
 
   try {
     const response = await axios(axiosConfig)
@@ -503,17 +505,7 @@ async function countTokens({
   }
 
   // 添加代理配置
-  const proxyAgent = createProxyAgent(proxy)
-  if (proxyAgent) {
-    // 只设置 httpsAgent，因为目标 URL 是 HTTPS (cloudcode.googleapis.com)
-    axiosConfig.httpsAgent = proxyAgent
-    axiosConfig.proxy = false
-    logger.info(
-      `🌐 Using proxy for Gemini countTokens request: ${ProxyHelper.getProxyDescription(proxy)}`
-    )
-  } else {
-    logger.debug('🌐 No proxy configured for Gemini countTokens request')
-  }
+  applyUpstreamAgents(axiosConfig, proxy, 'countTokens')
 
   try {
     logger.debug(`Sending countTokens request to: ${apiUrl}`)
