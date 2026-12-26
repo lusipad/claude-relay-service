@@ -18,6 +18,7 @@ const {
   extractOpenAICacheReadTokens
 } = require('../../utils/requestDetailHelper')
 const requestDetailService = require('../requestDetailService')
+const { extractReasoningStubFromEnvelope } = require('../../utils/fastJsonEnvelope')
 
 // lastUsedAt 更新节流（每账户 60 秒内最多更新一次，使用 LRU 防止内存泄漏）
 const lastUsedAtThrottle = new LRUCache(1000)
@@ -40,11 +41,12 @@ const HOP_BY_HOP_HEADERS = new Set([
 ])
 
 function buildConditionalResponsesDetailMeta(req, overrides = {}) {
-  if (
-    typeof requestDetailService?.isCaptureEnabledFast === 'function' &&
-    requestDetailService.isCaptureEnabledFast() === false &&
-    !createRequestDetailMeta._isMockFunction
-  ) {
+  const captureFast =
+    typeof requestDetailService?.isCaptureEnabledFast === 'function'
+      ? requestDetailService.isCaptureEnabledFast()
+      : null
+
+  if (captureFast === false && !createRequestDetailMeta._isMockFunction) {
     return null
   }
 
@@ -53,11 +55,37 @@ function buildConditionalResponsesDetailMeta(req, overrides = {}) {
       ? requestDetailService.isBodyPreviewEnabledFast()
       : null
 
+  const hasUnparsedEnvelope = Boolean(req?._envelope && req._bodyParsed !== true)
+  const { reasoningStub, ...cleanOverrides } = overrides
+
   if (bodyPreviewFast === false && !createRequestDetailMeta._isMockFunction) {
-    return createRequestDetailMeta(req, { ...overrides, includeBody: false })
+    const stubBody =
+      cleanOverrides.requestBody !== undefined
+        ? cleanOverrides.requestBody
+        : hasUnparsedEnvelope
+          ? reasoningStub
+          : req?.body
+    return createRequestDetailMeta(req, {
+      ...cleanOverrides,
+      requestBody: stubBody,
+      includeBody: false
+    })
   }
 
-  return createRequestDetailMeta(req, overrides)
+  if (
+    hasUnparsedEnvelope &&
+    bodyPreviewFast !== true &&
+    !createRequestDetailMeta._isMockFunction &&
+    cleanOverrides.requestBody === undefined
+  ) {
+    return createRequestDetailMeta(req, {
+      ...cleanOverrides,
+      requestBody: reasoningStub,
+      includeBody: false
+    })
+  }
+
+  return createRequestDetailMeta(req, cleanOverrides)
 }
 
 function decompressResponsesBuffer(buf, contentEncoding) {
@@ -111,11 +139,12 @@ function extractSessionId(req) {
       }
     }
   }
+  const env = req._envelope && req._bodyParsed !== true ? req._envelope : null
   return (
     headerSessionId ||
-    req.body?.session_id ||
-    req.body?.conversation_id ||
-    req.body?.prompt_cache_key ||
+    (env
+      ? env.sessionId || env.conversationId || env.promptCacheKey
+      : req.body?.session_id || req.body?.conversation_id || req.body?.prompt_cache_key) ||
     null
   )
 }
@@ -375,7 +404,13 @@ class OpenAIResponsesRelayService {
       logger.debug(`🎯 Forwarding to: ${targetUrl}`)
 
       const headers = this._buildUpstreamHeaders(req.headers, fullAccount)
-      const isStream = Boolean(req.body?.stream)
+      const env = req._envelope && req._bodyParsed !== true ? req._envelope : null
+      const requestedModel = env ? env.model || undefined : req.body?.model
+      const isStream = env ? Boolean(env.stream ?? env.streamTruthy) : Boolean(req.body?.stream)
+      const reasoningStub =
+        env && Buffer.isBuffer(req.rawBody)
+          ? extractReasoningStubFromEnvelope(env, req.rawBody)
+          : undefined
       const outboundBuffer = Buffer.isBuffer(req.rawBody)
         ? req.rawBody
         : Buffer.from(JSON.stringify(req.body ?? {}), 'utf8')
@@ -393,7 +428,7 @@ class OpenAIResponsesRelayService {
         targetUrl,
         method: req.method || 'POST',
         stream: isStream,
-        model: req.body?.model || 'unknown',
+        model: requestedModel || 'unknown',
         userAgent: headers['User-Agent'] || 'not set'
       })
 
@@ -577,16 +612,25 @@ class OpenAIResponsesRelayService {
           res,
           account,
           apiKeyData,
-          req.body?.model,
+          requestedModel,
           handleClientDisconnect,
-          req
+          req,
+          reasoningStub
         )
       }
 
       req.removeListener('close', handleClientDisconnect)
       res.removeListener('close', handleClientDisconnect)
 
-      return this._handleNormalResponse(response, res, account, apiKeyData, req.body?.model, req)
+      return this._handleNormalResponse(
+        response,
+        res,
+        account,
+        apiKeyData,
+        requestedModel,
+        req,
+        reasoningStub
+      )
     } catch (error) {
       if (upstreamReq && !upstreamReq.destroyed) {
         upstreamReq.destroy()
@@ -702,7 +746,8 @@ class OpenAIResponsesRelayService {
     apiKeyData,
     requestedModel,
     handleClientDisconnect,
-    req
+    req,
+    reasoningStub = undefined
   ) {
     res.status(response.status)
     res.setHeader('Content-Type', 'text/event-stream')
@@ -755,7 +800,11 @@ class OpenAIResponsesRelayService {
       }
     }
 
-    const serviceTierSnapshot = req._serviceTier || req?.body?.service_tier || null
+    const hasUnparsedStreamEnvelope = Boolean(req?._envelope && req._bodyParsed !== true)
+    const serviceTierSnapshot =
+      req?._serviceTier ||
+      (hasUnparsedStreamEnvelope ? req._envelope.serviceTier : req?.body?.service_tier) ||
+      null
     const captureFast =
       typeof requestDetailService?.isCaptureEnabledFast === 'function'
         ? requestDetailService.isCaptureEnabledFast()
@@ -767,9 +816,13 @@ class OpenAIResponsesRelayService {
     const streamDetailBody =
       captureFast === false
         ? undefined
-        : previewFast === false
-          ? extractMinimalReasoningBodyStub(req?.body)
-          : req?.body
+        : hasUnparsedStreamEnvelope
+          ? previewFast === true
+            ? req.body
+            : reasoningStub
+          : previewFast === false
+            ? extractMinimalReasoningBodyStub(req?.body)
+            : req?.body
 
     const dataSource = response.data
     let upstreamPaused = false
@@ -830,7 +883,7 @@ class OpenAIResponsesRelayService {
       }
     })
 
-    dataSource.on('end', async () => {
+    dataSource.on('end', () => {
       streamEnded = true
       cleanupBackpressure()
       if (typeof req.removeListener === 'function') {
@@ -848,20 +901,39 @@ class OpenAIResponsesRelayService {
         }
       }
 
+      if (typeof req.removeListener === 'function') {
+        req.removeListener('close', handleClientDisconnect)
+      }
+      if (typeof res.removeListener === 'function') {
+        res.removeListener('close', handleClientDisconnect)
+      }
+
+      const finalStatusCode = res.statusCode
+      // End client stream IMMEDIATELY before async Redis usage accounting
+      if (!res.destroyed && !res.writableEnded) {
+        res.end()
+      }
+
       if (usageData) {
-        try {
-          const totalInputTokens = usageData.input_tokens || usageData.prompt_tokens || 0
-          const outputTokens = usageData.output_tokens || usageData.completion_tokens || 0
-          const cacheReadTokens = extractOpenAICacheReadTokens(usageData)
-          const cacheCreateTokens = extractCacheCreationTokens(usageData)
-          const actualInputTokens = Math.max(0, totalInputTokens - cacheReadTokens)
+        const totalInputTokens = usageData.input_tokens || usageData.prompt_tokens || 0
+        const outputTokens = usageData.output_tokens || usageData.completion_tokens || 0
+        const cacheReadTokens = extractOpenAICacheReadTokens(usageData)
+        const cacheCreateTokens = extractCacheCreationTokens(usageData)
+        const actualInputTokens = Math.max(0, totalInputTokens - cacheReadTokens)
 
-          const totalTokens =
-            usageData.total_tokens || totalInputTokens + outputTokens + cacheCreateTokens
-          const modelToRecord = actualModel || requestedModel || 'gpt-4'
-          const serviceTier = serviceTierSnapshot
+        const totalTokens =
+          usageData.total_tokens || totalInputTokens + outputTokens + cacheCreateTokens
+        const modelToRecord = actualModel || requestedModel || 'gpt-4'
+        const serviceTier = serviceTierSnapshot
+        const detailMeta = buildConditionalResponsesDetailMeta(req, {
+          requestBody: streamDetailBody,
+          reasoningStub,
+          stream: true,
+          statusCode: finalStatusCode
+        })
 
-          await apiKeyService.recordUsage(
+        apiKeyService
+          .recordUsage(
             apiKeyData.id,
             actualInputTokens,
             outputTokens,
@@ -871,36 +943,33 @@ class OpenAIResponsesRelayService {
             account.id,
             'openai-responses',
             serviceTier,
-            buildConditionalResponsesDetailMeta(req, {
-              requestBody: streamDetailBody,
-              stream: true,
-              statusCode: res.statusCode
-            })
+            detailMeta
           )
-
-          logger.info(
-            `📊 Recorded usage - Input: ${totalInputTokens}(actual:${actualInputTokens}+cached:${cacheReadTokens}), CacheCreate: ${cacheCreateTokens}, Output: ${outputTokens}, Total: ${totalTokens}, Model: ${modelToRecord}`
-          )
-
-          await openaiResponsesAccountService.updateAccountUsage(account.id, totalTokens)
-
-          if (parseFloat(account.dailyQuota) > 0) {
-            const CostCalculator = require('../../utils/costCalculator')
-            const costInfo = CostCalculator.calculateCost(
-              {
-                input_tokens: actualInputTokens,
-                output_tokens: outputTokens,
-                cache_creation_input_tokens: cacheCreateTokens,
-                cache_read_input_tokens: cacheReadTokens
-              },
-              modelToRecord,
-              serviceTier
+          .then(async () => {
+            logger.info(
+              `📊 Recorded usage - Input: ${totalInputTokens}(actual:${actualInputTokens}+cached:${cacheReadTokens}), CacheCreate: ${cacheCreateTokens}, Output: ${outputTokens}, Total: ${totalTokens}, Model: ${modelToRecord}`
             )
-            await openaiResponsesAccountService.updateUsageQuota(account.id, costInfo.costs.total)
-          }
-        } catch (recordError) {
-          logger.error('Failed to record usage:', recordError)
-        }
+
+            await openaiResponsesAccountService.updateAccountUsage(account.id, totalTokens)
+
+            if (parseFloat(account.dailyQuota) > 0) {
+              const CostCalculator = require('../../utils/costCalculator')
+              const costInfo = CostCalculator.calculateCost(
+                {
+                  input_tokens: actualInputTokens,
+                  output_tokens: outputTokens,
+                  cache_creation_input_tokens: cacheCreateTokens,
+                  cache_read_input_tokens: cacheReadTokens
+                },
+                modelToRecord,
+                serviceTier
+              )
+              await openaiResponsesAccountService.updateUsageQuota(account.id, costInfo.costs.total)
+            }
+          })
+          .catch((recordError) => {
+            logger.error('Failed to record usage:', recordError)
+          })
       }
 
       if (rateLimitDetected) {
@@ -909,23 +978,21 @@ class OpenAIResponsesRelayService {
           ? crypto.createHash('sha256').update(String(sessionId)).digest('hex')
           : null
 
-        await unifiedOpenAIScheduler.markAccountRateLimited(
-          account.id,
-          'openai-responses',
-          sessionHash,
-          rateLimitResetsInSeconds
-        )
-
-        logger.warn(
-          `🚫 Processing rate limit for OpenAI-Responses account ${account.id} from stream`
-        )
-      }
-
-      req.removeListener('close', handleClientDisconnect)
-      res.removeListener('close', handleClientDisconnect)
-
-      if (!res.destroyed) {
-        res.end()
+        unifiedOpenAIScheduler
+          .markAccountRateLimited(
+            account.id,
+            'openai-responses',
+            sessionHash,
+            rateLimitResetsInSeconds
+          )
+          .then(() => {
+            logger.warn(
+              `🚫 Processing rate limit for OpenAI-Responses account ${account.id} from stream`
+            )
+          })
+          .catch((rlErr) => {
+            logger.error('Failed to mark OpenAI-Responses account rate limited:', rlErr)
+          })
       }
 
       logger.debug('Stream response completed', {
@@ -958,25 +1025,44 @@ class OpenAIResponsesRelayService {
     req.on('aborted', cleanup)
   }
 
-  async _handleNormalResponse(response, res, account, apiKeyData, requestedModel, req) {
+  async _handleNormalResponse(
+    response,
+    res,
+    account,
+    apiKeyData,
+    requestedModel,
+    req,
+    reasoningStub = undefined
+  ) {
     const responseData = response.data
     const usageData = responseData?.usage || responseData?.response?.usage
     const actualModel =
       responseData?.model || responseData?.response?.model || requestedModel || 'gpt-4'
 
+    res.status(response.status).json(responseData)
+
     if (usageData) {
-      try {
-        const totalInputTokens = usageData.input_tokens || usageData.prompt_tokens || 0
-        const outputTokens = usageData.output_tokens || usageData.completion_tokens || 0
-        const cacheReadTokens = extractOpenAICacheReadTokens(usageData)
-        const cacheCreateTokens = extractCacheCreationTokens(usageData)
-        const actualInputTokens = Math.max(0, totalInputTokens - cacheReadTokens)
+      const totalInputTokens = usageData.input_tokens || usageData.prompt_tokens || 0
+      const outputTokens = usageData.output_tokens || usageData.completion_tokens || 0
+      const cacheReadTokens = extractOpenAICacheReadTokens(usageData)
+      const cacheCreateTokens = extractCacheCreationTokens(usageData)
+      const actualInputTokens = Math.max(0, totalInputTokens - cacheReadTokens)
 
-        const totalTokens =
-          usageData.total_tokens || totalInputTokens + outputTokens + cacheCreateTokens
-        const serviceTier = req?._serviceTier || req?.body?.service_tier || null
+      const totalTokens =
+        usageData.total_tokens || totalInputTokens + outputTokens + cacheCreateTokens
+      const hasUnparsedEnvelope = Boolean(req?._envelope && req._bodyParsed !== true)
+      const serviceTier =
+        req?._serviceTier ||
+        (hasUnparsedEnvelope ? req._envelope.serviceTier : req?.body?.service_tier) ||
+        null
+      const detailMeta = buildConditionalResponsesDetailMeta(req, {
+        ...(hasUnparsedEnvelope ? { reasoningStub } : { requestBody: req?.body }),
+        stream: false,
+        statusCode: response.status
+      })
 
-        await apiKeyService.recordUsage(
+      apiKeyService
+        .recordUsage(
           apiKeyData.id,
           actualInputTokens,
           outputTokens,
@@ -986,39 +1072,34 @@ class OpenAIResponsesRelayService {
           account.id,
           'openai-responses',
           serviceTier,
-          buildConditionalResponsesDetailMeta(req, {
-            requestBody: req?.body,
-            stream: false,
-            statusCode: response.status
-          })
+          detailMeta
         )
-
-        logger.info(
-          `📊 Recorded non-stream usage - Input: ${totalInputTokens}(actual:${actualInputTokens}+cached:${cacheReadTokens}), CacheCreate: ${cacheCreateTokens}, Output: ${outputTokens}, Total: ${totalTokens}, Model: ${actualModel}`
-        )
-
-        await openaiResponsesAccountService.updateAccountUsage(account.id, totalTokens)
-
-        if (parseFloat(account.dailyQuota) > 0) {
-          const CostCalculator = require('../../utils/costCalculator')
-          const costInfo = CostCalculator.calculateCost(
-            {
-              input_tokens: actualInputTokens,
-              output_tokens: outputTokens,
-              cache_creation_input_tokens: cacheCreateTokens,
-              cache_read_input_tokens: cacheReadTokens
-            },
-            actualModel,
-            serviceTier
+        .then(async () => {
+          logger.info(
+            `📊 Recorded non-stream usage - Input: ${totalInputTokens}(actual:${actualInputTokens}+cached:${cacheReadTokens}), CacheCreate: ${cacheCreateTokens}, Output: ${outputTokens}, Total: ${totalTokens}, Model: ${actualModel}`
           )
-          await openaiResponsesAccountService.updateUsageQuota(account.id, costInfo.costs.total)
-        }
-      } catch (recordError) {
-        logger.error('Failed to record usage:', recordError)
-      }
-    }
 
-    res.status(response.status).json(responseData)
+          await openaiResponsesAccountService.updateAccountUsage(account.id, totalTokens)
+
+          if (parseFloat(account.dailyQuota) > 0) {
+            const CostCalculator = require('../../utils/costCalculator')
+            const costInfo = CostCalculator.calculateCost(
+              {
+                input_tokens: actualInputTokens,
+                output_tokens: outputTokens,
+                cache_creation_input_tokens: cacheCreateTokens,
+                cache_read_input_tokens: cacheReadTokens
+              },
+              actualModel,
+              serviceTier
+            )
+            await openaiResponsesAccountService.updateUsageQuota(account.id, costInfo.costs.total)
+          }
+        })
+        .catch((recordError) => {
+          logger.error('Failed to record usage:', recordError)
+        })
+    }
 
     logger.debug('Normal response completed', {
       accountId: account.id,

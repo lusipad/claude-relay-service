@@ -244,7 +244,29 @@ class ClaudeConsoleRelayService {
     let queueRequestId = null
 
     try {
-      if (userMessageQueueService.isUserMessageRequest(requestBody)) {
+      const clientReq = clientRequest || options.clientRequest || null
+      const envelope = options.envelope || clientReq?._envelope || null
+      const hasUnparsedEnvelope = Boolean(
+        envelope && (!clientReq || clientReq._bodyParsed !== true)
+      )
+      const getBody = () => {
+        if (requestBody && typeof requestBody === 'object') {
+          return requestBody
+        }
+        return clientReq ? clientReq.body : requestBody
+      }
+      const requestedModel = hasUnparsedEnvelope
+        ? envelope.hasModelKey
+          ? envelope.model
+          : undefined
+        : getBody()?.model
+
+      const isQueueEnabled =
+        typeof userMessageQueueService.isEnabled === 'function'
+          ? await userMessageQueueService.isEnabled()
+          : true
+
+      if (isQueueEnabled && userMessageQueueService.isUserMessageRequest(getBody())) {
         if (!accountId || accountId === '') {
           logger.error('❌ accountId missing for queue lock in console relayRequest')
           throw new Error('accountId missing for queue lock')
@@ -334,7 +356,8 @@ class ClaudeConsoleRelayService {
         )
       }
 
-      let mappedModel = requestBody?.model
+      let mappedModel = requestedModel
+      let modelRemapped = false
       if (
         account.supportedModels &&
         typeof account.supportedModels === 'object' &&
@@ -342,24 +365,27 @@ class ClaudeConsoleRelayService {
       ) {
         const newModel = claudeConsoleAccountService.getMappedModel(
           account.supportedModels,
-          requestBody?.model
+          requestedModel
         )
-        if (newModel && newModel !== requestBody?.model) {
-          logger.info(`🔄 Mapping model from ${requestBody?.model} to ${newModel}`)
+        if (newModel && newModel !== requestedModel) {
+          logger.info(`🔄 Mapping model from ${requestedModel} to ${newModel}`)
           mappedModel = newModel
+          modelRemapped = true
         }
       }
 
-      const outboundRequestBody = this._prepareConsoleRequestBody(requestBody, mappedModel)
       const rawBodyCandidate = Buffer.isBuffer(options.rawBody)
         ? options.rawBody
         : Buffer.isBuffer(clientRequest?.rawBody)
           ? clientRequest.rawBody
           : null
       const bodyBuffer =
-        outboundRequestBody === requestBody && rawBodyCandidate
+        !modelRemapped && rawBodyCandidate
           ? rawBodyCandidate
-          : Buffer.from(JSON.stringify(outboundRequestBody ?? {}), 'utf8')
+          : Buffer.from(
+              JSON.stringify(this._prepareConsoleRequestBody(getBody(), mappedModel) ?? {}),
+              'utf8'
+            )
 
       const proxyAgent = claudeConsoleAccountService._createProxyAgent(account.proxy)
 
@@ -666,7 +692,29 @@ class ClaudeConsoleRelayService {
     let queueRequestId = null
 
     try {
-      if (userMessageQueueService.isUserMessageRequest(requestBody)) {
+      const clientReq = options.clientRequest || null
+      const envelope = options.envelope || clientReq?._envelope || null
+      const hasUnparsedEnvelope = Boolean(
+        envelope && (!clientReq || clientReq._bodyParsed !== true)
+      )
+      const getBody = () => {
+        if (requestBody && typeof requestBody === 'object') {
+          return requestBody
+        }
+        return clientReq ? clientReq.body : requestBody
+      }
+      const requestedModel = hasUnparsedEnvelope
+        ? envelope.hasModelKey
+          ? envelope.model
+          : undefined
+        : getBody()?.model
+
+      const isQueueEnabled =
+        typeof userMessageQueueService.isEnabled === 'function'
+          ? await userMessageQueueService.isEnabled()
+          : true
+
+      if (isQueueEnabled && userMessageQueueService.isUserMessageRequest(getBody())) {
         if (!accountId || accountId === '') {
           logger.error(
             '❌ accountId missing for queue lock in console relayStreamRequestWithUsageCapture'
@@ -777,7 +825,8 @@ class ClaudeConsoleRelayService {
         }
       }
 
-      let mappedModel = requestBody?.model
+      let mappedModel = requestedModel
+      let modelRemapped = false
       if (
         account.supportedModels &&
         typeof account.supportedModels === 'object' &&
@@ -785,18 +834,25 @@ class ClaudeConsoleRelayService {
       ) {
         const newModel = claudeConsoleAccountService.getMappedModel(
           account.supportedModels,
-          requestBody?.model
+          requestedModel
         )
-        if (newModel && newModel !== requestBody?.model) {
-          logger.info(`🔄 [Stream] Mapping model from ${requestBody?.model} to ${newModel}`)
+        if (newModel && newModel !== requestedModel) {
+          logger.info(`🔄 [Stream] Mapping model from ${requestedModel} to ${newModel}`)
           mappedModel = newModel
+          modelRemapped = true
         }
       }
 
-      const outboundRequestBody = this._prepareConsoleRequestBody(requestBody, mappedModel)
+      const hasRawStreamBody =
+        Buffer.isBuffer(options.rawBody) || Buffer.isBuffer(clientReq?.rawBody)
+      const outboundRequestBody =
+        !modelRemapped && hasRawStreamBody
+          ? null
+          : this._prepareConsoleRequestBody(getBody(), mappedModel)
       const streamRequestOptions = {
         ...options,
-        bodyModified: outboundRequestBody !== requestBody
+        bodyModified: modelRemapped,
+        requestedModel: mappedModel
       }
 
       const proxyAgent = claudeConsoleAccountService._createProxyAgent(account.proxy)
@@ -829,7 +885,7 @@ class ClaudeConsoleRelayService {
         }
       )
 
-      await this._updateLastUsedTime(accountId)
+      this._updateLastUsedTime(accountId).catch(() => {})
     } catch (error) {
       if (error.message === 'Client disconnected') {
         logger.info(
@@ -895,7 +951,8 @@ class ClaudeConsoleRelayService {
       let upstreamReq = null
       let activeDataSource = null
       let activeCleanupBackpressure = null
-      const defaultModel = body?.model || account?.defaultModel || null
+      const defaultModel =
+        requestOptions.requestedModel || body?.model || account?.defaultModel || null
 
       const cleanUrl = account.apiUrl.replace(/\/$/, '')
       const apiEndpoint = cleanUrl.endsWith('/v1/messages') ? cleanUrl : `${cleanUrl}/v1/messages`
@@ -1190,20 +1247,6 @@ class ClaudeConsoleRelayService {
                       data.usage.cache_creation.ephemeral_1h_input_tokens || 0
                   }
                 }
-
-                if (
-                  collectedUsageData.input_tokens !== undefined &&
-                  collectedUsageData.output_tokens !== undefined &&
-                  !finalUsageReported
-                ) {
-                  if (!collectedUsageData.model) {
-                    collectedUsageData.model = defaultModel
-                  }
-                  if (usageCallback && typeof usageCallback === 'function') {
-                    usageCallback({ ...collectedUsageData, accountId })
-                  }
-                  finalUsageReported = true
-                }
               }
             } catch {
               // ignore non-JSON SSE lines
@@ -1327,6 +1370,18 @@ class ClaudeConsoleRelayService {
                 parseConsoleSseLine(buffer)
               }
 
+              // Finish client response stream IMMEDIATELY before post-stream Redis usage accounting
+              if (isStreamWritable(responseStream)) {
+                if (responseStream.socket && !responseStream.socket.destroyed) {
+                  responseStream.socket.setNoDelay(true)
+                }
+                responseStream.end()
+              } else {
+                logger.warn(
+                  `⚠️ [Console] Client disconnected before stream end | account: ${account?.name || accountId}`
+                )
+              }
+
               if (!finalUsageReported) {
                 if (
                   collectedUsageData.input_tokens !== undefined ||
@@ -1352,19 +1407,7 @@ class ClaudeConsoleRelayService {
                 }
               }
 
-              if (isStreamWritable(responseStream)) {
-                if (responseStream.socket && !responseStream.socket.destroyed) {
-                  responseStream.socket.setNoDelay(true)
-                }
-                responseStream.end(() => {
-                  resolve()
-                })
-              } else {
-                logger.warn(
-                  `⚠️ [Console] Client disconnected before stream end | account: ${account?.name || accountId}`
-                )
-                resolve()
-              }
+              resolve()
             } catch (error) {
               logger.error('❌ Error processing stream end:', error)
               reject(error)

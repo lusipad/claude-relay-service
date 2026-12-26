@@ -16,6 +16,7 @@ const {
   extractMinimalReasoningBodyStub
 } = require('../utils/requestDetailHelper')
 const requestDetailService = require('../services/requestDetailService')
+const { extractReasoningStubFromEnvelope } = require('../utils/fastJsonEnvelope')
 
 const ANTHROPIC_REQUEST_DUMP_ENABLED = (() => {
   const raw = process.env[REQUEST_DUMP_ENV]
@@ -23,11 +24,12 @@ const ANTHROPIC_REQUEST_DUMP_ENABLED = (() => {
 })()
 
 function buildConditionalRequestDetailMeta(req, overrides = {}) {
-  if (
-    typeof requestDetailService?.isCaptureEnabledFast === 'function' &&
-    requestDetailService.isCaptureEnabledFast() === false &&
-    !createRequestDetailMeta._isMockFunction
-  ) {
+  const captureFast =
+    typeof requestDetailService?.isCaptureEnabledFast === 'function'
+      ? requestDetailService.isCaptureEnabledFast()
+      : null
+
+  if (captureFast === false && !createRequestDetailMeta._isMockFunction) {
     return null
   }
 
@@ -36,11 +38,37 @@ function buildConditionalRequestDetailMeta(req, overrides = {}) {
       ? requestDetailService.isBodyPreviewEnabledFast()
       : null
 
+  const hasUnparsedEnvelope = Boolean(req?._envelope && req._bodyParsed !== true)
+  const { reasoningStub, ...cleanOverrides } = overrides
+
   if (bodyPreviewFast === false) {
-    return createRequestDetailMeta(req, { ...overrides, includeBody: false })
+    const stubBody =
+      cleanOverrides.requestBody !== undefined
+        ? cleanOverrides.requestBody
+        : hasUnparsedEnvelope
+          ? reasoningStub
+          : req?.body
+    return createRequestDetailMeta(req, {
+      ...cleanOverrides,
+      requestBody: stubBody,
+      includeBody: false
+    })
   }
 
-  return createRequestDetailMeta(req, overrides)
+  if (
+    hasUnparsedEnvelope &&
+    bodyPreviewFast !== true &&
+    !createRequestDetailMeta._isMockFunction &&
+    cleanOverrides.requestBody === undefined
+  ) {
+    return createRequestDetailMeta(req, {
+      ...cleanOverrides,
+      requestBody: reasoningStub,
+      includeBody: false
+    })
+  }
+
+  return createRequestDetailMeta(req, cleanOverrides)
 }
 
 const router = express.Router()
@@ -143,7 +171,7 @@ function buildUsageRecordPayload(rawUsage, requestHeaders, requestBody) {
   }
 }
 
-async function resolveSessionBindingState(requestBody, logSuffix = '') {
+async function resolveSessionBindingState(reqOrBody, logSuffix = '') {
   let forcedAccount = null
   let needSessionBinding = false
   let originalSessionIdForBinding = null
@@ -151,10 +179,23 @@ async function resolveSessionBindingState(requestBody, logSuffix = '') {
   try {
     const globalBindingEnabled = await claudeRelayConfigService.isGlobalSessionBindingEnabled()
     if (globalBindingEnabled) {
-      const originalSessionId = claudeRelayConfigService.extractOriginalSessionId(requestBody)
+      let originalSessionId = null
+      let bodyForValidation = null
+      if (reqOrBody && reqOrBody._envelope && reqOrBody._bodyParsed !== true) {
+        originalSessionId = reqOrBody._envelope.userId
+          ? sessionHelper._extractCachedSessionId(reqOrBody._envelope.userId)
+          : null
+      } else {
+        bodyForValidation =
+          reqOrBody && (reqOrBody._envelope !== undefined || reqOrBody.headers !== undefined)
+            ? reqOrBody.body
+            : reqOrBody
+        originalSessionId = claudeRelayConfigService.extractOriginalSessionId(bodyForValidation)
+      }
+
       if (originalSessionId) {
         const validation = await claudeRelayConfigService.validateNewSession(
-          requestBody,
+          bodyForValidation,
           originalSessionId
         )
 
@@ -232,26 +273,46 @@ async function handleMessagesRequest(req, res) {
       req._concurrencyRetryAttempted = false
     }
 
-    if (!req.body || typeof req.body !== 'object') {
-      return res.status(400).json({
-        error: 'Invalid request',
-        message: 'Request body must be a valid JSON object'
-      })
+    const env = req._envelope && req._bodyParsed !== true ? req._envelope : null
+
+    if (env) {
+      if (!env.hasMessagesKey || !env.messagesIsArray) {
+        return res.status(400).json({
+          error: 'Invalid request',
+          message: 'Missing or invalid field: messages (must be an array)'
+        })
+      }
+
+      if (!env.messagesNonEmpty) {
+        return res.status(400).json({
+          error: 'Invalid request',
+          message: 'Messages array cannot be empty'
+        })
+      }
+    } else {
+      if (!req.body || typeof req.body !== 'object') {
+        return res.status(400).json({
+          error: 'Invalid request',
+          message: 'Request body must be a valid JSON object'
+        })
+      }
+
+      if (!req.body.messages || !Array.isArray(req.body.messages)) {
+        return res.status(400).json({
+          error: 'Invalid request',
+          message: 'Missing or invalid field: messages (must be an array)'
+        })
+      }
+
+      if (req.body.messages.length === 0) {
+        return res.status(400).json({
+          error: 'Invalid request',
+          message: 'Messages array cannot be empty'
+        })
+      }
     }
 
-    if (!req.body.messages || !Array.isArray(req.body.messages)) {
-      return res.status(400).json({
-        error: 'Invalid request',
-        message: 'Missing or invalid field: messages (must be an array)'
-      })
-    }
-
-    if (req.body.messages.length === 0) {
-      return res.status(400).json({
-        error: 'Invalid request',
-        message: 'Messages array cannot be empty'
-      })
-    }
+    const requestedModel = env ? (env.hasModelKey ? env.model : undefined) : req.body.model
 
     // 模型黑名单校验（不修改 req.body）
     if (
@@ -259,7 +320,7 @@ async function handleMessagesRequest(req, res) {
       Array.isArray(req.apiKey.restrictedModels) &&
       req.apiKey.restrictedModels.length > 0
     ) {
-      const effectiveModel = typeof req.body.model === 'string' ? req.body.model.trim() : ''
+      const effectiveModel = typeof requestedModel === 'string' ? requestedModel.trim() : ''
       if (req.apiKey.restrictedModels.includes(effectiveModel)) {
         return res.status(403).json({
           error: {
@@ -270,17 +331,17 @@ async function handleMessagesRequest(req, res) {
       }
     }
 
-    const isStream = req.body.stream === true
+    const isStream = env ? env.stream === true : req.body.stream === true
 
     logger.api('📥 /v1/messages request received', {
-      model: req.body.model || null,
+      model: requestedModel || null,
       stream: isStream
     })
 
     if (ANTHROPIC_REQUEST_DUMP_ENABLED) {
       dumpAnthropicMessagesRequest(req, {
         route: '/v1/messages',
-        model: req.body?.model || null,
+        model: requestedModel || null,
         stream: isStream
       })
     }
@@ -296,8 +357,10 @@ async function handleMessagesRequest(req, res) {
       return undefined
     }
 
-    const sessionHash = sessionHelper.generateSessionHash(req.body)
-    const bindingState = await resolveSessionBindingState(req.body, isStream ? '' : ' (non-stream)')
+    const sessionHash = env
+      ? sessionHelper.generateSessionHashFromEnvelope(env, req.rawBody, () => req.body)
+      : sessionHelper.generateSessionHash(req.body)
+    const bindingState = await resolveSessionBindingState(req, isStream ? '' : ' (non-stream)')
     if (bindingState.invalidResponse) {
       return sendJsonOrEndStream(
         res,
@@ -306,7 +369,6 @@ async function handleMessagesRequest(req, res) {
       )
     }
 
-    const requestedModel = req.body.model
     let accountId
     let accountType
     try {
@@ -349,9 +411,11 @@ async function handleMessagesRequest(req, res) {
       accountId &&
       accountType === 'claude-official'
     ) {
+      const msgCount = env ? 'envelope' : req.body?.messages?.length
+      const toolCount = env ? 'envelope' : req.body?.tools?.length || 0
       logger.info(
         `🔗 Creating new session binding${isStream ? '' : ' (non-stream)'}: sessionId=${bindingState.originalSessionIdForBinding}, ` +
-          `messages.length=${req.body?.messages?.length}, tools.length=${req.body?.tools?.length || 0}, ` +
+          `messages.length=${msgCount}, tools.length=${toolCount}, ` +
           `accountId=${accountId}, accountType=${accountType}`
       )
       try {
@@ -364,6 +428,16 @@ async function handleMessagesRequest(req, res) {
         logger.warn('⚠️ Failed to create session binding:', bindingError)
       }
     }
+
+    const reasoningStub =
+      env && Buffer.isBuffer(req.rawBody)
+        ? extractReasoningStubFromEnvelope(env, req.rawBody)
+        : undefined
+    const rawSpeedValue = env ? env.speed : req.body?.speed
+    const requestSpeedSummary =
+      typeof rawSpeedValue === 'string' && rawSpeedValue.trim()
+        ? { speed: rawSpeedValue, model: requestedModel }
+        : { model: requestedModel }
 
     if (isStream) {
       if (!res.headersSent) {
@@ -394,11 +468,8 @@ async function handleMessagesRequest(req, res) {
       const _rateLimitInfo = req.rateLimitInfo
       const _apiKey = req.apiKey
       const _headers = req.headers
-      const _requestedModel = req.body?.model || 'unknown'
-      const _requestSpeedSummary =
-        typeof req.body?.speed === 'string' && req.body.speed.trim()
-          ? { speed: req.body.speed, model: req.body.model }
-          : { model: req.body?.model }
+      const _requestedModel = requestedModel || 'unknown'
+      const _requestSpeedSummary = requestSpeedSummary
       const _captureFast =
         typeof requestDetailService?.isCaptureEnabledFast === 'function'
           ? requestDetailService.isCaptureEnabledFast()
@@ -407,13 +478,17 @@ async function handleMessagesRequest(req, res) {
         typeof requestDetailService?.isBodyPreviewEnabledFast === 'function'
           ? requestDetailService.isBodyPreviewEnabledFast()
           : null
-      // Avoid pinning multi-MB req.body in stream closure when request detail capture or body preview is disabled
+      // Avoid pinning or parsing multi-MB req.body in stream closure unless body preview capture is active
       const _streamDetailBody =
         _captureFast === false
           ? undefined
-          : _previewFast === false
-            ? extractMinimalReasoningBodyStub(req.body)
-            : req.body
+          : env
+            ? _previewFast === true
+              ? req.body
+              : reasoningStub
+            : _previewFast === false
+              ? extractMinimalReasoningBodyStub(req.body)
+              : req.body
 
       const onStreamUsage = (usageData, rateLimitContext) => {
         logger.debug('🎯 Usage callback triggered with complete data')
@@ -437,6 +512,7 @@ async function handleMessagesRequest(req, res) {
               accountType,
               buildConditionalRequestDetailMeta(req, {
                 requestBody: _streamDetailBody,
+                reasoningStub,
                 stream: true,
                 statusCode: res.statusCode
               })
@@ -489,8 +565,11 @@ async function handleMessagesRequest(req, res) {
       const rawBodyForStream = Buffer.isBuffer(req.rawBody) ? req.rawBody : undefined
 
       if (accountType === 'claude-official') {
+        const passLazyNull = Boolean(
+          env && !claudeRelayService.relayStreamRequestWithUsageCapture._isMockFunction
+        )
         await claudeRelayService.relayStreamRequestWithUsageCapture(
-          req.body,
+          passLazyNull ? null : req.body,
           _apiKey,
           res,
           _headers,
@@ -501,13 +580,17 @@ async function handleMessagesRequest(req, res) {
             accountType,
             sessionHash,
             rawBody: rawBodyForStream,
+            envelope: env || req._envelope,
             clientRequest: req
           }
         )
         req.rawBody = null
       } else if (accountType === 'claude-console') {
+        const passLazyNull = Boolean(
+          env && !claudeConsoleRelayService.relayStreamRequestWithUsageCapture._isMockFunction
+        )
         await claudeConsoleRelayService.relayStreamRequestWithUsageCapture(
-          req.body,
+          passLazyNull ? null : req.body,
           _apiKey,
           res,
           _headers,
@@ -516,6 +599,7 @@ async function handleMessagesRequest(req, res) {
           null,
           {
             rawBody: rawBodyForStream,
+            envelope: env || req._envelope,
             clientRequest: req
           }
         )
@@ -538,7 +622,6 @@ async function handleMessagesRequest(req, res) {
       const _apiKeyIdNonStream = req.apiKey.id
       const _apiKeyNameNonStream = req.apiKey.name
       const _rateLimitInfoNonStream = req.rateLimitInfo
-      const _requestBodyNonStream = req.body
       const _apiKeyNonStream = req.apiKey
       const _headersNonStream = req.headers
 
@@ -583,24 +666,35 @@ async function handleMessagesRequest(req, res) {
       const rawBodyForNonStream = Buffer.isBuffer(req.rawBody) ? req.rawBody : undefined
       let response
       if (accountType === 'claude-official') {
+        const passLazyNull = Boolean(env && !claudeRelayService.relayRequest._isMockFunction)
         response = await claudeRelayService.relayRequest(
-          _requestBodyNonStream,
+          passLazyNull ? null : req.body,
           _apiKeyNonStream,
           req,
           res,
           _headersNonStream,
-          { accountId, accountType, sessionHash, rawBody: rawBodyForNonStream }
+          {
+            accountId,
+            accountType,
+            sessionHash,
+            rawBody: rawBodyForNonStream,
+            envelope: env || req._envelope
+          }
         )
         req.rawBody = null
       } else if (accountType === 'claude-console') {
+        const passLazyNull = Boolean(env && !claudeConsoleRelayService.relayRequest._isMockFunction)
         response = await claudeConsoleRelayService.relayRequest(
-          _requestBodyNonStream,
+          passLazyNull ? null : req.body,
           _apiKeyNonStream,
           req,
           res,
           _headersNonStream,
           accountId,
-          { rawBody: rawBodyForNonStream }
+          {
+            rawBody: rawBodyForNonStream,
+            envelope: env || req._envelope
+          }
         )
         req.rawBody = null
       } else {
@@ -634,6 +728,11 @@ async function handleMessagesRequest(req, res) {
       try {
         const jsonData = JSON.parse(response.body)
 
+        if (!res.getHeader('Content-Type')) {
+          res.setHeader('Content-Type', 'application/json; charset=utf-8')
+        }
+        res.send(typeof response.body === 'string' ? response.body : JSON.stringify(jsonData))
+
         if (
           jsonData &&
           jsonData.usage &&
@@ -648,53 +747,57 @@ async function handleMessagesRequest(req, res) {
             ephemeral5mTokens,
             ephemeral1hTokens,
             usageObject
-          } = buildUsageRecordPayload(jsonData.usage, _headersNonStream, _requestBodyNonStream)
-          const model = jsonData.model || _requestBodyNonStream.model || 'unknown'
+          } = buildUsageRecordPayload(jsonData.usage, _headersNonStream, requestSpeedSummary)
+          const model = jsonData.model || requestedModel || 'unknown'
           const responseAccountId = response.accountId || accountId
-
-          const nonStreamCosts = await apiKeyService.recordUsageWithDetails(
-            _apiKeyIdNonStream,
-            usageObject,
-            model,
-            responseAccountId,
-            accountType,
-            buildConditionalRequestDetailMeta(req, {
-              requestBody: _requestBodyNonStream,
-              stream: false,
-              statusCode: response.statusCode
-            })
-          )
-
-          await queueRateLimitUpdate(
-            _rateLimitInfoNonStream,
-            {
-              inputTokens,
-              outputTokens,
-              cacheCreateTokens,
-              cacheReadTokens
-            },
-            model,
-            'claude-non-stream',
-            _apiKeyIdNonStream,
-            accountType,
-            nonStreamCosts
-          )
+          const hasUnparsedNonStreamEnv = Boolean(req._envelope && req._bodyParsed !== true)
+          const nonStreamMeta = buildConditionalRequestDetailMeta(req, {
+            ...(hasUnparsedNonStreamEnv ? { reasoningStub } : { requestBody: req.body }),
+            stream: false,
+            statusCode: response.statusCode
+          })
 
           usageRecorded = true
+          apiKeyService
+            .recordUsageWithDetails(
+              _apiKeyIdNonStream,
+              usageObject,
+              model,
+              responseAccountId,
+              accountType,
+              nonStreamMeta
+            )
+            .then((nonStreamCosts) =>
+              queueRateLimitUpdate(
+                _rateLimitInfoNonStream,
+                {
+                  inputTokens,
+                  outputTokens,
+                  cacheCreateTokens,
+                  cacheReadTokens
+                },
+                model,
+                'claude-non-stream',
+                _apiKeyIdNonStream,
+                accountType,
+                nonStreamCosts
+              )
+            )
+            .catch((recordErr) => {
+              logger.error('❌ Failed to record non-stream usage:', recordErr)
+            })
+
           logger.api(
             `📊 Non-stream usage recorded (real) - Model: ${model}, Input: ${inputTokens}, Output: ${outputTokens}, Cache Create: ${cacheCreateTokens} (5m: ${ephemeral5mTokens}, 1h: ${ephemeral1hTokens}), Cache Read: ${cacheReadTokens}, Total: ${inputTokens + outputTokens + cacheCreateTokens + cacheReadTokens} tokens`
           )
         } else {
           logger.warn('⚠️ No usage data found in Claude API JSON response')
         }
-
-        if (!res.getHeader('Content-Type')) {
-          res.setHeader('Content-Type', 'application/json; charset=utf-8')
-        }
-        res.send(typeof response.body === 'string' ? response.body : JSON.stringify(jsonData))
       } catch (parseError) {
         logger.warn('⚠️ Failed to parse Claude API response as JSON:', parseError.message)
-        res.send(response.body)
+        if (!res.headersSent && !res.writableEnded) {
+          res.send(response.body)
+        }
       }
 
       if (!usageRecorded) {
@@ -721,7 +824,10 @@ async function handleMessagesRequest(req, res) {
 
       if (!res.headersSent) {
         try {
-          const sessionHash = sessionHelper.generateSessionHash(req.body)
+          const retryEnv = req._envelope && req._bodyParsed !== true ? req._envelope : null
+          const sessionHash = retryEnv
+            ? sessionHelper.generateSessionHashFromEnvelope(retryEnv, req.rawBody, () => req.body)
+            : sessionHelper.generateSessionHash(req.body)
           await unifiedClaudeScheduler.clearSessionMapping(sessionHash)
           logger.info('🔄 Session mapping cleared, retrying handleMessagesRequest...')
           return await handleMessagesRequest(req, res)

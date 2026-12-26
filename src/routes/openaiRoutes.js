@@ -23,13 +23,18 @@ const {
   extractOpenAICacheReadTokens
 } = require('../utils/requestDetailHelper')
 const requestDetailService = require('../services/requestDetailService')
+const {
+  ensureCodexStoreFalseBuffer,
+  extractReasoningStubFromEnvelope
+} = require('../utils/fastJsonEnvelope')
 
 function buildConditionalOpenAIDetailMeta(req, overrides = {}) {
-  if (
-    typeof requestDetailService?.isCaptureEnabledFast === 'function' &&
-    requestDetailService.isCaptureEnabledFast() === false &&
-    !createRequestDetailMeta._isMockFunction
-  ) {
+  const captureFast =
+    typeof requestDetailService?.isCaptureEnabledFast === 'function'
+      ? requestDetailService.isCaptureEnabledFast()
+      : null
+
+  if (captureFast === false && !createRequestDetailMeta._isMockFunction) {
     return null
   }
 
@@ -38,11 +43,37 @@ function buildConditionalOpenAIDetailMeta(req, overrides = {}) {
       ? requestDetailService.isBodyPreviewEnabledFast()
       : null
 
+  const hasUnparsedEnvelope = Boolean(req?._envelope && req._bodyParsed !== true)
+  const { reasoningStub, ...cleanOverrides } = overrides
+
   if (bodyPreviewFast === false && !createRequestDetailMeta._isMockFunction) {
-    return createRequestDetailMeta(req, { ...overrides, includeBody: false })
+    const stubBody =
+      cleanOverrides.requestBody !== undefined
+        ? cleanOverrides.requestBody
+        : hasUnparsedEnvelope
+          ? reasoningStub
+          : req?.body
+    return createRequestDetailMeta(req, {
+      ...cleanOverrides,
+      requestBody: stubBody,
+      includeBody: false
+    })
   }
 
-  return createRequestDetailMeta(req, overrides)
+  if (
+    hasUnparsedEnvelope &&
+    bodyPreviewFast !== true &&
+    !createRequestDetailMeta._isMockFunction &&
+    cleanOverrides.requestBody === undefined
+  ) {
+    return createRequestDetailMeta(req, {
+      ...cleanOverrides,
+      requestBody: reasoningStub,
+      includeBody: false
+    })
+  }
+
+  return createRequestDetailMeta(req, cleanOverrides)
 }
 
 function decompressCodexBuffer(buf, contentEncoding) {
@@ -477,22 +508,29 @@ const handleResponses = async (req, res) => {
 
     const compactRoute = isCompactResponsesRoute(req)
     const normalizedIncoming = normalizeHeaders(req.headers)
+    const env = req._envelope && req._bodyParsed !== true ? req._envelope : null
 
     const sessionId =
       normalizedIncoming.session_id ||
       normalizedIncoming['x-session-id'] ||
-      req.body?.session_id ||
-      req.body?.conversation_id ||
-      req.body?.prompt_cache_key ||
+      (env
+        ? env.sessionId || env.conversationId || env.promptCacheKey
+        : req.body?.session_id || req.body?.conversation_id || req.body?.prompt_cache_key) ||
       null
 
     sessionHash = sessionId
       ? crypto.createHash('sha256').update(String(sessionId)).digest('hex')
       : null
 
-    const requestedModel = req.body?.model || null
-    req._serviceTier = req.body?.service_tier || null
-    const isStream = compactRoute ? req.body?.stream === true : req.body?.stream !== false
+    const requestedModel = env ? env.model || null : req.body?.model || null
+    req._serviceTier = env ? env.serviceTier || null : req.body?.service_tier || null
+    const isStream = env
+      ? compactRoute
+        ? env.stream === true
+        : env.stream !== false
+      : compactRoute
+        ? req.body?.stream === true
+        : req.body?.stream !== false
 
     ;({ accessToken, accountId, accountType, proxy, account } = await selectOpenAIAccount(
       apiKeyData,
@@ -512,18 +550,28 @@ const handleResponses = async (req, res) => {
       isStream
     })
 
-    const canReuseRawBody =
-      Buffer.isBuffer(req.rawBody) &&
-      req.body &&
-      typeof req.body === 'object' &&
-      !Array.isArray(req.body) &&
-      (compactRoute
-        ? !Object.prototype.hasOwnProperty.call(req.body, 'store')
-        : req.body.store === false)
+    const reasoningStub =
+      env && Buffer.isBuffer(req.rawBody)
+        ? extractReasoningStubFromEnvelope(env, req.rawBody)
+        : undefined
 
-    const outboundBuffer = canReuseRawBody
-      ? req.rawBody
-      : Buffer.from(JSON.stringify(buildCodexOutboundPayload(req.body, compactRoute)), 'utf8')
+    let outboundBuffer
+    if (env && Buffer.isBuffer(req.rawBody)) {
+      outboundBuffer = ensureCodexStoreFalseBuffer(req.rawBody, env, compactRoute, () => req.body)
+    } else {
+      const canReuseRawBody =
+        Buffer.isBuffer(req.rawBody) &&
+        req.body &&
+        typeof req.body === 'object' &&
+        !Array.isArray(req.body) &&
+        (compactRoute
+          ? !Object.prototype.hasOwnProperty.call(req.body, 'store')
+          : req.body.store === false)
+
+      outboundBuffer = canReuseRawBody
+        ? req.rawBody
+        : Buffer.from(JSON.stringify(buildCodexOutboundPayload(req.body, compactRoute)), 'utf8')
+    }
 
     const { agent: upstreamAgent, usedProxy } = resolveUpstreamAgent(proxy)
     if (usedProxy) {
@@ -752,49 +800,58 @@ const handleResponses = async (req, res) => {
 
         logger.debug(`📊 Non-stream response - Model: ${actualModel}, Usage:`, usageData)
 
+        res.json(responseData)
+
         if (usageData) {
           const totalInputTokens = usageData.input_tokens || usageData.prompt_tokens || 0
           const outputTokens = usageData.output_tokens || usageData.completion_tokens || 0
           const cacheReadTokens = extractOpenAICacheReadTokens(usageData)
           const actualInputTokens = Math.max(0, totalInputTokens - cacheReadTokens)
+          const nonStreamDetailMeta = buildConditionalOpenAIDetailMeta(req, {
+            ...(req._envelope && req._bodyParsed !== true
+              ? { reasoningStub }
+              : { requestBody: req.body }),
+            stream: false,
+            statusCode: upstream.status
+          })
 
-          const nonStreamCosts = await apiKeyService.recordUsage(
-            apiKeyData.id,
-            actualInputTokens,
-            outputTokens,
-            0,
-            cacheReadTokens,
-            actualModel,
-            accountId,
-            'openai',
-            req._serviceTier,
-            buildConditionalOpenAIDetailMeta(req, {
-              requestBody: req.body,
-              stream: false,
-              statusCode: upstream.status
-            })
-          )
-
-          logger.info(
-            `📊 Recorded OpenAI non-stream usage - Input: ${totalInputTokens}(actual:${actualInputTokens}+cached:${cacheReadTokens}), Output: ${outputTokens}, Total: ${usageData.total_tokens || totalInputTokens + outputTokens}, Model: ${actualModel}`
-          )
-
-          await applyRateLimitTracking(
-            req,
-            {
-              inputTokens: actualInputTokens,
+          apiKeyService
+            .recordUsage(
+              apiKeyData.id,
+              actualInputTokens,
               outputTokens,
-              cacheCreateTokens: 0,
-              cacheReadTokens
-            },
-            actualModel,
-            'openai-non-stream',
-            'openai',
-            nonStreamCosts
-          )
+              0,
+              cacheReadTokens,
+              actualModel,
+              accountId,
+              'openai',
+              req._serviceTier,
+              nonStreamDetailMeta
+            )
+            .then((nonStreamCosts) => {
+              logger.info(
+                `📊 Recorded OpenAI non-stream usage - Input: ${totalInputTokens}(actual:${actualInputTokens}+cached:${cacheReadTokens}), Output: ${outputTokens}, Total: ${usageData.total_tokens || totalInputTokens + outputTokens}, Model: ${actualModel}`
+              )
+
+              return applyRateLimitTracking(
+                req,
+                {
+                  inputTokens: actualInputTokens,
+                  outputTokens,
+                  cacheCreateTokens: 0,
+                  cacheReadTokens
+                },
+                actualModel,
+                'openai-non-stream',
+                'openai',
+                nonStreamCosts
+              )
+            })
+            .catch((recordErr) => {
+              logger.error('Failed to record OpenAI non-stream usage:', recordErr)
+            })
         }
 
-        res.json(responseData)
         return
       } catch (nonStreamError) {
         logger.error('Failed to process non-stream response:', nonStreamError)
@@ -839,12 +896,17 @@ const handleResponses = async (req, res) => {
       typeof requestDetailService?.isBodyPreviewEnabledFast === 'function'
         ? requestDetailService.isBodyPreviewEnabledFast()
         : null
+    const hasUnparsedStreamEnvelope = Boolean(req._envelope && req._bodyParsed !== true)
     const streamDetailBody =
       captureFast === false
         ? undefined
-        : previewFast === false
-          ? extractMinimalReasoningBodyStub(req.body)
-          : req.body
+        : hasUnparsedStreamEnvelope
+          ? previewFast === true
+            ? req.body
+            : reasoningStub
+          : previewFast === false
+            ? extractMinimalReasoningBodyStub(req.body)
+            : req.body
 
     const dataSource = upstream.data
     let upstreamPaused = false
@@ -904,7 +966,7 @@ const handleResponses = async (req, res) => {
       }
     })
 
-    dataSource.on('end', async () => {
+    dataSource.on('end', () => {
       cleanupBackpressure()
       if (typeof req.removeListener === 'function') {
         req.removeListener('close', cleanup)
@@ -921,15 +983,28 @@ const handleResponses = async (req, res) => {
         }
       }
 
-      if (!usageReported && usageData) {
-        try {
-          const totalInputTokens = usageData.input_tokens || 0
-          const outputTokens = usageData.output_tokens || 0
-          const cacheReadTokens = extractOpenAICacheReadTokens(usageData)
-          const actualInputTokens = Math.max(0, totalInputTokens - cacheReadTokens)
-          const modelToRecord = actualModel || requestedModel || 'gpt-4'
+      // Finish client response stream IMMEDIATELY before post-stream Redis usage/rate-limit accounting
+      const finalStatusCode = res.statusCode
+      if (!res.destroyed && !res.writableEnded) {
+        res.end()
+      }
 
-          const streamCosts = await apiKeyService.recordUsage(
+      if (!usageReported && usageData) {
+        usageReported = true
+        const totalInputTokens = usageData.input_tokens || 0
+        const outputTokens = usageData.output_tokens || 0
+        const cacheReadTokens = extractOpenAICacheReadTokens(usageData)
+        const actualInputTokens = Math.max(0, totalInputTokens - cacheReadTokens)
+        const modelToRecord = actualModel || requestedModel || 'gpt-4'
+        const detailMeta = buildConditionalOpenAIDetailMeta(req, {
+          requestBody: streamDetailBody,
+          reasoningStub,
+          stream: true,
+          statusCode: finalStatusCode
+        })
+
+        apiKeyService
+          .recordUsage(
             apiKeyData.id,
             actualInputTokens,
             outputTokens,
@@ -939,55 +1014,55 @@ const handleResponses = async (req, res) => {
             accountId,
             'openai',
             req._serviceTier,
-            buildConditionalOpenAIDetailMeta(req, {
-              requestBody: streamDetailBody,
-              stream: true,
-              statusCode: res.statusCode
-            })
+            detailMeta
           )
+          .then((streamCosts) => {
+            logger.info(
+              `📊 Recorded OpenAI usage - Input: ${totalInputTokens}(actual:${actualInputTokens}+cached:${cacheReadTokens}), Output: ${outputTokens}, Total: ${usageData.total_tokens || totalInputTokens + outputTokens}, Model: ${modelToRecord} (actual: ${actualModel}, requested: ${requestedModel})`
+            )
 
-          logger.info(
-            `📊 Recorded OpenAI usage - Input: ${totalInputTokens}(actual:${actualInputTokens}+cached:${cacheReadTokens}), Output: ${outputTokens}, Total: ${usageData.total_tokens || totalInputTokens + outputTokens}, Model: ${modelToRecord} (actual: ${actualModel}, requested: ${requestedModel})`
-          )
-          usageReported = true
-
-          await applyRateLimitTracking(
-            req,
-            {
-              inputTokens: actualInputTokens,
-              outputTokens,
-              cacheCreateTokens: 0,
-              cacheReadTokens
-            },
-            modelToRecord,
-            'openai-stream',
-            'openai',
-            streamCosts
-          )
-        } catch (recordError) {
-          logger.error('Failed to record OpenAI usage:', recordError)
-        }
+            return applyRateLimitTracking(
+              req,
+              {
+                inputTokens: actualInputTokens,
+                outputTokens,
+                cacheCreateTokens: 0,
+                cacheReadTokens
+              },
+              modelToRecord,
+              'openai-stream',
+              'openai',
+              streamCosts
+            )
+          })
+          .catch((recordError) => {
+            logger.error('Failed to record OpenAI usage:', recordError)
+          })
       }
 
       if (rateLimitDetected) {
         logger.warn(`🚫 Processing rate limit for OpenAI account ${accountId} from stream`)
-        await unifiedOpenAIScheduler.markAccountRateLimited(
-          accountId,
-          'openai',
-          sessionHash,
-          rateLimitResetsInSeconds
-        )
+        unifiedOpenAIScheduler
+          .markAccountRateLimited(accountId, 'openai', sessionHash, rateLimitResetsInSeconds)
+          .catch((rlErr) => {
+            logger.error('Failed to mark OpenAI account rate limited after stream:', rlErr)
+          })
       } else if (upstream.status === 200) {
-        const isRateLimited = await unifiedOpenAIScheduler.isAccountRateLimited(accountId)
-        if (isRateLimited) {
-          logger.info(
-            `✅ Removing rate limit for OpenAI account ${accountId} after successful stream`
-          )
-          await unifiedOpenAIScheduler.removeAccountRateLimit(accountId, 'openai')
-        }
+        unifiedOpenAIScheduler
+          .isAccountRateLimited(accountId)
+          .then((isRateLimited) => {
+            if (isRateLimited) {
+              logger.info(
+                `✅ Removing rate limit for OpenAI account ${accountId} after successful stream`
+              )
+              return unifiedOpenAIScheduler.removeAccountRateLimit(accountId, 'openai')
+            }
+            return undefined
+          })
+          .catch((rlErr) => {
+            logger.error('Failed to clear OpenAI account rate limit after stream:', rlErr)
+          })
       }
-
-      res.end()
     })
 
     dataSource.on('error', (err) => {

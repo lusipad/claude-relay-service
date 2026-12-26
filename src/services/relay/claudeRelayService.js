@@ -22,6 +22,7 @@ const userMessageQueueService = require('../userMessageQueueService')
 const { isStreamWritable } = require('../../utils/streamHelper')
 const upstreamErrorHelper = require('../../utils/upstreamErrorHelper')
 const metadataUserIdHelper = require('../../utils/metadataUserIdHelper')
+const { spliceJsonStringValue } = require('../../utils/fastJsonEnvelope')
 const {
   getHttpsAgentForStream,
   getHttpsAgentForNonStream
@@ -164,18 +165,19 @@ class ClaudeRelayService {
       .join('\n')
   }
 
-  _isAgentViewAuxiliaryRequest(requestBody, clientHeaders) {
+  _isAgentViewAuxiliaryRequest(requestBody, clientHeaders, clientRequest = null) {
     const appHeader = this._getHeaderValueCaseInsensitive(clientHeaders, 'x-app')
     if (appHeader !== 'cli-bg') {
       return false
     }
-    if (requestBody?.stream === true) {
+    const resolvedBody = requestBody || clientRequest?.body
+    if (resolvedBody?.stream === true) {
       return false
     }
 
-    const systemText = this._extractSystemText(requestBody?.system)
-    const messageText = Array.isArray(requestBody?.messages)
-      ? requestBody.messages
+    const systemText = this._extractSystemText(resolvedBody?.system)
+    const messageText = Array.isArray(resolvedBody?.messages)
+      ? resolvedBody.messages
           .map((message) => this._extractTextFromContent(message?.content))
           .join('\n')
       : ''
@@ -184,6 +186,101 @@ class ClaudeRelayService {
       systemText.includes('A user kicked off a Claude Code agent') ||
       messageText.includes('2-4 word lowercase label for this job')
     )
+  }
+
+  /**
+   * Zero-parse / zero-stringify Buffer fast path when `fastJsonEnvelope` confirms no
+   * `x-anthropic-billing-header` is present in the payload. Handles both zero-copy pass-through
+   * and direct byte-range splicing of `metadata.user_id` (unifiedClientId + account_uuid/session hash).
+   */
+  _tryFastEnvelopePayload(rawBody, envelope, account, accountId) {
+    if (
+      !Buffer.isBuffer(rawBody) ||
+      !envelope ||
+      envelope.hasBillingHeader ||
+      requestIdentityService.transform._isMockFunction
+    ) {
+      return null
+    }
+
+    if (envelope.userId === null) {
+      return { outboundBuffer: rawBody, retryBuffer: rawBody }
+    }
+
+    if (!envelope.canSpliceUserId) {
+      return null
+    }
+
+    const parsedUid = metadataUserIdHelper.parse(envelope.userId)
+    if (!parsedUid) {
+      return { outboundBuffer: rawBody, retryBuffer: rawBody }
+    }
+
+    let { deviceId } = parsedUid
+    let retryBuffer = rawBody
+
+    if (
+      account &&
+      account.useUnifiedClientId === 'true' &&
+      account.unifiedClientId &&
+      account.unifiedClientId !== parsedUid.deviceId
+    ) {
+      deviceId = account.unifiedClientId
+      const unifiedUserId = metadataUserIdHelper.build({
+        ...parsedUid,
+        deviceId
+      })
+      logger.info(`🔄 Replaced client ID with unified ID: ${unifiedUserId}`)
+      const splicedRetry = spliceJsonStringValue(
+        rawBody,
+        envelope.userIdValueStart,
+        envelope.userIdValueEnd,
+        unifiedUserId
+      )
+      if (!splicedRetry) {
+        return null
+      }
+      retryBuffer = splicedRetry
+    }
+
+    let finalUserId =
+      deviceId !== parsedUid.deviceId
+        ? metadataUserIdHelper.build({ ...parsedUid, deviceId })
+        : envelope.userId
+
+    if (accountId) {
+      const accountUuid = requestIdentityService._internal.extractAccountUuid(account)
+      const seedTail = parsedUid.sessionId || 'default'
+      const effectiveScheduler = accountId ? String(accountId) : 'unknown-scheduler'
+      const hashedSession = requestIdentityService._internal.formatUuidFromSeed(
+        `${effectiveScheduler}::${seedTail}`
+      )
+      const trimmedUuid = typeof accountUuid === 'string' ? accountUuid.trim() : ''
+      const effectiveUuid = trimmedUuid || parsedUid.accountUuid || ''
+
+      finalUserId = metadataUserIdHelper.build({
+        deviceId,
+        accountUuid: effectiveUuid,
+        sessionId: hashedSession,
+        isJsonFormat: parsedUid.isJsonFormat
+      })
+    }
+
+    if (finalUserId === envelope.userId) {
+      return { outboundBuffer: rawBody, retryBuffer }
+    }
+
+    const outboundBuffer = spliceJsonStringValue(
+      rawBody,
+      envelope.userIdValueStart,
+      envelope.userIdValueEnd,
+      finalUserId
+    )
+    if (!outboundBuffer) {
+      return null
+    }
+
+    return { outboundBuffer, retryBuffer }
   }
 
   _isExtraUsageRequired429(statusCode, body) {
@@ -230,20 +327,45 @@ class ClaudeRelayService {
     let bodyStoreIdNonStream = null
 
     try {
+      const clientReq = clientRequest || options.clientRequest || null
+      const envelope = options.envelope || clientReq?._envelope || null
+      const hasUnparsedEnvelope = Boolean(
+        envelope && (!clientReq || clientReq._bodyParsed !== true)
+      )
+      const getBody = () => {
+        if (requestBody && typeof requestBody === 'object') {
+          return requestBody
+        }
+        return clientReq ? clientReq.body : requestBody
+      }
+      const requestedModel = hasUnparsedEnvelope
+        ? envelope.hasModelKey
+          ? envelope.model
+          : undefined
+        : getBody()?.model
+
       logger.debug('🔍 API Key data received:', {
         apiKeyName: apiKeyData.name,
         enableModelRestriction: apiKeyData.enableModelRestriction,
         restrictedModels: apiKeyData.restrictedModels,
-        requestedModel: requestBody?.model
+        requestedModel
       })
 
-      const requestModelFamily = getRateLimitModelFamily(requestBody?.model)
+      const requestModelFamily = getRateLimitModelFamily(requestedModel)
       const isOpusModelRequest = requestModelFamily === 'opus'
+
+      const rawBodyCandidate = Buffer.isBuffer(options.rawBody)
+        ? options.rawBody
+        : Buffer.isBuffer(clientReq?.rawBody)
+          ? clientReq.rawBody
+          : null
 
       const sessionHash =
         options.sessionHash !== undefined
           ? options.sessionHash
-          : sessionHelper.generateSessionHash(requestBody)
+          : hasUnparsedEnvelope
+            ? sessionHelper.generateSessionHashFromEnvelope(envelope, rawBodyCandidate, getBody)
+            : sessionHelper.generateSessionHash(getBody())
 
       let accountSelection
       if (options.accountId) {
@@ -256,7 +378,7 @@ class ClaudeRelayService {
           accountSelection = await unifiedClaudeScheduler.selectAccountForApiKey(
             apiKeyData,
             sessionHash,
-            requestBody?.model
+            requestedModel
           )
         } catch (error) {
           if (error.code === 'CLAUDE_DEDICATED_RATE_LIMITED') {
@@ -301,7 +423,14 @@ class ClaudeRelayService {
 
       let account = await claudeAccountService.getAccount(accountId)
 
-      if (userMessageQueueService.isUserMessageRequest(requestBody)) {
+      const accountMaxConcurrency = account ? parseInt(account.maxConcurrency || '0', 10) : 0
+      const isQueueEnabled =
+        accountMaxConcurrency > 0 ||
+        (typeof userMessageQueueService.isEnabled === 'function'
+          ? await userMessageQueueService.isEnabled()
+          : true)
+
+      if (isQueueEnabled && userMessageQueueService.isUserMessageRequest(getBody())) {
         if (!accountId || accountId === '') {
           logger.error('❌ accountId missing for queue lock in relayRequest')
           throw new Error('accountId missing for queue lock')
@@ -399,16 +528,25 @@ class ClaudeRelayService {
 
       const accessToken = await claudeAccountService.getValidAccessToken(accountId)
 
-      let rawBody = Buffer.isBuffer(options.rawBody)
-        ? options.rawBody
-        : Buffer.isBuffer(clientRequest?.rawBody)
-          ? clientRequest.rawBody
+      let rawBody = rawBodyCandidate
+      const fastPayloadNonStream =
+        hasUnparsedEnvelope && rawBody
+          ? this._tryFastEnvelopePayload(rawBody, envelope, account, accountId)
           : null
-      const processedBody = this._processRequestBody(requestBody, account)
-      const bodyModified = processedBody !== requestBody
+
+      let processedBody = null
+      let bodyModified = false
       bodyStoreIdNonStream = ++this._bodyStoreIdCounter
-      if (!bodyModified && rawBody) {
-        this.bodyStore.set(bodyStoreIdNonStream, rawBody)
+
+      if (fastPayloadNonStream) {
+        this.bodyStore.set(bodyStoreIdNonStream, fastPayloadNonStream.retryBuffer)
+      } else {
+        const parsedReqBody = getBody()
+        processedBody = this._processRequestBody(parsedReqBody, account)
+        bodyModified = processedBody !== parsedReqBody
+        if (!bodyModified && rawBody) {
+          this.bodyStore.set(bodyStoreIdNonStream, rawBody)
+        }
       }
 
       const proxyAgent = await this._getProxyAgent(accountId, account)
@@ -436,6 +574,10 @@ class ClaudeRelayService {
       do {
         let retryRequestBody
         const attemptRawBody = !initialAttemptConsumed ? rawBody : null
+        const attemptFastOutbound =
+          !initialAttemptConsumed && fastPayloadNonStream
+            ? fastPayloadNonStream.outboundBuffer
+            : null
         rawBody = null
         if (!initialAttemptConsumed) {
           initialAttemptConsumed = true
@@ -466,7 +608,9 @@ class ClaudeRelayService {
             bodyStoreId: bodyStoreIdNonStream,
             bodyModified,
             rawBody: attemptRawBody,
-            clientRequest
+            fastOutboundBuffer: attemptFastOutbound,
+            requestedModel,
+            clientRequest: clientReq
           }
         )
 
@@ -633,7 +777,8 @@ class ClaudeRelayService {
         if (isRateLimited) {
           const isAgentViewAuxiliaryRequest = this._isAgentViewAuxiliaryRequest(
             requestBody,
-            clientHeaders
+            clientHeaders,
+            clientReq
           )
           if (isAgentViewAuxiliaryRequest) {
             logger.warn(
@@ -727,7 +872,7 @@ class ClaudeRelayService {
 
       if (responseBody && responseBody.usage) {
         logger.info(
-          `📊 === Non-Stream Request Usage Summary === Model: ${requestBody?.model}, Usage: ${JSON.stringify(responseBody.usage)}`
+          `📊 === Non-Stream Request Usage Summary === Model: ${requestedModel}, Usage: ${JSON.stringify(responseBody.usage)}`
         )
       }
 
@@ -907,15 +1052,23 @@ class ClaudeRelayService {
     const unifiedUA = await this.captureAndGetUnifiedUserAgent(clientHeaders, account)
     const filteredHeaders = this._filterClientHeaders(clientHeaders)
 
-    const extensionResult = this._applyRequestIdentityTransform(body, filteredHeaders, {
-      account,
-      accountId,
-      accountType,
-      sessionHash,
-      clientHeaders,
-      requestOptions,
-      isStream
-    })
+    const fastOutboundBuffer = Buffer.isBuffer(requestOptions.fastOutboundBuffer)
+      ? requestOptions.fastOutboundBuffer
+      : null
+
+    const extensionResult = this._applyRequestIdentityTransform(
+      fastOutboundBuffer ? null : body,
+      filteredHeaders,
+      {
+        account,
+        accountId,
+        accountType,
+        sessionHash,
+        clientHeaders,
+        requestOptions,
+        isStream
+      }
+    )
 
     if (extensionResult.abortResponse) {
       return { abortResponse: extensionResult.abortResponse }
@@ -923,7 +1076,7 @@ class ClaudeRelayService {
 
     const requestPayload = extensionResult.body
     const transformedHeaders = extensionResult.headers || {}
-    const identityModified = requestPayload !== body
+    const identityModified = !fastOutboundBuffer && requestPayload !== body
     const bodyModified = Boolean(requestOptions.bodyModified) || identityModified
 
     const storedEntry = requestOptions.bodyStoreId
@@ -933,7 +1086,10 @@ class ClaudeRelayService {
     let bodyBuffer = null
     let bodyString = null
 
-    if (!bodyModified && Buffer.isBuffer(requestOptions.rawBody)) {
+    if (fastOutboundBuffer) {
+      // Zero-parse / zero-stringify envelope Buffer fast path (direct rawBody or byte-spliced user_id)
+      bodyBuffer = fastOutboundBuffer
+    } else if (!bodyModified && Buffer.isBuffer(requestOptions.rawBody)) {
       // Zero-copy fast path: zero JSON.stringify and zero Buffer.byteLength UTF-8 scan
       bodyBuffer = requestOptions.rawBody
     } else if (!identityModified && Buffer.isBuffer(storedEntry)) {
@@ -1176,6 +1332,7 @@ class ClaudeRelayService {
       req.write(bodyBuffer)
       bodyBuffer = null
       requestOptions.rawBody = null
+      requestOptions.fastOutboundBuffer = null
       if (requestOptions.clientRequest) {
         requestOptions.clientRequest.rawBody = null
       }
@@ -1199,20 +1356,45 @@ class ClaudeRelayService {
     let bodyStoreId = null
 
     try {
+      const clientReq = options.clientRequest || null
+      const envelope = options.envelope || clientReq?._envelope || null
+      const hasUnparsedEnvelope = Boolean(
+        envelope && (!clientReq || clientReq._bodyParsed !== true)
+      )
+      const getBody = () => {
+        if (requestBody && typeof requestBody === 'object') {
+          return requestBody
+        }
+        return clientReq ? clientReq.body : requestBody
+      }
+      const requestedModel = hasUnparsedEnvelope
+        ? envelope.hasModelKey
+          ? envelope.model
+          : undefined
+        : getBody()?.model
+
       logger.debug('🔍 [Stream] API Key data received:', {
         apiKeyName: apiKeyData.name,
         enableModelRestriction: apiKeyData.enableModelRestriction,
         restrictedModels: apiKeyData.restrictedModels,
-        requestedModel: requestBody?.model
+        requestedModel
       })
 
-      const requestModelFamily = getRateLimitModelFamily(requestBody?.model)
+      const requestModelFamily = getRateLimitModelFamily(requestedModel)
       const isOpusModelRequest = requestModelFamily === 'opus'
+
+      const rawBodyCandidate = Buffer.isBuffer(options.rawBody)
+        ? options.rawBody
+        : Buffer.isBuffer(clientReq?.rawBody)
+          ? clientReq.rawBody
+          : null
 
       const sessionHash =
         options.sessionHash !== undefined
           ? options.sessionHash
-          : sessionHelper.generateSessionHash(requestBody)
+          : hasUnparsedEnvelope
+            ? sessionHelper.generateSessionHashFromEnvelope(envelope, rawBodyCandidate, getBody)
+            : sessionHelper.generateSessionHash(getBody())
 
       let accountSelection
       if (options.accountId) {
@@ -1225,7 +1407,7 @@ class ClaudeRelayService {
           accountSelection = await unifiedClaudeScheduler.selectAccountForApiKey(
             apiKeyData,
             sessionHash,
-            requestBody?.model
+            requestedModel
           )
         } catch (error) {
           if (error.code === 'CLAUDE_DEDICATED_RATE_LIMITED') {
@@ -1269,7 +1451,14 @@ class ClaudeRelayService {
 
       let account = await claudeAccountService.getAccount(accountId)
 
-      if (userMessageQueueService.isUserMessageRequest(requestBody)) {
+      const accountMaxConcurrency = account ? parseInt(account.maxConcurrency || '0', 10) : 0
+      const isQueueEnabled =
+        accountMaxConcurrency > 0 ||
+        (typeof userMessageQueueService.isEnabled === 'function'
+          ? await userMessageQueueService.isEnabled()
+          : true)
+
+      if (isQueueEnabled && userMessageQueueService.isUserMessageRequest(getBody())) {
         if (!accountId || accountId === '') {
           logger.error('❌ accountId missing for queue lock in relayStreamRequestWithUsageCapture')
           throw new Error('accountId missing for queue lock')
@@ -1377,16 +1566,25 @@ class ClaudeRelayService {
 
       const accessToken = await claudeAccountService.getValidAccessToken(accountId)
 
-      let rawBody = Buffer.isBuffer(options.rawBody)
-        ? options.rawBody
-        : Buffer.isBuffer(options.clientRequest?.rawBody)
-          ? options.clientRequest.rawBody
+      let rawBody = rawBodyCandidate
+      const fastPayloadStream =
+        hasUnparsedEnvelope && rawBody
+          ? this._tryFastEnvelopePayload(rawBody, envelope, account, accountId)
           : null
-      const processedBody = this._processRequestBody(requestBody, account)
-      const bodyModified = processedBody !== requestBody
+
+      let processedBody = null
+      let bodyModified = false
       bodyStoreId = ++this._bodyStoreIdCounter
-      if (!bodyModified && rawBody) {
-        this.bodyStore.set(bodyStoreId, rawBody)
+
+      if (fastPayloadStream) {
+        this.bodyStore.set(bodyStoreId, fastPayloadStream.retryBuffer)
+      } else {
+        const parsedReqBody = getBody()
+        processedBody = this._processRequestBody(parsedReqBody, account)
+        bodyModified = processedBody !== parsedReqBody
+        if (!bodyModified && rawBody) {
+          this.bodyStore.set(bodyStoreId, rawBody)
+        }
       }
 
       const proxyAgent = await this._getProxyAgent(accountId, account)
@@ -1395,7 +1593,9 @@ class ClaudeRelayService {
         account,
         bodyStoreId,
         bodyModified,
-        rawBody
+        rawBody,
+        fastOutboundBuffer: fastPayloadStream ? fastPayloadStream.outboundBuffer : null,
+        requestedModel
       }
       rawBody = null
 
@@ -1480,10 +1680,16 @@ class ClaudeRelayService {
     const maxRetries = 2
     const account = requestOptions.account || (await claudeAccountService.getAccount(accountId))
 
-    const requestModelFamily = getRateLimitModelFamily(body?.model)
+    const effectiveModel =
+      requestOptions.requestedModel !== undefined ? requestOptions.requestedModel : body?.model
+    const requestModelFamily = getRateLimitModelFamily(effectiveModel)
     const isOpusModelRequest = requestModelFamily === 'opus'
-    const requestedModel = body?.model || 'unknown'
-    const isAgentViewAuxiliaryRequest = this._isAgentViewAuxiliaryRequest(body, clientHeaders)
+    const requestedModel = effectiveModel || 'unknown'
+    const isAgentViewAuxiliaryRequest = this._isAgentViewAuxiliaryRequest(
+      body,
+      clientHeaders,
+      requestOptions.clientRequest
+    )
 
     const prepared = await this._prepareRequestHeadersAndPayload(
       body,
@@ -2394,6 +2600,7 @@ class ClaudeRelayService {
       bodyBuffer = null
       body = null
       requestOptions.rawBody = null
+      requestOptions.fastOutboundBuffer = null
       if (requestOptions.clientRequest) {
         requestOptions.clientRequest.rawBody = null
       }

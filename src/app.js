@@ -12,6 +12,7 @@ const pricingService = require('./services/pricingService')
 const cacheMonitor = require('./utils/cacheMonitor')
 const { getSafeMessage } = require('./utils/errorSanitizer')
 const { isWhitespaceOnlyBuffer } = require('./utils/hotPathCache')
+const { createRelayRawBodyMiddleware } = require('./utils/fastJsonEnvelope')
 
 // Import hot relay routes eagerly; cold management/UI routes load lazily on first request
 const apiRoutes = require('./routes/api')
@@ -280,6 +281,7 @@ class Application {
 
       // 🔧 基础中间件
       const bodyLimit = process.env.MAX_JSON_BODY_SIZE || '32mb'
+      this.app.use(createRelayRawBodyMiddleware({ limit: bodyLimit }))
       this.app.use(createJsonBodyMiddleware(bodyLimit))
       this.app.use(express.urlencoded({ extended: true, limit: bodyLimit }))
       this.app.use(securityMiddleware)
@@ -965,6 +967,7 @@ class Application {
 Application.shouldBypassCompression = shouldBypassCompression
 Application.createCompressionMiddleware = createCompressionMiddleware
 Application.createJsonBodyMiddleware = createJsonBodyMiddleware
+Application.createRelayRawBodyMiddleware = createRelayRawBodyMiddleware
 
 // 启动应用
 if (require.main === module) {
