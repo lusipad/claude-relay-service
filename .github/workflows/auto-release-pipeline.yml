@@ -268,18 +268,51 @@ jobs:
     - name: Prepare image names
       id: image_names
       if: steps.check.outputs.needs_bump == 'true'
+      env:
+        DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+        DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
       run: |
-        DOCKER_USERNAME="${{ secrets.DOCKERHUB_USERNAME }}"
-        if [ -z "$DOCKER_USERNAME" ]; then
-          DOCKER_USERNAME="weishaw"
-        fi
-
-        DOCKER_IMAGE=$(echo "${DOCKER_USERNAME}/claude-relay-service" | tr '[:upper:]' '[:lower:]')
+        NEW_TAG="${{ steps.next_version.outputs.new_tag }}"
+        NEW_VERSION="${{ steps.next_version.outputs.new_version }}"
         GHCR_IMAGE=$(echo "ghcr.io/${{ github.repository_owner }}/claude-relay-service" | tr '[:upper:]' '[:lower:]')
 
+        if [ -n "$DOCKERHUB_USERNAME" ] && [ -n "$DOCKERHUB_TOKEN" ]; then
+          DOCKER_IMAGE=$(echo "${DOCKERHUB_USERNAME}/claude-relay-service" | tr '[:upper:]' '[:lower:]')
+          DOCKERHUB_ENABLED="true"
+          IMAGE_TAGS=$(printf '%s\n' \
+            "${DOCKER_IMAGE}:${NEW_TAG}" \
+            "${DOCKER_IMAGE}:latest" \
+            "${DOCKER_IMAGE}:${NEW_VERSION}" \
+            "${GHCR_IMAGE}:${NEW_TAG}" \
+            "${GHCR_IMAGE}:latest" \
+            "${GHCR_IMAGE}:${NEW_VERSION}")
+          PULL_COMMANDS=$(printf '%s\n' \
+            "docker pull ${DOCKER_IMAGE}:${NEW_TAG}" \
+            "docker pull ${DOCKER_IMAGE}:latest" \
+            "docker pull ${GHCR_IMAGE}:${NEW_TAG}" \
+            "docker pull ${GHCR_IMAGE}:latest")
+        else
+          DOCKER_IMAGE=""
+          DOCKERHUB_ENABLED="false"
+          IMAGE_TAGS=$(printf '%s\n' \
+            "${GHCR_IMAGE}:${NEW_TAG}" \
+            "${GHCR_IMAGE}:latest" \
+            "${GHCR_IMAGE}:${NEW_VERSION}")
+          PULL_COMMANDS=$(printf '%s\n' \
+            "docker pull ${GHCR_IMAGE}:${NEW_TAG}" \
+            "docker pull ${GHCR_IMAGE}:latest")
+        fi
+
         {
+          echo "dockerhub_enabled=${DOCKERHUB_ENABLED}"
           echo "docker_image=${DOCKER_IMAGE}"
           echo "ghcr_image=${GHCR_IMAGE}"
+          echo "image_tags<<EOF"
+          echo "${IMAGE_TAGS}"
+          echo "EOF"
+          echo "pull_commands<<EOF"
+          echo "${PULL_COMMANDS}"
+          echo "EOF"
         } >> "$GITHUB_OUTPUT"
 
     - name: Create GitHub Release
@@ -292,10 +325,7 @@ jobs:
           ## 🐳 Docker 镜像
           
           ```bash
-          docker pull ${{ steps.image_names.outputs.docker_image }}:${{ steps.next_version.outputs.new_tag }}
-          docker pull ${{ steps.image_names.outputs.docker_image }}:latest
-          docker pull ${{ steps.image_names.outputs.ghcr_image }}:${{ steps.next_version.outputs.new_tag }}
-          docker pull ${{ steps.image_names.outputs.ghcr_image }}:latest
+          ${{ steps.image_names.outputs.pull_commands }}
           ```
           
           ## 📦 主要更新
@@ -419,7 +449,7 @@ jobs:
       uses: docker/setup-buildx-action@v3
 
     - name: Log in to Docker Hub
-      if: steps.check.outputs.needs_bump == 'true'
+      if: steps.check.outputs.needs_bump == 'true' && steps.image_names.outputs.dockerhub_enabled == 'true'
       uses: docker/login-action@v3
       with:
         registry: docker.io
@@ -441,13 +471,7 @@ jobs:
         context: .
         platforms: linux/amd64,linux/arm64
         push: true
-        tags: |
-          ${{ steps.image_names.outputs.docker_image }}:${{ steps.next_version.outputs.new_tag }}
-          ${{ steps.image_names.outputs.docker_image }}:latest
-          ${{ steps.image_names.outputs.docker_image }}:${{ steps.next_version.outputs.new_version }}
-          ${{ steps.image_names.outputs.ghcr_image }}:${{ steps.next_version.outputs.new_tag }}
-          ${{ steps.image_names.outputs.ghcr_image }}:latest
-          ${{ steps.image_names.outputs.ghcr_image }}:${{ steps.next_version.outputs.new_version }}
+        tags: ${{ steps.image_names.outputs.image_tags }}
         labels: |
           org.opencontainers.image.version=${{ steps.next_version.outputs.new_version }}
           org.opencontainers.image.revision=${{ github.sha }}
@@ -456,7 +480,7 @@ jobs:
         cache-to: type=gha,mode=max
 
     - name: Send Telegram Notification
-      if: steps.check.outputs.needs_bump == 'true' && env.TELEGRAM_BOT_TOKEN != '' && env.TELEGRAM_CHAT_ID != ''
+      if: steps.check.outputs.needs_bump == 'true'
       env:
         TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
         TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
@@ -464,6 +488,11 @@ jobs:
         GHCR_IMAGE: ${{ steps.image_names.outputs.ghcr_image }}
       continue-on-error: true
       run: |
+        if [ -z "$TELEGRAM_BOT_TOKEN" ] || [ -z "$TELEGRAM_CHAT_ID" ]; then
+          echo "Telegram secrets not configured, skipping notification"
+          exit 0
+        fi
+
         VERSION="${{ steps.next_version.outputs.new_version }}"
         TAG="${{ steps.next_version.outputs.new_tag }}"
         REPO="${{ github.repository }}"
@@ -482,15 +511,19 @@ jobs:
         MESSAGE+="${CHANGELOG_TRUNCATED}"$'\n'$'\n'
         MESSAGE+="🐳 *Docker 部署:*"$'\n'
         MESSAGE+="\`\`\`bash"$'\n'
-        MESSAGE+="docker pull ${DOCKER_IMAGE}:${TAG}"$'\n'
-        MESSAGE+="docker pull ${DOCKER_IMAGE}:latest"$'\n'
+        if [ -n "$DOCKER_IMAGE" ]; then
+          MESSAGE+="docker pull ${DOCKER_IMAGE}:${TAG}"$'\n'
+          MESSAGE+="docker pull ${DOCKER_IMAGE}:latest"$'\n'
+        fi
         MESSAGE+="docker pull ${GHCR_IMAGE}:${TAG}"$'\n'
         MESSAGE+="docker pull ${GHCR_IMAGE}:latest"$'\n'
         MESSAGE+="\`\`\`"$'\n'$'\n'
         MESSAGE+="🔗 *相关链接:*"$'\n'
         MESSAGE+="• [GitHub Release](https://github.com/${REPO}/releases/tag/${TAG})"$'\n'
         MESSAGE+="• [完整更新日志](https://github.com/${REPO}/releases)"$'\n'
-        MESSAGE+="• [Docker Hub](https://hub.docker.com/r/${DOCKER_IMAGE%/*}/claude-relay-service)"$'\n'
+        if [ -n "$DOCKER_IMAGE" ]; then
+          MESSAGE+="• [Docker Hub](https://hub.docker.com/r/${DOCKER_IMAGE%/*}/claude-relay-service)"$'\n'
+        fi
         MESSAGE+="• [GHCR](https://ghcr.io/${GHCR_IMAGE#ghcr.io/})"$'\n'$'\n'
         MESSAGE+="#ClaudeRelay #Update #v${VERSION//./_}"
         

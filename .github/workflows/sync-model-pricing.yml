@@ -2,7 +2,7 @@ name: 同步模型价格数据
 
 on:
   schedule:
-    - cron: '*/10 * * * *'
+    - cron: '0 */6 * * *'
   workflow_dispatch: {}
 
 jobs:
@@ -11,11 +11,21 @@ jobs:
     permissions:
       contents: write
     steps:
-      - name: 检出 price-mirror 分支
+      - name: 检出仓库并切换至 price-mirror 分支
         uses: actions/checkout@v4
         with:
-          ref: price-mirror
           fetch-depth: 0
+
+      - name: 初始化或切换 price-mirror 分支
+        run: |
+          set -euo pipefail
+          if git ls-remote --heads origin price-mirror | grep -q price-mirror; then
+            git fetch origin price-mirror:price-mirror
+            git checkout price-mirror
+          else
+            git checkout --orphan price-mirror
+            git rm -rf . 2>/dev/null || true
+          fi
 
       - name: 下载上游价格文件
         id: fetch
