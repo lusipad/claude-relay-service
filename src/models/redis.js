@@ -6,6 +6,48 @@ const hotPathCache = require('../utils/hotPathCache')
 // 时区辅助函数
 // 注意：这个函数的目的是获取某个时间点在目标时区的"本地"表示
 // 例如：UTC时间 2025-07-30 01:00:00 在 UTC+8 时区表示为 2025-07-30 09:00:00
+let _tzPartsCache = {
+  epochSec: -1,
+  offset: null,
+  today: '',
+  currentMonth: '',
+  currentHour: '',
+  hourNum: 0,
+  minuteTimestamp: 0
+}
+
+function getTimezoneParts(date) {
+  const hasExplicitDate = date instanceof Date
+  const ms = hasExplicitDate ? date.getTime() : Date.now()
+  const epochSec = Math.floor(ms / 1000)
+  const offset = config.system.timezoneOffset || 8
+
+  if (epochSec === _tzPartsCache.epochSec && offset === _tzPartsCache.offset) {
+    return _tzPartsCache
+  }
+
+  const tzDate = new Date(ms + offset * 3600000)
+  const year = tzDate.getUTCFullYear()
+  const monthStr = String(tzDate.getUTCMonth() + 1).padStart(2, '0')
+  const dayStr = String(tzDate.getUTCDate()).padStart(2, '0')
+  const hourNum = tzDate.getUTCHours()
+  const today = `${year}-${monthStr}-${dayStr}`
+  const parts = {
+    epochSec,
+    offset,
+    today,
+    currentMonth: `${year}-${monthStr}`,
+    currentHour: `${today}:${String(hourNum).padStart(2, '0')}`,
+    hourNum,
+    minuteTimestamp: Math.floor(ms / 60000)
+  }
+
+  if (!hasExplicitDate || Math.abs(Date.now() - ms) < 5000) {
+    _tzPartsCache = parts
+  }
+  return parts
+}
+
 function getDateInTimezone(date = new Date()) {
   const offset = config.system.timezoneOffset || 8 // 默认UTC+8
 
@@ -18,18 +60,13 @@ function getDateInTimezone(date = new Date()) {
 }
 
 // 获取配置时区的日期字符串 (YYYY-MM-DD)
-function getDateStringInTimezone(date = new Date()) {
-  const tzDate = getDateInTimezone(date)
-  // 使用UTC方法获取偏移后的日期部分
-  return `${tzDate.getUTCFullYear()}-${String(tzDate.getUTCMonth() + 1).padStart(2, '0')}-${String(
-    tzDate.getUTCDate()
-  ).padStart(2, '0')}`
+function getDateStringInTimezone(date) {
+  return getTimezoneParts(date).today
 }
 
 // 获取配置时区的小时 (0-23)
-function getHourInTimezone(date = new Date()) {
-  const tzDate = getDateInTimezone(date)
-  return tzDate.getUTCHours()
+function getHourInTimezone(date) {
+  return getTimezoneParts(date).hourNum
 }
 
 // 获取配置时区的 ISO 周（YYYY-Wxx 格式，周一到周日）
@@ -187,6 +224,244 @@ const apiKeyLastUsedThrottle = hotPathCache.createThrottle('apikey:lastUsedAt', 
   intervalMs: 15000,
   intervalEnv: 'HOT_CACHE_LAST_USED_INTERVAL_MS'
 })
+
+// 🚀 按 client 实例隔离的统计键初始化集合与微批聚合器（上限 8192 条，<250KB，天然隔离单测 mock 与断线重连）
+const MAX_INITIALIZED_USAGE_KEYS = 8192
+const _initializedUsageKeysByClient = new WeakMap()
+const _counterBatchesByClient = new WeakMap()
+
+function getInitializedUsageSet(client) {
+  if (!client || typeof client !== 'object') {
+    return null
+  }
+  let set = _initializedUsageKeysByClient.get(client)
+  if (!set) {
+    set = new Set()
+    _initializedUsageKeysByClient.set(client, set)
+  } else if (set.size > MAX_INITIALIZED_USAGE_KEYS) {
+    set.clear()
+  }
+  return set
+}
+
+function clearInitializedUsageSet(client) {
+  if (client && typeof client === 'object') {
+    _initializedUsageKeysByClient.delete(client)
+  }
+}
+
+function scheduleCounterBatchFlush(flushFn) {
+  const isFakeImmediate =
+    typeof setImmediate !== 'function' ||
+    Boolean(setImmediate.clock || setImmediate._isMockFunction)
+  if (isFakeImmediate) {
+    queueMicrotask(flushFn)
+  } else {
+    setImmediate(flushFn)
+  }
+}
+
+function getOrCreateCounterBatch(redisInstance, client) {
+  let batch = _counterBatchesByClient.get(client)
+  if (batch) {
+    return batch
+  }
+
+  batch = {
+    hashIncrements: new Map(), // hashKey -> Map<field, { delta, mustEmit }>
+    floatIncrements: new Map(), // key -> { delta, cmdIndex }
+    sadds: new Map(), // indexKey -> Set<member>
+    dels: new Set(), // emptyMarkerKey
+    expires: new Map(), // key -> ttlSeconds
+    newlyInitialized: [],
+    costInvalidationKeyIds: new Set(),
+    accountCostInvalidationIds: new Set(),
+    waiters: []
+  }
+  _counterBatchesByClient.set(client, batch)
+
+  scheduleCounterBatchFlush(async () => {
+    _counterBatchesByClient.delete(client)
+    const initSet = _initializedUsageKeysByClient.get(client)
+
+    try {
+      const pipeline = client.pipeline()
+      let cmdCursor = 0
+
+      // 1. HINCRBY（先创建/累加所有 Hash 键）
+      for (const [hashKey, fieldMap] of batch.hashIncrements) {
+        for (const [field, entry] of fieldMap) {
+          if (entry.delta !== 0 || entry.mustEmit) {
+            pipeline.hincrby(hashKey, field, entry.delta)
+            cmdCursor++
+          }
+        }
+      }
+
+      // 2. INCRBYFLOAT（创建/累加所有费用浮点键，并记录结果索引）
+      for (const [floatKey, entry] of batch.floatIncrements) {
+        entry.cmdIndex = cmdCursor
+        pipeline.incrbyfloat(floatKey, entry.delta)
+        cmdCursor++
+      }
+
+      // 3. SADD（首次加入索引集合）
+      for (const [indexKey, members] of batch.sadds) {
+        for (const member of members) {
+          pipeline.sadd(indexKey, member)
+          cmdCursor++
+        }
+      }
+
+      // 4. DEL :empty（首次写入某时间窗口索引时清理空标记）
+      for (const delKey of batch.dels) {
+        pipeline.del(delKey)
+        cmdCursor++
+      }
+
+      // 5. EXPIRE（确保目标 Hash / String / Set 已创建后再设置 TTL）
+      for (const [expKey, ttlSeconds] of batch.expires) {
+        pipeline.expire(expKey, ttlSeconds)
+        cmdCursor++
+      }
+
+      const results = cmdCursor > 0 ? await pipeline.exec() : []
+
+      if (initSet && Array.isArray(results)) {
+        for (let i = 0; i < results.length; i++) {
+          if (results[i] && results[i][0]) {
+            for (let j = 0; j < batch.newlyInitialized.length; j++) {
+              initSet.delete(batch.newlyInitialized[j])
+            }
+            break
+          }
+        }
+      }
+
+      for (const keyId of batch.costInvalidationKeyIds) {
+        redisInstance.invalidateApiKeyCostCache(keyId)
+      }
+      for (const accountId of batch.accountCostInvalidationIds) {
+        accountDailyCostCache.delete(accountId)
+      }
+
+      for (let i = 0; i < batch.waiters.length; i++) {
+        const waiter = batch.waiters[i]
+        if (waiter.floatKey) {
+          const floatEntry = batch.floatIncrements.get(waiter.floatKey)
+          const val =
+            floatEntry && floatEntry.cmdIndex >= 0 ? results?.[floatEntry.cmdIndex]?.[1] : undefined
+          waiter.resolve(val)
+        } else {
+          waiter.resolve()
+        }
+      }
+    } catch (error) {
+      if (initSet) {
+        for (let i = 0; i < batch.newlyInitialized.length; i++) {
+          initSet.delete(batch.newlyInitialized[i])
+        }
+      }
+      for (let i = 0; i < batch.waiters.length; i++) {
+        batch.waiters[i].reject(error)
+      }
+    }
+  })
+
+  return batch
+}
+
+function batchAddHincrby(batch, hashKey, field, delta, mustEmit) {
+  if (!mustEmit && delta === 0) {
+    return
+  }
+  let fieldMap = batch.hashIncrements.get(hashKey)
+  if (!fieldMap) {
+    fieldMap = new Map()
+    batch.hashIncrements.set(hashKey, fieldMap)
+  }
+  const existing = fieldMap.get(field)
+  if (!existing) {
+    fieldMap.set(field, { delta, mustEmit })
+  } else {
+    existing.delta += delta
+    if (mustEmit) {
+      existing.mustEmit = true
+    }
+  }
+}
+
+function enqueueHashGroup(batch, initSet, groupToken, hashKey, fields) {
+  const isFirstTouch = !initSet || !initSet.has(groupToken)
+  if (isFirstTouch && initSet) {
+    initSet.add(groupToken)
+    batch.newlyInitialized.push(groupToken)
+  }
+  for (let i = 0; i < fields.length; i++) {
+    const [field, delta] = fields[i]
+    batchAddHincrby(batch, hashKey, field, delta, isFirstTouch)
+  }
+}
+
+function enqueueExpireOnce(batch, initSet, key, ttlSeconds) {
+  const expToken = `exp:${key}`
+  if (!initSet || !initSet.has(expToken)) {
+    if (initSet) {
+      initSet.add(expToken)
+      batch.newlyInitialized.push(expToken)
+    }
+    batch.expires.set(key, ttlSeconds)
+  }
+}
+
+function enqueueIndexMemberOnce(
+  batch,
+  initSet,
+  indexKey,
+  member,
+  ttlSeconds = 0,
+  clearEmpty = false
+) {
+  const memberToken = `sadd:${indexKey}\0${member}`
+  if (!initSet || !initSet.has(memberToken)) {
+    if (initSet) {
+      initSet.add(memberToken)
+      batch.newlyInitialized.push(memberToken)
+    }
+    let members = batch.sadds.get(indexKey)
+    if (!members) {
+      members = new Set()
+      batch.sadds.set(indexKey, members)
+    }
+    members.add(member)
+  }
+
+  if (ttlSeconds > 0 || clearEmpty) {
+    const idxToken = `idx:${indexKey}`
+    if (!initSet || !initSet.has(idxToken)) {
+      if (initSet) {
+        initSet.add(idxToken)
+        batch.newlyInitialized.push(idxToken)
+      }
+      if (clearEmpty) {
+        batch.dels.add(`${indexKey}:empty`)
+      }
+      if (ttlSeconds > 0) {
+        batch.expires.set(indexKey, ttlSeconds)
+      }
+    }
+  }
+}
+
+function enqueueFloatIncrement(batch, key, amount) {
+  const numAmount = Number(amount) || 0
+  const existing = batch.floatIncrements.get(key)
+  if (!existing) {
+    batch.floatIncrements.set(key, { delta: numAmount, cmdIndex: -1 })
+  } else {
+    existing.delta += numAmount
+  }
+}
 
 class RedisClient {
   constructor() {
@@ -517,10 +792,15 @@ class RedisClient {
 
   async disconnect() {
     if (this.client) {
+      clearInitializedUsageSet(this.client)
       await this.client.quit()
       this.isConnected = false
       logger.info('👋 Redis disconnected')
     }
+  }
+
+  resetUsageInitCache(client = this.client) {
+    clearInitializedUsageSet(client)
   }
 
   getClient() {
@@ -634,6 +914,7 @@ class RedisClient {
         parsedCache?.clear()
         apiKeyIdToHashes.clear()
         this.invalidateApiKeyCostCache(null)
+        clearInitializedUsageSet(this.client)
       }
       return
     }
@@ -1314,19 +1595,12 @@ class RedisClient {
     realCost = 0, // 真实费用（官方API费用）
     ratedCost = 0 // 计费费用（应用倍率后）
   ) {
-    const key = `usage:${keyId}`
-    const now = new Date()
-    const today = getDateStringInTimezone(now)
-    const tzDate = getDateInTimezone(now)
-    const currentMonth = `${tzDate.getUTCFullYear()}-${String(tzDate.getUTCMonth() + 1).padStart(
-      2,
-      '0'
-    )}`
-    const currentHour = `${today}:${String(getHourInTimezone(now)).padStart(2, '0')}` // 新增小时级别
+    const usageKey = `usage:${keyId}`
+    const { today, currentMonth, currentHour, minuteTimestamp } = getTimezoneParts()
 
     const daily = `usage:daily:${keyId}:${today}`
     const monthly = `usage:monthly:${keyId}:${currentMonth}`
-    const hourly = `usage:hourly:${keyId}:${currentHour}` // 新增小时级别key
+    const hourly = `usage:hourly:${keyId}:${currentHour}`
 
     // 标准化模型名用于统计聚合
     const normalizedModel = this._normalizeModelName(model)
@@ -1334,22 +1608,28 @@ class RedisClient {
     // 按模型统计的键
     const modelDaily = `usage:model:daily:${normalizedModel}:${today}`
     const modelMonthly = `usage:model:monthly:${normalizedModel}:${currentMonth}`
-    const modelHourly = `usage:model:hourly:${normalizedModel}:${currentHour}` // 新增模型小时级别
+    const modelHourly = `usage:model:hourly:${normalizedModel}:${currentHour}`
 
     // API Key级别的模型统计
     const keyModelDaily = `usage:${keyId}:model:daily:${normalizedModel}:${today}`
     const keyModelMonthly = `usage:${keyId}:model:monthly:${normalizedModel}:${currentMonth}`
-    const keyModelHourly = `usage:${keyId}:model:hourly:${normalizedModel}:${currentHour}` // 新增API Key模型小时级别
+    const keyModelHourly = `usage:${keyId}:model:hourly:${normalizedModel}:${currentHour}`
+    const keyModelAlltime = `usage:${keyId}:model:alltime:${normalizedModel}`
 
-    // 新增：系统级分钟统计
-    const minuteTimestamp = Math.floor(now.getTime() / 60000)
+    // 系统级分钟统计
     const systemMinuteKey = `system:metrics:minute:${minuteTimestamp}`
+
+    // 全局预聚合统计
+    const globalDaily = `usage:global:daily:${today}`
+    const globalMonthly = `usage:global:monthly:${currentMonth}`
 
     // 智能处理输入输出token分配
     const finalInputTokens = inputTokens || 0
     const finalOutputTokens = outputTokens || (finalInputTokens > 0 ? 0 : tokens)
     const finalCacheCreateTokens = cacheCreateTokens || 0
     const finalCacheReadTokens = cacheReadTokens || 0
+    const finalEphemeral5mTokens = ephemeral5mTokens || 0
+    const finalEphemeral1hTokens = ephemeral1hTokens || 0
 
     // 重新计算真实的总token数（包括缓存token）
     const totalTokens =
@@ -1357,259 +1637,221 @@ class RedisClient {
     // 核心token（不包括缓存）- 用于与历史数据兼容
     const coreTokens = finalInputTokens + finalOutputTokens
 
-    // 使用Pipeline优化性能
-    const pipeline = this.client.pipeline()
+    const realCostMicro = realCost > 0 ? Math.round(realCost * 1000000) : 0
+    const ratedCostMicro = ratedCost > 0 ? Math.round(ratedCost * 1000000) : 0
+    const metricsWindow = config.system?.metricsWindow || 5
+    const systemMinuteTtl = metricsWindow * 60 * 2
 
-    // 现有的统计保持不变
-    // 核心token统计（保持向后兼容）
-    pipeline.hincrby(key, 'totalTokens', coreTokens)
-    pipeline.hincrby(key, 'totalInputTokens', finalInputTokens)
-    pipeline.hincrby(key, 'totalOutputTokens', finalOutputTokens)
-    // 缓存token统计（新增）
-    pipeline.hincrby(key, 'totalCacheCreateTokens', finalCacheCreateTokens)
-    pipeline.hincrby(key, 'totalCacheReadTokens', finalCacheReadTokens)
-    pipeline.hincrby(key, 'totalAllTokens', totalTokens) // 包含所有类型的总token
-    // 详细缓存类型统计（新增）
-    pipeline.hincrby(key, 'totalEphemeral5mTokens', ephemeral5mTokens)
-    pipeline.hincrby(key, 'totalEphemeral1hTokens', ephemeral1hTokens)
-    // 1M 上下文请求统计（新增）
+    const { client } = this
+    if (!client || typeof client.pipeline !== 'function') {
+      // 兼容极简测试桩（无 pipeline 方法）
+      const fallbackPipe = client.pipeline()
+      await fallbackPipe.exec()
+      return
+    }
+
+    const initSet = getInitializedUsageSet(client)
+    const batch = getOrCreateCounterBatch(this, client)
+
+    const keyWindowFields = [
+      ['tokens', coreTokens],
+      ['inputTokens', finalInputTokens],
+      ['outputTokens', finalOutputTokens],
+      ['cacheCreateTokens', finalCacheCreateTokens],
+      ['cacheReadTokens', finalCacheReadTokens],
+      ['allTokens', totalTokens],
+      ['requests', 1],
+      ['ephemeral5mTokens', finalEphemeral5mTokens],
+      ['ephemeral1hTokens', finalEphemeral1hTokens]
+    ]
+
+    const modelWindowFields = [
+      ['inputTokens', finalInputTokens],
+      ['outputTokens', finalOutputTokens],
+      ['cacheCreateTokens', finalCacheCreateTokens],
+      ['cacheReadTokens', finalCacheReadTokens],
+      ['allTokens', totalTokens],
+      ['requests', 1],
+      ['ephemeral5mTokens', finalEphemeral5mTokens],
+      ['ephemeral1hTokens', finalEphemeral1hTokens]
+    ]
+
+    const globalWindowFields = [
+      ['requests', 1],
+      ['inputTokens', finalInputTokens],
+      ['outputTokens', finalOutputTokens],
+      ['cacheCreateTokens', finalCacheCreateTokens],
+      ['cacheReadTokens', finalCacheReadTokens],
+      ['allTokens', totalTokens],
+      ['ephemeral5mTokens', finalEphemeral5mTokens],
+      ['ephemeral1hTokens', finalEphemeral1hTokens]
+    ]
+
+    // 1. API Key 累计总计
+    enqueueHashGroup(batch, initSet, `h:${usageKey}`, usageKey, [
+      ['totalTokens', coreTokens],
+      ['totalInputTokens', finalInputTokens],
+      ['totalOutputTokens', finalOutputTokens],
+      ['totalCacheCreateTokens', finalCacheCreateTokens],
+      ['totalCacheReadTokens', finalCacheReadTokens],
+      ['totalAllTokens', totalTokens],
+      ['totalEphemeral5mTokens', finalEphemeral5mTokens],
+      ['totalEphemeral1hTokens', finalEphemeral1hTokens],
+      ['totalRequests', 1]
+    ])
     if (isLongContextRequest) {
-      pipeline.hincrby(key, 'totalLongContextInputTokens', finalInputTokens)
-      pipeline.hincrby(key, 'totalLongContextOutputTokens', finalOutputTokens)
-      pipeline.hincrby(key, 'totalLongContextRequests', 1)
+      enqueueHashGroup(batch, initSet, `lc:${usageKey}`, usageKey, [
+        ['totalLongContextInputTokens', finalInputTokens],
+        ['totalLongContextOutputTokens', finalOutputTokens],
+        ['totalLongContextRequests', 1]
+      ])
     }
-    // 请求计数
-    pipeline.hincrby(key, 'totalRequests', 1)
 
-    // 每日统计
-    pipeline.hincrby(daily, 'tokens', coreTokens)
-    pipeline.hincrby(daily, 'inputTokens', finalInputTokens)
-    pipeline.hincrby(daily, 'outputTokens', finalOutputTokens)
-    pipeline.hincrby(daily, 'cacheCreateTokens', finalCacheCreateTokens)
-    pipeline.hincrby(daily, 'cacheReadTokens', finalCacheReadTokens)
-    pipeline.hincrby(daily, 'allTokens', totalTokens)
-    pipeline.hincrby(daily, 'requests', 1)
-    // 详细缓存类型统计
-    pipeline.hincrby(daily, 'ephemeral5mTokens', ephemeral5mTokens)
-    pipeline.hincrby(daily, 'ephemeral1hTokens', ephemeral1hTokens)
-    // 1M 上下文请求统计
+    // 2. API Key 每日 / 每月 / 每小时
+    enqueueHashGroup(batch, initSet, `h:${daily}`, daily, keyWindowFields)
     if (isLongContextRequest) {
-      pipeline.hincrby(daily, 'longContextInputTokens', finalInputTokens)
-      pipeline.hincrby(daily, 'longContextOutputTokens', finalOutputTokens)
-      pipeline.hincrby(daily, 'longContextRequests', 1)
+      enqueueHashGroup(batch, initSet, `lc:${daily}`, daily, [
+        ['longContextInputTokens', finalInputTokens],
+        ['longContextOutputTokens', finalOutputTokens],
+        ['longContextRequests', 1]
+      ])
+    }
+    enqueueExpireOnce(batch, initSet, daily, 86400 * 32)
+
+    enqueueHashGroup(batch, initSet, `h:${monthly}`, monthly, keyWindowFields)
+    enqueueExpireOnce(batch, initSet, monthly, 86400 * 365)
+
+    enqueueHashGroup(batch, initSet, `h:${hourly}`, hourly, keyWindowFields)
+    enqueueExpireOnce(batch, initSet, hourly, 86400 * 7)
+
+    // 3. 全局模型 每日 / 每月 / 每小时
+    enqueueHashGroup(batch, initSet, `h:${modelDaily}`, modelDaily, modelWindowFields)
+    enqueueExpireOnce(batch, initSet, modelDaily, 86400 * 32)
+
+    enqueueHashGroup(batch, initSet, `h:${modelMonthly}`, modelMonthly, modelWindowFields)
+    enqueueExpireOnce(batch, initSet, modelMonthly, 86400 * 365)
+
+    enqueueHashGroup(batch, initSet, `h:${modelHourly}`, modelHourly, modelWindowFields)
+    enqueueExpireOnce(batch, initSet, modelHourly, 86400 * 7)
+
+    // 4. API Key × 模型 每日 / 每月 / 每小时 / 全量（含微美元费用统计）
+    const keyModelTargets = [
+      [keyModelDaily, 86400 * 32, modelWindowFields],
+      [keyModelMonthly, 86400 * 365, modelWindowFields],
+      [keyModelHourly, 86400 * 7, modelWindowFields],
+      [
+        keyModelAlltime,
+        0,
+        [
+          ['inputTokens', finalInputTokens],
+          ['outputTokens', finalOutputTokens],
+          ['cacheCreateTokens', finalCacheCreateTokens],
+          ['cacheReadTokens', finalCacheReadTokens],
+          ['requests', 1],
+          ['ephemeral5mTokens', finalEphemeral5mTokens],
+          ['ephemeral1hTokens', finalEphemeral1hTokens]
+        ]
+      ]
+    ]
+
+    for (let i = 0; i < keyModelTargets.length; i++) {
+      const [targetKey, ttlSec, fields] = keyModelTargets[i]
+      enqueueHashGroup(batch, initSet, `h:${targetKey}`, targetKey, fields)
+      if (realCost > 0) {
+        enqueueHashGroup(batch, initSet, `rc:${targetKey}`, targetKey, [
+          ['realCostMicro', realCostMicro]
+        ])
+      }
+      if (ratedCost > 0) {
+        enqueueHashGroup(batch, initSet, `tc:${targetKey}`, targetKey, [
+          ['ratedCostMicro', ratedCostMicro]
+        ])
+      }
+      if (ttlSec > 0) {
+        enqueueExpireOnce(batch, initSet, targetKey, ttlSec)
+      }
     }
 
-    // 每月统计
-    pipeline.hincrby(monthly, 'tokens', coreTokens)
-    pipeline.hincrby(monthly, 'inputTokens', finalInputTokens)
-    pipeline.hincrby(monthly, 'outputTokens', finalOutputTokens)
-    pipeline.hincrby(monthly, 'cacheCreateTokens', finalCacheCreateTokens)
-    pipeline.hincrby(monthly, 'cacheReadTokens', finalCacheReadTokens)
-    pipeline.hincrby(monthly, 'allTokens', totalTokens)
-    pipeline.hincrby(monthly, 'requests', 1)
-    // 详细缓存类型统计
-    pipeline.hincrby(monthly, 'ephemeral5mTokens', ephemeral5mTokens)
-    pipeline.hincrby(monthly, 'ephemeral1hTokens', ephemeral1hTokens)
+    // 5. 系统级分钟统计
+    enqueueHashGroup(batch, initSet, `h:${systemMinuteKey}`, systemMinuteKey, [
+      ['requests', 1],
+      ['totalTokens', totalTokens],
+      ['inputTokens', finalInputTokens],
+      ['outputTokens', finalOutputTokens],
+      ['cacheCreateTokens', finalCacheCreateTokens],
+      ['cacheReadTokens', finalCacheReadTokens]
+    ])
+    enqueueExpireOnce(batch, initSet, systemMinuteKey, systemMinuteTtl)
 
-    // 按模型统计 - 每日
-    pipeline.hincrby(modelDaily, 'inputTokens', finalInputTokens)
-    pipeline.hincrby(modelDaily, 'outputTokens', finalOutputTokens)
-    pipeline.hincrby(modelDaily, 'cacheCreateTokens', finalCacheCreateTokens)
-    pipeline.hincrby(modelDaily, 'cacheReadTokens', finalCacheReadTokens)
-    pipeline.hincrby(modelDaily, 'allTokens', totalTokens)
-    pipeline.hincrby(modelDaily, 'requests', 1)
-    // 详细缓存类型统计
-    pipeline.hincrby(modelDaily, 'ephemeral5mTokens', ephemeral5mTokens)
-    pipeline.hincrby(modelDaily, 'ephemeral1hTokens', ephemeral1hTokens)
+    // 6. 索引集合（仅在该窗口/成员首次出现时发送 SADD / DEL :empty / EXPIRE）
+    const keyModelMember = `${keyId}:${normalizedModel}`
+    enqueueIndexMemberOnce(batch, initSet, `usage:daily:index:${today}`, keyId, 86400 * 32, true)
+    enqueueIndexMemberOnce(
+      batch,
+      initSet,
+      `usage:hourly:index:${currentHour}`,
+      keyId,
+      86400 * 7,
+      true
+    )
+    enqueueIndexMemberOnce(
+      batch,
+      initSet,
+      `usage:model:daily:index:${today}`,
+      normalizedModel,
+      86400 * 32,
+      true
+    )
+    enqueueIndexMemberOnce(
+      batch,
+      initSet,
+      `usage:model:hourly:index:${currentHour}`,
+      normalizedModel,
+      86400 * 7,
+      true
+    )
+    enqueueIndexMemberOnce(
+      batch,
+      initSet,
+      `usage:model:monthly:index:${currentMonth}`,
+      normalizedModel,
+      86400 * 365,
+      true
+    )
+    enqueueIndexMemberOnce(batch, initSet, 'usage:model:monthly:months', currentMonth, 0, false)
+    enqueueIndexMemberOnce(
+      batch,
+      initSet,
+      `usage:keymodel:daily:index:${today}`,
+      keyModelMember,
+      86400 * 32,
+      true
+    )
+    enqueueIndexMemberOnce(
+      batch,
+      initSet,
+      `usage:keymodel:hourly:index:${currentHour}`,
+      keyModelMember,
+      86400 * 7,
+      true
+    )
 
-    // 按模型统计 - 每月
-    pipeline.hincrby(modelMonthly, 'inputTokens', finalInputTokens)
-    pipeline.hincrby(modelMonthly, 'outputTokens', finalOutputTokens)
-    pipeline.hincrby(modelMonthly, 'cacheCreateTokens', finalCacheCreateTokens)
-    pipeline.hincrby(modelMonthly, 'cacheReadTokens', finalCacheReadTokens)
-    pipeline.hincrby(modelMonthly, 'allTokens', totalTokens)
-    pipeline.hincrby(modelMonthly, 'requests', 1)
-    // 详细缓存类型统计
-    pipeline.hincrby(modelMonthly, 'ephemeral5mTokens', ephemeral5mTokens)
-    pipeline.hincrby(modelMonthly, 'ephemeral1hTokens', ephemeral1hTokens)
+    // 7. 全局预聚合统计
+    enqueueHashGroup(
+      batch,
+      initSet,
+      'h:usage:global:total',
+      'usage:global:total',
+      globalWindowFields
+    )
+    enqueueHashGroup(batch, initSet, `h:${globalDaily}`, globalDaily, globalWindowFields)
+    enqueueExpireOnce(batch, initSet, globalDaily, 86400 * 32)
+    enqueueHashGroup(batch, initSet, `h:${globalMonthly}`, globalMonthly, globalWindowFields)
+    enqueueExpireOnce(batch, initSet, globalMonthly, 86400 * 365)
 
-    // API Key级别的模型统计 - 每日
-    pipeline.hincrby(keyModelDaily, 'inputTokens', finalInputTokens)
-    pipeline.hincrby(keyModelDaily, 'outputTokens', finalOutputTokens)
-    pipeline.hincrby(keyModelDaily, 'cacheCreateTokens', finalCacheCreateTokens)
-    pipeline.hincrby(keyModelDaily, 'cacheReadTokens', finalCacheReadTokens)
-    pipeline.hincrby(keyModelDaily, 'allTokens', totalTokens)
-    pipeline.hincrby(keyModelDaily, 'requests', 1)
-    // 详细缓存类型统计
-    pipeline.hincrby(keyModelDaily, 'ephemeral5mTokens', ephemeral5mTokens)
-    pipeline.hincrby(keyModelDaily, 'ephemeral1hTokens', ephemeral1hTokens)
-    // 费用统计（使用整数存储，单位：微美元，1美元=1000000微美元）
-    if (realCost > 0) {
-      pipeline.hincrby(keyModelDaily, 'realCostMicro', Math.round(realCost * 1000000))
-    }
-    if (ratedCost > 0) {
-      pipeline.hincrby(keyModelDaily, 'ratedCostMicro', Math.round(ratedCost * 1000000))
-    }
-
-    // API Key级别的模型统计 - 每月
-    pipeline.hincrby(keyModelMonthly, 'inputTokens', finalInputTokens)
-    pipeline.hincrby(keyModelMonthly, 'outputTokens', finalOutputTokens)
-    pipeline.hincrby(keyModelMonthly, 'cacheCreateTokens', finalCacheCreateTokens)
-    pipeline.hincrby(keyModelMonthly, 'cacheReadTokens', finalCacheReadTokens)
-    pipeline.hincrby(keyModelMonthly, 'allTokens', totalTokens)
-    pipeline.hincrby(keyModelMonthly, 'requests', 1)
-    // 详细缓存类型统计
-    pipeline.hincrby(keyModelMonthly, 'ephemeral5mTokens', ephemeral5mTokens)
-    pipeline.hincrby(keyModelMonthly, 'ephemeral1hTokens', ephemeral1hTokens)
-    // 费用统计
-    if (realCost > 0) {
-      pipeline.hincrby(keyModelMonthly, 'realCostMicro', Math.round(realCost * 1000000))
-    }
-    if (ratedCost > 0) {
-      pipeline.hincrby(keyModelMonthly, 'ratedCostMicro', Math.round(ratedCost * 1000000))
-    }
-
-    // API Key级别的模型统计 - 所有时间（无 TTL）
-    const keyModelAlltime = `usage:${keyId}:model:alltime:${normalizedModel}`
-    pipeline.hincrby(keyModelAlltime, 'inputTokens', finalInputTokens)
-    pipeline.hincrby(keyModelAlltime, 'outputTokens', finalOutputTokens)
-    pipeline.hincrby(keyModelAlltime, 'cacheCreateTokens', finalCacheCreateTokens)
-    pipeline.hincrby(keyModelAlltime, 'cacheReadTokens', finalCacheReadTokens)
-    pipeline.hincrby(keyModelAlltime, 'requests', 1)
-    // 详细缓存类型统计
-    pipeline.hincrby(keyModelAlltime, 'ephemeral5mTokens', ephemeral5mTokens)
-    pipeline.hincrby(keyModelAlltime, 'ephemeral1hTokens', ephemeral1hTokens)
-    // 费用统计
-    if (realCost > 0) {
-      pipeline.hincrby(keyModelAlltime, 'realCostMicro', Math.round(realCost * 1000000))
-    }
-    if (ratedCost > 0) {
-      pipeline.hincrby(keyModelAlltime, 'ratedCostMicro', Math.round(ratedCost * 1000000))
-    }
-
-    // 小时级别统计
-    pipeline.hincrby(hourly, 'tokens', coreTokens)
-    pipeline.hincrby(hourly, 'inputTokens', finalInputTokens)
-    pipeline.hincrby(hourly, 'outputTokens', finalOutputTokens)
-    pipeline.hincrby(hourly, 'cacheCreateTokens', finalCacheCreateTokens)
-    pipeline.hincrby(hourly, 'cacheReadTokens', finalCacheReadTokens)
-    pipeline.hincrby(hourly, 'allTokens', totalTokens)
-    pipeline.hincrby(hourly, 'requests', 1)
-    // 详细缓存类型统计
-    pipeline.hincrby(hourly, 'ephemeral5mTokens', ephemeral5mTokens)
-    pipeline.hincrby(hourly, 'ephemeral1hTokens', ephemeral1hTokens)
-
-    // 按模型统计 - 每小时
-    pipeline.hincrby(modelHourly, 'inputTokens', finalInputTokens)
-    pipeline.hincrby(modelHourly, 'outputTokens', finalOutputTokens)
-    pipeline.hincrby(modelHourly, 'cacheCreateTokens', finalCacheCreateTokens)
-    pipeline.hincrby(modelHourly, 'cacheReadTokens', finalCacheReadTokens)
-    pipeline.hincrby(modelHourly, 'allTokens', totalTokens)
-    pipeline.hincrby(modelHourly, 'requests', 1)
-    // 详细缓存类型统计
-    pipeline.hincrby(modelHourly, 'ephemeral5mTokens', ephemeral5mTokens)
-    pipeline.hincrby(modelHourly, 'ephemeral1hTokens', ephemeral1hTokens)
-
-    // API Key级别的模型统计 - 每小时
-    pipeline.hincrby(keyModelHourly, 'inputTokens', finalInputTokens)
-    pipeline.hincrby(keyModelHourly, 'outputTokens', finalOutputTokens)
-    pipeline.hincrby(keyModelHourly, 'cacheCreateTokens', finalCacheCreateTokens)
-    pipeline.hincrby(keyModelHourly, 'cacheReadTokens', finalCacheReadTokens)
-    pipeline.hincrby(keyModelHourly, 'allTokens', totalTokens)
-    pipeline.hincrby(keyModelHourly, 'requests', 1)
-    // 详细缓存类型统计
-    pipeline.hincrby(keyModelHourly, 'ephemeral5mTokens', ephemeral5mTokens)
-    pipeline.hincrby(keyModelHourly, 'ephemeral1hTokens', ephemeral1hTokens)
-    // 费用统计
-    if (realCost > 0) {
-      pipeline.hincrby(keyModelHourly, 'realCostMicro', Math.round(realCost * 1000000))
-    }
-    if (ratedCost > 0) {
-      pipeline.hincrby(keyModelHourly, 'ratedCostMicro', Math.round(ratedCost * 1000000))
-    }
-
-    // 新增：系统级分钟统计
-    pipeline.hincrby(systemMinuteKey, 'requests', 1)
-    pipeline.hincrby(systemMinuteKey, 'totalTokens', totalTokens)
-    pipeline.hincrby(systemMinuteKey, 'inputTokens', finalInputTokens)
-    pipeline.hincrby(systemMinuteKey, 'outputTokens', finalOutputTokens)
-    pipeline.hincrby(systemMinuteKey, 'cacheCreateTokens', finalCacheCreateTokens)
-    pipeline.hincrby(systemMinuteKey, 'cacheReadTokens', finalCacheReadTokens)
-
-    // 设置过期时间
-    pipeline.expire(daily, 86400 * 32) // 32天过期
-    pipeline.expire(monthly, 86400 * 365) // 1年过期
-    pipeline.expire(hourly, 86400 * 7) // 小时统计7天过期
-    pipeline.expire(modelDaily, 86400 * 32) // 模型每日统计32天过期
-    pipeline.expire(modelMonthly, 86400 * 365) // 模型每月统计1年过期
-    pipeline.expire(modelHourly, 86400 * 7) // 模型小时统计7天过期
-    pipeline.expire(keyModelDaily, 86400 * 32) // API Key模型每日统计32天过期
-    pipeline.expire(keyModelMonthly, 86400 * 365) // API Key模型每月统计1年过期
-    pipeline.expire(keyModelHourly, 86400 * 7) // API Key模型小时统计7天过期
-
-    // 系统级分钟统计的过期时间（窗口时间的2倍，默认5分钟）
-    const configLocal = require('../../config/config')
-    const metricsWindow = configLocal.system?.metricsWindow || 5
-    pipeline.expire(systemMinuteKey, metricsWindow * 60 * 2)
-
-    // 添加索引（用于快速查询，避免 SCAN）
-    pipeline.sadd(`usage:daily:index:${today}`, keyId)
-    pipeline.sadd(`usage:hourly:index:${currentHour}`, keyId)
-    pipeline.sadd(`usage:model:daily:index:${today}`, normalizedModel)
-    pipeline.sadd(`usage:model:hourly:index:${currentHour}`, normalizedModel)
-    pipeline.sadd(`usage:model:monthly:index:${currentMonth}`, normalizedModel)
-    pipeline.sadd('usage:model:monthly:months', currentMonth) // 全局月份索引
-    pipeline.sadd(`usage:keymodel:daily:index:${today}`, `${keyId}:${normalizedModel}`)
-    pipeline.sadd(`usage:keymodel:hourly:index:${currentHour}`, `${keyId}:${normalizedModel}`)
-    // 清理空标记（有新数据时）
-    pipeline.del(`usage:daily:index:${today}:empty`)
-    pipeline.del(`usage:hourly:index:${currentHour}:empty`)
-    pipeline.del(`usage:model:daily:index:${today}:empty`)
-    pipeline.del(`usage:model:hourly:index:${currentHour}:empty`)
-    pipeline.del(`usage:model:monthly:index:${currentMonth}:empty`)
-    pipeline.del(`usage:keymodel:daily:index:${today}:empty`)
-    pipeline.del(`usage:keymodel:hourly:index:${currentHour}:empty`)
-    // 索引过期时间
-    pipeline.expire(`usage:daily:index:${today}`, 86400 * 32)
-    pipeline.expire(`usage:hourly:index:${currentHour}`, 86400 * 7)
-    pipeline.expire(`usage:model:daily:index:${today}`, 86400 * 32)
-    pipeline.expire(`usage:model:hourly:index:${currentHour}`, 86400 * 7)
-    pipeline.expire(`usage:model:monthly:index:${currentMonth}`, 86400 * 365)
-    pipeline.expire(`usage:keymodel:daily:index:${today}`, 86400 * 32)
-    pipeline.expire(`usage:keymodel:hourly:index:${currentHour}`, 86400 * 7)
-
-    // 全局预聚合统计
-    const globalDaily = `usage:global:daily:${today}`
-    const globalMonthly = `usage:global:monthly:${currentMonth}`
-    pipeline.hincrby('usage:global:total', 'requests', 1)
-    pipeline.hincrby('usage:global:total', 'inputTokens', finalInputTokens)
-    pipeline.hincrby('usage:global:total', 'outputTokens', finalOutputTokens)
-    pipeline.hincrby('usage:global:total', 'cacheCreateTokens', finalCacheCreateTokens)
-    pipeline.hincrby('usage:global:total', 'cacheReadTokens', finalCacheReadTokens)
-    pipeline.hincrby('usage:global:total', 'allTokens', totalTokens)
-    pipeline.hincrby('usage:global:total', 'ephemeral5mTokens', ephemeral5mTokens)
-    pipeline.hincrby('usage:global:total', 'ephemeral1hTokens', ephemeral1hTokens)
-    pipeline.hincrby(globalDaily, 'requests', 1)
-    pipeline.hincrby(globalDaily, 'inputTokens', finalInputTokens)
-    pipeline.hincrby(globalDaily, 'outputTokens', finalOutputTokens)
-    pipeline.hincrby(globalDaily, 'cacheCreateTokens', finalCacheCreateTokens)
-    pipeline.hincrby(globalDaily, 'cacheReadTokens', finalCacheReadTokens)
-    pipeline.hincrby(globalDaily, 'allTokens', totalTokens)
-    pipeline.hincrby(globalDaily, 'ephemeral5mTokens', ephemeral5mTokens)
-    pipeline.hincrby(globalDaily, 'ephemeral1hTokens', ephemeral1hTokens)
-    pipeline.hincrby(globalMonthly, 'requests', 1)
-    pipeline.hincrby(globalMonthly, 'inputTokens', finalInputTokens)
-    pipeline.hincrby(globalMonthly, 'outputTokens', finalOutputTokens)
-    pipeline.hincrby(globalMonthly, 'cacheCreateTokens', finalCacheCreateTokens)
-    pipeline.hincrby(globalMonthly, 'cacheReadTokens', finalCacheReadTokens)
-    pipeline.hincrby(globalMonthly, 'allTokens', totalTokens)
-    pipeline.hincrby(globalMonthly, 'ephemeral5mTokens', ephemeral5mTokens)
-    pipeline.hincrby(globalMonthly, 'ephemeral1hTokens', ephemeral1hTokens)
-    pipeline.expire(globalDaily, 86400 * 32)
-    pipeline.expire(globalMonthly, 86400 * 365)
-
-    // 执行Pipeline
-    await pipeline.exec()
+    return new Promise((resolve, reject) => {
+      batch.waiters.push({ resolve, reject, floatKey: null })
+    })
   }
 
   // 📊 记录账户级别的使用统计
@@ -1625,14 +1867,7 @@ class RedisClient {
     model = 'unknown',
     isLongContextRequest = false
   ) {
-    const now = new Date()
-    const today = getDateStringInTimezone(now)
-    const tzDate = getDateInTimezone(now)
-    const currentMonth = `${tzDate.getUTCFullYear()}-${String(tzDate.getUTCMonth() + 1).padStart(
-      2,
-      '0'
-    )}`
-    const currentHour = `${today}:${String(getHourInTimezone(now)).padStart(2, '0')}`
+    const { today, currentMonth, currentHour } = getTimezoneParts()
 
     // 账户级别统计的键
     const accountKey = `account_usage:${accountId}`
@@ -1659,155 +1894,268 @@ class RedisClient {
       finalInputTokens + finalOutputTokens + finalCacheCreateTokens + finalCacheReadTokens
     const coreTokens = finalInputTokens + finalOutputTokens
 
-    // 🚀 使用单次 pipeline 批量发送（原为 ~95 个独立 Promise.all 命令），并在写入前后失效每日费用缓存
     accountDailyCostCache.delete(accountId)
-    const target = typeof this.client.pipeline === 'function' ? this.client.pipeline() : this.client
+
+    const { client } = this
+    if (client && typeof client.pipeline === 'function') {
+      const initSet = getInitializedUsageSet(client)
+      const batch = getOrCreateCounterBatch(this, client)
+      batch.accountCostInvalidationIds.add(accountId)
+
+      const accountWindowFields = [
+        ['tokens', coreTokens],
+        ['inputTokens', finalInputTokens],
+        ['outputTokens', finalOutputTokens],
+        ['cacheCreateTokens', finalCacheCreateTokens],
+        ['cacheReadTokens', finalCacheReadTokens],
+        ['ephemeral5mTokens', finalEphemeral5mTokens],
+        ['ephemeral1hTokens', finalEphemeral1hTokens],
+        ['allTokens', actualTotalTokens],
+        ['requests', 1]
+      ]
+
+      const accountModelFields = [
+        ['inputTokens', finalInputTokens],
+        ['outputTokens', finalOutputTokens],
+        ['cacheCreateTokens', finalCacheCreateTokens],
+        ['cacheReadTokens', finalCacheReadTokens],
+        ['ephemeral5mTokens', finalEphemeral5mTokens],
+        ['ephemeral1hTokens', finalEphemeral1hTokens],
+        ['allTokens', actualTotalTokens],
+        ['requests', 1]
+      ]
+
+      enqueueHashGroup(batch, initSet, `h:${accountKey}`, accountKey, [
+        ['totalTokens', coreTokens],
+        ['totalInputTokens', finalInputTokens],
+        ['totalOutputTokens', finalOutputTokens],
+        ['totalCacheCreateTokens', finalCacheCreateTokens],
+        ['totalCacheReadTokens', finalCacheReadTokens],
+        ['totalEphemeral5mTokens', finalEphemeral5mTokens],
+        ['totalEphemeral1hTokens', finalEphemeral1hTokens],
+        ['totalAllTokens', actualTotalTokens],
+        ['totalRequests', 1]
+      ])
+
+      enqueueHashGroup(batch, initSet, `h:${accountDaily}`, accountDaily, accountWindowFields)
+      enqueueExpireOnce(batch, initSet, accountDaily, 86400 * 32)
+
+      enqueueHashGroup(batch, initSet, `h:${accountMonthly}`, accountMonthly, accountWindowFields)
+      enqueueExpireOnce(batch, initSet, accountMonthly, 86400 * 365)
+
+      enqueueHashGroup(batch, initSet, `h:${accountHourly}`, accountHourly, accountWindowFields)
+      enqueueHashGroup(batch, initSet, `hm:${accountHourly}\0${normalizedModel}`, accountHourly, [
+        [`model:${normalizedModel}:inputTokens`, finalInputTokens],
+        [`model:${normalizedModel}:outputTokens`, finalOutputTokens],
+        [`model:${normalizedModel}:cacheCreateTokens`, finalCacheCreateTokens],
+        [`model:${normalizedModel}:cacheReadTokens`, finalCacheReadTokens],
+        [`model:${normalizedModel}:ephemeral5mTokens`, finalEphemeral5mTokens],
+        [`model:${normalizedModel}:ephemeral1hTokens`, finalEphemeral1hTokens],
+        [`model:${normalizedModel}:allTokens`, actualTotalTokens],
+        [`model:${normalizedModel}:requests`, 1]
+      ])
+      enqueueExpireOnce(batch, initSet, accountHourly, 86400 * 7)
+
+      enqueueHashGroup(
+        batch,
+        initSet,
+        `h:${accountModelDaily}`,
+        accountModelDaily,
+        accountModelFields
+      )
+      enqueueExpireOnce(batch, initSet, accountModelDaily, 86400 * 32)
+
+      enqueueHashGroup(
+        batch,
+        initSet,
+        `h:${accountModelMonthly}`,
+        accountModelMonthly,
+        accountModelFields
+      )
+      enqueueExpireOnce(batch, initSet, accountModelMonthly, 86400 * 365)
+
+      enqueueHashGroup(
+        batch,
+        initSet,
+        `h:${accountModelHourly}`,
+        accountModelHourly,
+        accountModelFields
+      )
+      enqueueExpireOnce(batch, initSet, accountModelHourly, 86400 * 7)
+
+      const accountModelMember = `${accountId}:${normalizedModel}`
+      enqueueIndexMemberOnce(
+        batch,
+        initSet,
+        `account_usage:hourly:index:${currentHour}`,
+        accountId,
+        86400 * 7,
+        true
+      )
+      enqueueIndexMemberOnce(
+        batch,
+        initSet,
+        `account_usage:model:hourly:index:${currentHour}`,
+        accountModelMember,
+        86400 * 7,
+        true
+      )
+      enqueueIndexMemberOnce(
+        batch,
+        initSet,
+        `account_usage:daily:index:${today}`,
+        accountId,
+        86400 * 32,
+        true
+      )
+      enqueueIndexMemberOnce(
+        batch,
+        initSet,
+        `account_usage:model:daily:index:${today}`,
+        accountModelMember,
+        86400 * 32,
+        true
+      )
+
+      if (isLongContextRequest) {
+        enqueueHashGroup(batch, initSet, `lc:${accountKey}`, accountKey, [
+          ['totalLongContextInputTokens', finalInputTokens],
+          ['totalLongContextOutputTokens', finalOutputTokens],
+          ['totalLongContextRequests', 1]
+        ])
+        enqueueHashGroup(batch, initSet, `lc:${accountDaily}`, accountDaily, [
+          ['longContextInputTokens', finalInputTokens],
+          ['longContextOutputTokens', finalOutputTokens],
+          ['longContextRequests', 1]
+        ])
+      }
+
+      return new Promise((resolve, reject) => {
+        batch.waiters.push({ resolve, reject, floatKey: null })
+      })
+    }
+
+    // 无 pipeline 方法的兜底路径
     const operations = [
-      // 账户总体统计
-      target.hincrby(accountKey, 'totalTokens', coreTokens),
-      target.hincrby(accountKey, 'totalInputTokens', finalInputTokens),
-      target.hincrby(accountKey, 'totalOutputTokens', finalOutputTokens),
-      target.hincrby(accountKey, 'totalCacheCreateTokens', finalCacheCreateTokens),
-      target.hincrby(accountKey, 'totalCacheReadTokens', finalCacheReadTokens),
-      target.hincrby(accountKey, 'totalEphemeral5mTokens', finalEphemeral5mTokens),
-      target.hincrby(accountKey, 'totalEphemeral1hTokens', finalEphemeral1hTokens),
-      target.hincrby(accountKey, 'totalAllTokens', actualTotalTokens),
-      target.hincrby(accountKey, 'totalRequests', 1),
-
-      // 账户每日统计
-      target.hincrby(accountDaily, 'tokens', coreTokens),
-      target.hincrby(accountDaily, 'inputTokens', finalInputTokens),
-      target.hincrby(accountDaily, 'outputTokens', finalOutputTokens),
-      target.hincrby(accountDaily, 'cacheCreateTokens', finalCacheCreateTokens),
-      target.hincrby(accountDaily, 'cacheReadTokens', finalCacheReadTokens),
-      target.hincrby(accountDaily, 'ephemeral5mTokens', finalEphemeral5mTokens),
-      target.hincrby(accountDaily, 'ephemeral1hTokens', finalEphemeral1hTokens),
-      target.hincrby(accountDaily, 'allTokens', actualTotalTokens),
-      target.hincrby(accountDaily, 'requests', 1),
-
-      // 账户每月统计
-      target.hincrby(accountMonthly, 'tokens', coreTokens),
-      target.hincrby(accountMonthly, 'inputTokens', finalInputTokens),
-      target.hincrby(accountMonthly, 'outputTokens', finalOutputTokens),
-      target.hincrby(accountMonthly, 'cacheCreateTokens', finalCacheCreateTokens),
-      target.hincrby(accountMonthly, 'cacheReadTokens', finalCacheReadTokens),
-      target.hincrby(accountMonthly, 'ephemeral5mTokens', finalEphemeral5mTokens),
-      target.hincrby(accountMonthly, 'ephemeral1hTokens', finalEphemeral1hTokens),
-      target.hincrby(accountMonthly, 'allTokens', actualTotalTokens),
-      target.hincrby(accountMonthly, 'requests', 1),
-
-      // 账户每小时统计
-      target.hincrby(accountHourly, 'tokens', coreTokens),
-      target.hincrby(accountHourly, 'inputTokens', finalInputTokens),
-      target.hincrby(accountHourly, 'outputTokens', finalOutputTokens),
-      target.hincrby(accountHourly, 'cacheCreateTokens', finalCacheCreateTokens),
-      target.hincrby(accountHourly, 'cacheReadTokens', finalCacheReadTokens),
-      target.hincrby(accountHourly, 'ephemeral5mTokens', finalEphemeral5mTokens),
-      target.hincrby(accountHourly, 'ephemeral1hTokens', finalEphemeral1hTokens),
-      target.hincrby(accountHourly, 'allTokens', actualTotalTokens),
-      target.hincrby(accountHourly, 'requests', 1),
-
-      // 添加模型级别的数据到hourly键中，以支持会话窗口的统计
-      target.hincrby(accountHourly, `model:${normalizedModel}:inputTokens`, finalInputTokens),
-      target.hincrby(accountHourly, `model:${normalizedModel}:outputTokens`, finalOutputTokens),
-      target.hincrby(
+      client.hincrby(accountKey, 'totalTokens', coreTokens),
+      client.hincrby(accountKey, 'totalInputTokens', finalInputTokens),
+      client.hincrby(accountKey, 'totalOutputTokens', finalOutputTokens),
+      client.hincrby(accountKey, 'totalCacheCreateTokens', finalCacheCreateTokens),
+      client.hincrby(accountKey, 'totalCacheReadTokens', finalCacheReadTokens),
+      client.hincrby(accountKey, 'totalEphemeral5mTokens', finalEphemeral5mTokens),
+      client.hincrby(accountKey, 'totalEphemeral1hTokens', finalEphemeral1hTokens),
+      client.hincrby(accountKey, 'totalAllTokens', actualTotalTokens),
+      client.hincrby(accountKey, 'totalRequests', 1),
+      client.hincrby(accountDaily, 'tokens', coreTokens),
+      client.hincrby(accountDaily, 'inputTokens', finalInputTokens),
+      client.hincrby(accountDaily, 'outputTokens', finalOutputTokens),
+      client.hincrby(accountDaily, 'cacheCreateTokens', finalCacheCreateTokens),
+      client.hincrby(accountDaily, 'cacheReadTokens', finalCacheReadTokens),
+      client.hincrby(accountDaily, 'ephemeral5mTokens', finalEphemeral5mTokens),
+      client.hincrby(accountDaily, 'ephemeral1hTokens', finalEphemeral1hTokens),
+      client.hincrby(accountDaily, 'allTokens', actualTotalTokens),
+      client.hincrby(accountDaily, 'requests', 1),
+      client.hincrby(accountMonthly, 'tokens', coreTokens),
+      client.hincrby(accountMonthly, 'inputTokens', finalInputTokens),
+      client.hincrby(accountMonthly, 'outputTokens', finalOutputTokens),
+      client.hincrby(accountMonthly, 'cacheCreateTokens', finalCacheCreateTokens),
+      client.hincrby(accountMonthly, 'cacheReadTokens', finalCacheReadTokens),
+      client.hincrby(accountMonthly, 'ephemeral5mTokens', finalEphemeral5mTokens),
+      client.hincrby(accountMonthly, 'ephemeral1hTokens', finalEphemeral1hTokens),
+      client.hincrby(accountMonthly, 'allTokens', actualTotalTokens),
+      client.hincrby(accountMonthly, 'requests', 1),
+      client.hincrby(accountHourly, 'tokens', coreTokens),
+      client.hincrby(accountHourly, 'inputTokens', finalInputTokens),
+      client.hincrby(accountHourly, 'outputTokens', finalOutputTokens),
+      client.hincrby(accountHourly, 'cacheCreateTokens', finalCacheCreateTokens),
+      client.hincrby(accountHourly, 'cacheReadTokens', finalCacheReadTokens),
+      client.hincrby(accountHourly, 'ephemeral5mTokens', finalEphemeral5mTokens),
+      client.hincrby(accountHourly, 'ephemeral1hTokens', finalEphemeral1hTokens),
+      client.hincrby(accountHourly, 'allTokens', actualTotalTokens),
+      client.hincrby(accountHourly, 'requests', 1),
+      client.hincrby(accountHourly, `model:${normalizedModel}:inputTokens`, finalInputTokens),
+      client.hincrby(accountHourly, `model:${normalizedModel}:outputTokens`, finalOutputTokens),
+      client.hincrby(
         accountHourly,
         `model:${normalizedModel}:cacheCreateTokens`,
         finalCacheCreateTokens
       ),
-      target.hincrby(
+      client.hincrby(
         accountHourly,
         `model:${normalizedModel}:cacheReadTokens`,
         finalCacheReadTokens
       ),
-      target.hincrby(
+      client.hincrby(
         accountHourly,
         `model:${normalizedModel}:ephemeral5mTokens`,
         finalEphemeral5mTokens
       ),
-      target.hincrby(
+      client.hincrby(
         accountHourly,
         `model:${normalizedModel}:ephemeral1hTokens`,
         finalEphemeral1hTokens
       ),
-      target.hincrby(accountHourly, `model:${normalizedModel}:allTokens`, actualTotalTokens),
-      target.hincrby(accountHourly, `model:${normalizedModel}:requests`, 1),
-
-      // 账户按模型统计 - 每日
-      target.hincrby(accountModelDaily, 'inputTokens', finalInputTokens),
-      target.hincrby(accountModelDaily, 'outputTokens', finalOutputTokens),
-      target.hincrby(accountModelDaily, 'cacheCreateTokens', finalCacheCreateTokens),
-      target.hincrby(accountModelDaily, 'cacheReadTokens', finalCacheReadTokens),
-      target.hincrby(accountModelDaily, 'ephemeral5mTokens', finalEphemeral5mTokens),
-      target.hincrby(accountModelDaily, 'ephemeral1hTokens', finalEphemeral1hTokens),
-      target.hincrby(accountModelDaily, 'allTokens', actualTotalTokens),
-      target.hincrby(accountModelDaily, 'requests', 1),
-
-      // 账户按模型统计 - 每月
-      target.hincrby(accountModelMonthly, 'inputTokens', finalInputTokens),
-      target.hincrby(accountModelMonthly, 'outputTokens', finalOutputTokens),
-      target.hincrby(accountModelMonthly, 'cacheCreateTokens', finalCacheCreateTokens),
-      target.hincrby(accountModelMonthly, 'cacheReadTokens', finalCacheReadTokens),
-      target.hincrby(accountModelMonthly, 'ephemeral5mTokens', finalEphemeral5mTokens),
-      target.hincrby(accountModelMonthly, 'ephemeral1hTokens', finalEphemeral1hTokens),
-      target.hincrby(accountModelMonthly, 'allTokens', actualTotalTokens),
-      target.hincrby(accountModelMonthly, 'requests', 1),
-
-      // 账户按模型统计 - 每小时
-      target.hincrby(accountModelHourly, 'inputTokens', finalInputTokens),
-      target.hincrby(accountModelHourly, 'outputTokens', finalOutputTokens),
-      target.hincrby(accountModelHourly, 'cacheCreateTokens', finalCacheCreateTokens),
-      target.hincrby(accountModelHourly, 'cacheReadTokens', finalCacheReadTokens),
-      target.hincrby(accountModelHourly, 'ephemeral5mTokens', finalEphemeral5mTokens),
-      target.hincrby(accountModelHourly, 'ephemeral1hTokens', finalEphemeral1hTokens),
-      target.hincrby(accountModelHourly, 'allTokens', actualTotalTokens),
-      target.hincrby(accountModelHourly, 'requests', 1),
-
-      // 设置过期时间
-      target.expire(accountDaily, 86400 * 32), // 32天过期
-      target.expire(accountMonthly, 86400 * 365), // 1年过期
-      target.expire(accountHourly, 86400 * 7), // 7天过期
-      target.expire(accountModelDaily, 86400 * 32), // 32天过期
-      target.expire(accountModelMonthly, 86400 * 365), // 1年过期
-      target.expire(accountModelHourly, 86400 * 7), // 7天过期
-
-      // 添加索引
-      target.sadd(`account_usage:hourly:index:${currentHour}`, accountId),
-      target.sadd(
+      client.hincrby(accountHourly, `model:${normalizedModel}:allTokens`, actualTotalTokens),
+      client.hincrby(accountHourly, `model:${normalizedModel}:requests`, 1),
+      client.hincrby(accountModelDaily, 'inputTokens', finalInputTokens),
+      client.hincrby(accountModelDaily, 'outputTokens', finalOutputTokens),
+      client.hincrby(accountModelDaily, 'cacheCreateTokens', finalCacheCreateTokens),
+      client.hincrby(accountModelDaily, 'cacheReadTokens', finalCacheReadTokens),
+      client.hincrby(accountModelDaily, 'ephemeral5mTokens', finalEphemeral5mTokens),
+      client.hincrby(accountModelDaily, 'ephemeral1hTokens', finalEphemeral1hTokens),
+      client.hincrby(accountModelDaily, 'allTokens', actualTotalTokens),
+      client.hincrby(accountModelDaily, 'requests', 1),
+      client.hincrby(accountModelMonthly, 'inputTokens', finalInputTokens),
+      client.hincrby(accountModelMonthly, 'outputTokens', finalOutputTokens),
+      client.hincrby(accountModelMonthly, 'cacheCreateTokens', finalCacheCreateTokens),
+      client.hincrby(accountModelMonthly, 'cacheReadTokens', finalCacheReadTokens),
+      client.hincrby(accountModelMonthly, 'ephemeral5mTokens', finalEphemeral5mTokens),
+      client.hincrby(accountModelMonthly, 'ephemeral1hTokens', finalEphemeral1hTokens),
+      client.hincrby(accountModelMonthly, 'allTokens', actualTotalTokens),
+      client.hincrby(accountModelMonthly, 'requests', 1),
+      client.hincrby(accountModelHourly, 'inputTokens', finalInputTokens),
+      client.hincrby(accountModelHourly, 'outputTokens', finalOutputTokens),
+      client.hincrby(accountModelHourly, 'cacheCreateTokens', finalCacheCreateTokens),
+      client.hincrby(accountModelHourly, 'cacheReadTokens', finalCacheReadTokens),
+      client.hincrby(accountModelHourly, 'ephemeral5mTokens', finalEphemeral5mTokens),
+      client.hincrby(accountModelHourly, 'ephemeral1hTokens', finalEphemeral1hTokens),
+      client.hincrby(accountModelHourly, 'allTokens', actualTotalTokens),
+      client.hincrby(accountModelHourly, 'requests', 1),
+      client.expire(accountDaily, 86400 * 32),
+      client.expire(accountMonthly, 86400 * 365),
+      client.expire(accountHourly, 86400 * 7),
+      client.expire(accountModelDaily, 86400 * 32),
+      client.expire(accountModelMonthly, 86400 * 365),
+      client.expire(accountModelHourly, 86400 * 7),
+      client.sadd(`account_usage:hourly:index:${currentHour}`, accountId),
+      client.sadd(
         `account_usage:model:hourly:index:${currentHour}`,
         `${accountId}:${normalizedModel}`
       ),
-      target.expire(`account_usage:hourly:index:${currentHour}`, 86400 * 7),
-      target.expire(`account_usage:model:hourly:index:${currentHour}`, 86400 * 7),
-      // daily 索引
-      target.sadd(`account_usage:daily:index:${today}`, accountId),
-      target.sadd(`account_usage:model:daily:index:${today}`, `${accountId}:${normalizedModel}`),
-      target.expire(`account_usage:daily:index:${today}`, 86400 * 32),
-      target.expire(`account_usage:model:daily:index:${today}`, 86400 * 32),
-      // 清理空标记
-      target.del(`account_usage:hourly:index:${currentHour}:empty`),
-      target.del(`account_usage:model:hourly:index:${currentHour}:empty`),
-      target.del(`account_usage:daily:index:${today}:empty`),
-      target.del(`account_usage:model:daily:index:${today}:empty`)
+      client.expire(`account_usage:hourly:index:${currentHour}`, 86400 * 7),
+      client.expire(`account_usage:model:hourly:index:${currentHour}`, 86400 * 7),
+      client.sadd(`account_usage:daily:index:${today}`, accountId),
+      client.sadd(`account_usage:model:daily:index:${today}`, `${accountId}:${normalizedModel}`),
+      client.expire(`account_usage:daily:index:${today}`, 86400 * 32),
+      client.expire(`account_usage:model:daily:index:${today}`, 86400 * 32),
+      client.del(`account_usage:hourly:index:${currentHour}:empty`),
+      client.del(`account_usage:model:hourly:index:${currentHour}:empty`),
+      client.del(`account_usage:daily:index:${today}:empty`),
+      client.del(`account_usage:model:daily:index:${today}:empty`)
     ]
 
-    // 如果是 1M 上下文请求，添加额外的统计
     if (isLongContextRequest) {
       operations.push(
-        target.hincrby(accountKey, 'totalLongContextInputTokens', finalInputTokens),
-        target.hincrby(accountKey, 'totalLongContextOutputTokens', finalOutputTokens),
-        target.hincrby(accountKey, 'totalLongContextRequests', 1),
-        target.hincrby(accountDaily, 'longContextInputTokens', finalInputTokens),
-        target.hincrby(accountDaily, 'longContextOutputTokens', finalOutputTokens),
-        target.hincrby(accountDaily, 'longContextRequests', 1)
+        client.hincrby(accountKey, 'totalLongContextInputTokens', finalInputTokens),
+        client.hincrby(accountKey, 'totalLongContextOutputTokens', finalOutputTokens),
+        client.hincrby(accountKey, 'totalLongContextRequests', 1),
+        client.hincrby(accountDaily, 'longContextInputTokens', finalInputTokens),
+        client.hincrby(accountDaily, 'longContextOutputTokens', finalOutputTokens),
+        client.hincrby(accountDaily, 'longContextRequests', 1)
       )
     }
 
-    if (target !== this.client) {
-      await target.exec()
-    } else {
-      await Promise.all(operations)
-    }
+    await Promise.all(operations)
     accountDailyCostCache.delete(accountId)
   }
 
@@ -1922,13 +2270,8 @@ class RedisClient {
 
   async getUsageStats(keyId) {
     const totalKey = `usage:${keyId}`
-    const today = getDateStringInTimezone()
+    const { today, currentMonth } = getTimezoneParts()
     const dailyKey = `usage:daily:${keyId}:${today}`
-    const tzDate = getDateInTimezone()
-    const currentMonth = `${tzDate.getUTCFullYear()}-${String(tzDate.getUTCMonth() + 1).padStart(
-      2,
-      '0'
-    )}`
     const monthlyKey = `usage:monthly:${keyId}:${currentMonth}`
 
     const [total, daily, monthly] = await Promise.all([
@@ -2071,13 +2414,7 @@ class RedisClient {
   // amount: 倍率后的成本（用于限额校验）
   // realAmount: 真实成本（用于对账），如果不传则等于 amount
   async incrementDailyCost(keyId, amount, realAmount = null) {
-    const today = getDateStringInTimezone()
-    const tzDate = getDateInTimezone()
-    const currentMonth = `${tzDate.getUTCFullYear()}-${String(tzDate.getUTCMonth() + 1).padStart(
-      2,
-      '0'
-    )}`
-    const currentHour = `${today}:${String(getHourInTimezone(new Date())).padStart(2, '0')}`
+    const { today, currentMonth, currentHour } = getTimezoneParts()
 
     const dailyKey = `usage:cost:daily:${keyId}:${today}`
     const monthlyKey = `usage:cost:monthly:${keyId}:${currentMonth}`
@@ -2095,21 +2432,27 @@ class RedisClient {
 
     this.invalidateApiKeyCostCache(keyId)
     let newDailyTotal
-    if (typeof this.client.pipeline === 'function') {
-      const pipeline = this.client.pipeline()
-      pipeline.incrbyfloat(dailyKey, amount)
-      pipeline.incrbyfloat(monthlyKey, amount)
-      pipeline.incrbyfloat(hourlyKey, amount)
-      pipeline.incrbyfloat(totalKey, amount) // 倍率后总费用（用于限额）
-      pipeline.incrbyfloat(realTotalKey, actualRealAmount) // 真实总费用（用于对账）
-      pipeline.incrbyfloat(realDailyKey, actualRealAmount) // 真实每日费用
-      // 设置过期时间（注意：totalKey 和 realTotalKey 不设置过期时间，保持永久累计）
-      pipeline.expire(dailyKey, 86400 * 30) // 30天
-      pipeline.expire(monthlyKey, 86400 * 90) // 90天
-      pipeline.expire(hourlyKey, 86400 * 7) // 7天
-      pipeline.expire(realDailyKey, 86400 * 30) // 30天
-      const results = await pipeline.exec()
-      newDailyTotal = results?.[0]?.[1]
+    const { client } = this
+    if (client && typeof client.pipeline === 'function') {
+      const initSet = getInitializedUsageSet(client)
+      const batch = getOrCreateCounterBatch(this, client)
+      batch.costInvalidationKeyIds.add(keyId)
+
+      enqueueFloatIncrement(batch, dailyKey, amount)
+      enqueueFloatIncrement(batch, monthlyKey, amount)
+      enqueueFloatIncrement(batch, hourlyKey, amount)
+      enqueueFloatIncrement(batch, totalKey, amount)
+      enqueueFloatIncrement(batch, realTotalKey, actualRealAmount)
+      enqueueFloatIncrement(batch, realDailyKey, actualRealAmount)
+
+      enqueueExpireOnce(batch, initSet, dailyKey, 86400 * 30)
+      enqueueExpireOnce(batch, initSet, monthlyKey, 86400 * 90)
+      enqueueExpireOnce(batch, initSet, hourlyKey, 86400 * 7)
+      enqueueExpireOnce(batch, initSet, realDailyKey, 86400 * 30)
+
+      newDailyTotal = await new Promise((resolve, reject) => {
+        batch.waiters.push({ resolve, reject, floatKey: dailyKey })
+      })
     } else {
       const results = await Promise.all([
         this.client.incrbyfloat(dailyKey, amount),
@@ -2124,21 +2467,15 @@ class RedisClient {
         this.client.expire(realDailyKey, 86400 * 30)
       ])
       newDailyTotal = results[0]
+      this.invalidateApiKeyCostCache(keyId)
     }
-    this.invalidateApiKeyCostCache(keyId)
 
     logger.debug(`💰 Cost incremented successfully, new daily total: $${newDailyTotal}`)
   }
 
   // 💰 获取费用统计（包含倍率成本和真实成本）
   async getCostStats(keyId) {
-    const today = getDateStringInTimezone()
-    const tzDate = getDateInTimezone()
-    const currentMonth = `${tzDate.getUTCFullYear()}-${String(tzDate.getUTCMonth() + 1).padStart(
-      2,
-      '0'
-    )}`
-    const currentHour = `${today}:${String(getHourInTimezone(new Date())).padStart(2, '0')}`
+    const { today, currentMonth, currentHour } = getTimezoneParts()
 
     const [daily, monthly, hourly, total, realTotal, realDaily] = await Promise.all([
       this.client.get(`usage:cost:daily:${keyId}:${today}`),
@@ -2186,20 +2523,36 @@ class RedisClient {
       `💰 Incrementing weekly Opus cost for ${keyId}, period: ${periodStr}, rated: $${amount}, real: $${actualRealAmount}`
     )
 
-    // 使用 pipeline 批量执行，提高性能
+    // 使用微批 pipeline 批量执行并去重重复 EXPIRE，提高性能
     this.invalidateApiKeyCostCache(keyId)
-    const pipeline = this.client.pipeline()
-    pipeline.incrbyfloat(weeklyKey, amount)
-    pipeline.incrbyfloat(totalKey, amount)
-    pipeline.incrbyfloat(realWeeklyKey, actualRealAmount)
-    pipeline.incrbyfloat(realTotalKey, actualRealAmount)
-    // 设置周费用键的过期时间为 2 周
-    pipeline.expire(weeklyKey, 14 * 24 * 3600)
-    pipeline.expire(realWeeklyKey, 14 * 24 * 3600)
+    const { client } = this
+    if (client && typeof client.pipeline === 'function') {
+      const initSet = getInitializedUsageSet(client)
+      const batch = getOrCreateCounterBatch(this, client)
+      batch.costInvalidationKeyIds.add(keyId)
 
-    const results = await pipeline.exec()
-    this.invalidateApiKeyCostCache(keyId)
-    logger.debug(`💰 Opus cost incremented successfully, new weekly total: $${results[0][1]}`)
+      enqueueFloatIncrement(batch, weeklyKey, amount)
+      enqueueFloatIncrement(batch, totalKey, amount)
+      enqueueFloatIncrement(batch, realWeeklyKey, actualRealAmount)
+      enqueueFloatIncrement(batch, realTotalKey, actualRealAmount)
+      enqueueExpireOnce(batch, initSet, weeklyKey, 14 * 24 * 3600)
+      enqueueExpireOnce(batch, initSet, realWeeklyKey, 14 * 24 * 3600)
+
+      const newWeeklyTotal = await new Promise((resolve, reject) => {
+        batch.waiters.push({ resolve, reject, floatKey: weeklyKey })
+      })
+      logger.debug(`💰 Opus cost incremented successfully, new weekly total: $${newWeeklyTotal}`)
+    } else {
+      await Promise.all([
+        this.client.incrbyfloat(weeklyKey, amount),
+        this.client.incrbyfloat(totalKey, amount),
+        this.client.incrbyfloat(realWeeklyKey, actualRealAmount),
+        this.client.incrbyfloat(realTotalKey, actualRealAmount),
+        this.client.expire(weeklyKey, 14 * 24 * 3600),
+        this.client.expire(realWeeklyKey, 14 * 24 * 3600)
+      ])
+      this.invalidateApiKeyCostCache(keyId)
+    }
   }
 
   // 💰 覆盖设置本周 Opus 费用（用于启动回填/迁移，支持自定义周期标识）

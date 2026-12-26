@@ -83,6 +83,11 @@ function createInstrumentedRedisClient() {
       kv.set(key, String(next))
       return next
     },
+    incrby: (key, delta) => {
+      const next = (parseInt(kv.get(key) || '0', 10) || 0) + Number(delta)
+      kv.set(key, String(next))
+      return next
+    },
     incrbyfloat: (key, amount) => {
       const next = (parseFloat(kv.get(key) || '0') || 0) + Number(amount)
       const str = String(next)
@@ -973,6 +978,668 @@ describe('Core Hot-Path Performance & Correctness Suite', () => {
         accountType: 'openai-responses'
       })
       expect(fakeRedis.batchIsTempUnavailable).toHaveBeenCalledTimes(1)
+    })
+  })
+
+  describe('5. Redis Usage Command Deduplication, Micro-Batching & Rate-Limit Pipelining', () => {
+    let redis
+    let rateLimitHelper
+
+    /**
+     * 执行未去重的旧版全量命令序列（作为黄金参考基准，用于逐键逐字段校验 100% 等价性）
+     */
+    async function applyReferenceUsageCall(refRedis, refClient, call) {
+      // 每次重置初始化集合，强制走「首次全量字段 + 全量 EXPIRE/SADD/DEL」路径以模拟旧版每请求全量写入
+      refRedis.resetUsageInitCache(refClient)
+      await refRedis.incrementTokenUsage(
+        call.keyId,
+        call.tokens,
+        call.inputTokens,
+        call.outputTokens,
+        call.cacheCreateTokens,
+        call.cacheReadTokens,
+        call.model,
+        call.ephemeral5mTokens,
+        call.ephemeral1hTokens,
+        call.isLongContextRequest,
+        call.realCost,
+        call.ratedCost
+      )
+      refRedis.resetUsageInitCache(refClient)
+      await refRedis.incrementAccountUsage(
+        call.accountId,
+        call.tokens,
+        call.inputTokens,
+        call.outputTokens,
+        call.cacheCreateTokens,
+        call.cacheReadTokens,
+        call.ephemeral5mTokens,
+        call.ephemeral1hTokens,
+        call.model,
+        call.isLongContextRequest
+      )
+    }
+
+    beforeEach(() => {
+      jest.resetModules()
+      jest.dontMock('../src/models/redis')
+      redis = require('../src/models/redis')
+      rateLimitHelper = require('../src/utils/rateLimitHelper')
+    })
+
+    it('produces 100% identical Redis hashes, index sets, and TTLs while dropping 2nd+ call commands by >70%', async () => {
+      const optClient = createInstrumentedRedisClient()
+      redis.client = optClient
+      redis.isConnected = true
+
+      // 预置 :empty 标记以验证首次写入正确删除空标记、后续写入不再重复发送 DEL
+      const today = redis.getDateStringInTimezone()
+      optClient._stores.kv.set(`usage:daily:index:${today}:empty`, '1')
+      optClient._stores.kv.set(`account_usage:daily:index:${today}:empty`, '1')
+
+      // 第 1 次调用：初始化全部 22 个 Hash（含 0 值基线字段）、全部 SADD 索引、DEL :empty 与 EXPIRE
+      await Promise.all([
+        redis.incrementTokenUsage(
+          'key-diet-1',
+          0,
+          0,
+          0,
+          0,
+          200,
+          'claude-sonnet-4-5-20250929',
+          0,
+          0,
+          false,
+          0,
+          0
+        ),
+        redis.incrementAccountUsage(
+          'acc-diet-1',
+          200,
+          0,
+          0,
+          0,
+          200,
+          0,
+          0,
+          'claude-sonnet-4-5-20250929',
+          false
+        )
+      ])
+      const firstCallCmds = optClient._stats.totalCommands
+      expect(firstCallCmds).toBeGreaterThanOrEqual(235)
+      expect(optClient._stats.roundTrips).toBe(1) // 同轮写入自动合并为单次 pipeline RTT
+      expect(optClient._stores.kv.has(`usage:daily:index:${today}:empty`)).toBe(false)
+      expect(optClient._stores.kv.has(`account_usage:daily:index:${today}:empty`)).toBe(false)
+
+      // 第 2 次顺序调用：跳过全部重复 EXPIRE / SADD / DEL :empty 与 0 增量字段，单次顺序调用命令数即下降 >70%（241 -> 66，-72.6%）
+      optClient._resetStats()
+      await Promise.all([
+        redis.incrementTokenUsage(
+          'key-diet-1',
+          0,
+          0,
+          0,
+          0,
+          200,
+          'claude-sonnet-4-5-20250929',
+          0,
+          0,
+          false,
+          0,
+          0
+        ),
+        redis.incrementAccountUsage(
+          'acc-diet-1',
+          200,
+          0,
+          0,
+          0,
+          200,
+          0,
+          0,
+          'claude-sonnet-4-5-20250929',
+          false
+        )
+      ])
+      const secondCallCmds = optClient._stats.totalCommands
+      expect(secondCallCmds).toBeLessThan(firstCallCmds * 0.3)
+      expect(optClient._stats.byCommand.expire || 0).toBe(0)
+      expect(optClient._stats.byCommand.sadd || 0).toBe(0)
+      expect(optClient._stats.byCommand.del || 0).toBe(0)
+      expect(optClient._stats.roundTrips).toBe(1)
+
+      // 并发稳态批次（含 input + output + cache + 费用 + 多模型 + 多 Key + 1M 长上下文）：每请求命令数进一步降至 <40（>83% 削减），且与全量参考结果逐字节 100% 一致
+      const workload = [
+        {
+          keyId: 'key-diet-1',
+          accountId: 'acc-diet-1',
+          tokens: 0,
+          inputTokens: 0,
+          outputTokens: 0,
+          cacheCreateTokens: 0,
+          cacheReadTokens: 200,
+          ephemeral5mTokens: 0,
+          ephemeral1hTokens: 0,
+          model: 'claude-sonnet-4-5-20250929',
+          isLongContextRequest: false,
+          realCost: 0,
+          ratedCost: 0
+        },
+        {
+          keyId: 'key-diet-1',
+          accountId: 'acc-diet-1',
+          tokens: 0,
+          inputTokens: 0,
+          outputTokens: 0,
+          cacheCreateTokens: 0,
+          cacheReadTokens: 200,
+          ephemeral5mTokens: 0,
+          ephemeral1hTokens: 0,
+          model: 'claude-sonnet-4-5-20250929',
+          isLongContextRequest: false,
+          realCost: 0,
+          ratedCost: 0
+        },
+        ...Array.from({ length: 6 }, (_, idx) => ({
+          keyId: idx === 5 ? 'key-diet-2' : 'key-diet-1',
+          accountId: 'acc-diet-1',
+          tokens: 450,
+          inputTokens: 250,
+          outputTokens: 80,
+          cacheCreateTokens: idx % 2 === 0 ? 40 : 0,
+          cacheReadTokens: 80,
+          ephemeral5mTokens: idx % 2 === 0 ? 40 : 0,
+          ephemeral1hTokens: 0,
+          model: idx === 4 ? 'claude-opus-4-6' : 'claude-sonnet-4-5-20250929',
+          isLongContextRequest: idx === 3,
+          realCost: 0.0045,
+          ratedCost: 0.006
+        }))
+      ]
+
+      optClient._resetStats()
+      await Promise.all(
+        workload
+          .slice(2)
+          .map((call) =>
+            Promise.all([
+              redis.incrementTokenUsage(
+                call.keyId,
+                call.tokens,
+                call.inputTokens,
+                call.outputTokens,
+                call.cacheCreateTokens,
+                call.cacheReadTokens,
+                call.model,
+                call.ephemeral5mTokens,
+                call.ephemeral1hTokens,
+                call.isLongContextRequest,
+                call.realCost,
+                call.ratedCost
+              ),
+              redis.incrementAccountUsage(
+                call.accountId,
+                call.tokens,
+                call.inputTokens,
+                call.outputTokens,
+                call.cacheCreateTokens,
+                call.cacheReadTokens,
+                call.ephemeral5mTokens,
+                call.ephemeral1hTokens,
+                call.model,
+                call.isLongContextRequest
+              )
+            ])
+          )
+      )
+
+      const burstCmdsPerReq = optClient._stats.totalCommands / 6
+      expect(burstCmdsPerReq).toBeLessThan(firstCallCmds * 0.3)
+
+      // 构造独立参考客户端执行每轮全量未去重命令，验证所有 Hash 字段/值、Set 索引成员和 TTL 100% 完全一致
+      const refClient = createInstrumentedRedisClient()
+      refClient._stores.kv.set(`usage:daily:index:${today}:empty`, '1')
+      refClient._stores.kv.set(`account_usage:daily:index:${today}:empty`, '1')
+      redis.client = refClient
+      for (const call of workload) {
+        await applyReferenceUsageCall(redis, refClient, call)
+      }
+
+      expect(optClient._stores.hashes).toEqual(refClient._stores.hashes)
+      expect(optClient._stores.sets).toEqual(refClient._stores.sets)
+      expect(optClient._stores.ttls).toEqual(refClient._stores.ttls)
+      expect(optClient._stores.kv).toEqual(refClient._stores.kv)
+    })
+
+    it('deduplicates EXPIRE in incrementDailyCost/incrementWeeklyOpusCost and pipelines updateRateLimitCounters in 1 RTT', async () => {
+      const client = createInstrumentedRedisClient()
+      redis.client = client
+      redis.isConnected = true
+
+      await redis.incrementDailyCost('k-cost', 1.25, 1.0)
+      expect(client._stats.byCommand.expire).toBe(4)
+
+      client._resetStats()
+      await redis.incrementDailyCost('k-cost', 0.75, 0.5)
+      expect(client._stats.byCommand.expire || 0).toBe(0)
+      expect(client._stats.byCommand.incrbyfloat).toBe(6)
+      expect(parseFloat(client._stores.kv.get('usage:cost:total:k-cost'))).toBeCloseTo(2.0, 6)
+
+      client._resetStats()
+      await redis.incrementWeeklyOpusCost('k-cost', 3.0, 2.5, 1, 0)
+      expect(client._stats.byCommand.expire).toBe(2)
+
+      client._resetStats()
+      await redis.incrementWeeklyOpusCost('k-cost', 1.5, 1.25, 1, 0)
+      expect(client._stats.byCommand.expire || 0).toBe(0)
+      expect(parseFloat(client._stores.kv.get('usage:opus:total:k-cost'))).toBeCloseTo(4.5, 6)
+
+      // updateRateLimitCounters 将 token INCRBY 与 cost INCRBYFLOAT 合并为单次 pipeline RTT
+      client._resetStats()
+      const rlResult = await rateLimitHelper.updateRateLimitCounters(
+        {
+          tokenCountKey: 'rate_limit:tokens:k-cost',
+          costCountKey: 'rate_limit:cost:k-cost'
+        },
+        {
+          inputTokens: 300,
+          outputTokens: 120,
+          cacheCreateTokens: 50,
+          cacheReadTokens: 30
+        },
+        'claude-sonnet-4-5',
+        'k-cost',
+        'claude-official',
+        { realCost: 0.012, ratedCost: 0.015 }
+      )
+      expect(rlResult).toEqual({ totalTokens: 500, totalCost: 0.012, ratedCost: 0.015 })
+      expect(client._stats.roundTrips).toBe(1)
+      expect(client._stores.kv.get('rate_limit:tokens:k-cost')).toBe('500')
+      expect(parseFloat(client._stores.kv.get('rate_limit:cost:k-cost'))).toBeCloseTo(0.015, 6)
+    })
+  })
+
+  describe('6. Express Zero-Copy req.rawBody & Relay Route Compression Bypass (src/app.js)', () => {
+    const http = require('http')
+    const zlib = require('zlib')
+    const express = require('express')
+
+    afterAll(() => {
+      try {
+        const cacheMonitor = require('../src/utils/cacheMonitor')
+        if (cacheMonitor && typeof cacheMonitor.stopMonitoring === 'function') {
+          cacheMonitor.stopMonitoring()
+        }
+      } catch (_err) {
+        // ignore
+      }
+    })
+
+    function sendHttpRequest(port, reqPath, { method = 'GET', headers = {}, body = null } = {}) {
+      return new Promise((resolve, reject) => {
+        const req = http.request(
+          {
+            hostname: '127.0.0.1',
+            port,
+            path: reqPath,
+            method,
+            headers
+          },
+          (res) => {
+            const chunks = []
+            res.on('data', (c) => chunks.push(c))
+            res.on('end', () => {
+              resolve({
+                statusCode: res.statusCode,
+                headers: res.headers,
+                rawBuffer: Buffer.concat(chunks)
+              })
+            })
+          }
+        )
+        req.on('error', reject)
+        if (body !== null) {
+          req.write(body)
+        }
+        req.end()
+      })
+    }
+
+    it('attaches zero-copy req.rawBody Buffer, rejects whitespace-only JSON, bypasses compression on relay routes, and keeps gzip on admin/UI routes', async () => {
+      const Application = require('../src/app')
+
+      expect(Application.shouldBypassCompression('/api/v1/messages')).toBe(true)
+      expect(Application.shouldBypassCompression('/claude/v1/messages')).toBe(true)
+      expect(Application.shouldBypassCompression('/openai/v1/responses')).toBe(true)
+      expect(Application.shouldBypassCompression('/v1/messages')).toBe(true)
+      expect(Application.shouldBypassCompression('/api/event_logging/batch')).toBe(true)
+      expect(Application.shouldBypassCompression('/admin/dashboard')).toBe(false)
+      expect(Application.shouldBypassCompression('/admin-next/assets/app.js')).toBe(false)
+      expect(Application.shouldBypassCompression('/apiStats/api/user-stats')).toBe(false)
+      expect(Application.shouldBypassCompression('/web/auth')).toBe(false)
+      expect(Application.shouldBypassCompression('/users/profile')).toBe(false)
+
+      const app = express()
+      app.use(Application.createCompressionMiddleware())
+      app.use(Application.createJsonBodyMiddleware())
+
+      const largeText = 'claude-relay-payload-'.repeat(200)
+      let capturedRawBody = null
+      let relayWritePatched = null
+
+      app.post('/api/v1/messages', (req, res) => {
+        capturedRawBody = req.rawBody
+        // 若跳过 compression()，res.write 保持原生 http.OutgoingMessage.prototype.write，未被包装
+        relayWritePatched = res.write !== http.ServerResponse.prototype.write
+        res.setHeader('Content-Type', 'application/json')
+        res.send(JSON.stringify({ echoedModel: req.body.model, text: largeText }))
+      })
+
+      app.get('/admin/dashboard', (_req, res) => {
+        res.setHeader('Content-Type', 'application/json')
+        res.send(JSON.stringify({ status: 'ok', payload: largeText }))
+      })
+
+      app.use((err, _req, res, _next) => {
+        res.status(err.status || 400).json({ error: err.message })
+      })
+
+      const server = await new Promise((resolve) => {
+        const srv = app.listen(0, '127.0.0.1', () => resolve(srv))
+      })
+      const { port } = server.address()
+
+      try {
+        const rawJsonStr = JSON.stringify({
+          model: 'claude-opus-4-6',
+          stream: true,
+          messages: [{ role: 'user', content: 'zero-copy rawBody check' }]
+        })
+
+        // 1) Relay route: skips compression() completely + attaches exact req.rawBody Buffer
+        const relayRes = await sendHttpRequest(port, '/api/v1/messages', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'Accept-Encoding': 'gzip'
+          },
+          body: rawJsonStr
+        })
+        expect(relayRes.statusCode).toBe(200)
+        expect(relayRes.headers['content-encoding']).toBeUndefined()
+        expect(relayWritePatched).toBe(false)
+        expect(Buffer.isBuffer(capturedRawBody)).toBe(true)
+        expect(capturedRawBody.toString('utf8')).toBe(rawJsonStr)
+
+        // 2) Whitespace-only body: rejected cleanly by body-parser verify hook (entity.verify.failed -> 403)
+        const wsRes = await sendHttpRequest(port, '/api/v1/messages', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: '   \n\t  '
+        })
+        expect(wsRes.statusCode).toBe(403)
+        expect(JSON.parse(wsRes.rawBuffer.toString('utf8')).error).toContain('empty body')
+
+        // 3) Admin route: keeps gzip compression active
+        const adminRes = await sendHttpRequest(port, '/admin/dashboard', {
+          method: 'GET',
+          headers: { 'Accept-Encoding': 'gzip' }
+        })
+        expect(adminRes.statusCode).toBe(200)
+        expect(adminRes.headers['content-encoding']).toBe('gzip')
+        const decompressed = JSON.parse(zlib.gunzipSync(adminRes.rawBuffer).toString('utf8'))
+        expect(decompressed.status).toBe('ok')
+      } finally {
+        await new Promise((resolve) => server.close(resolve))
+        try {
+          require('../src/utils/cacheMonitor').stopMonitoring?.()
+        } catch (_err) {
+          // ignore
+        }
+      }
+    })
+  })
+
+  describe('7. Lazy Cold Module Loading (/admin, ldapjs, nodemailer) & Pricing Heap Diet', () => {
+    it('does not load ldapjs, nodemailer, or admin sub-routers on cold require and dispatches lazily on demand', async () => {
+      let ldapLoadedOnRequire = true
+      let nodemailerLoadedOnRequire = true
+      let dashboardLoadedOnRequire = true
+      let openaiAccountsLoadedOnRequire = true
+
+      jest.isolateModules(() => {
+        require('../src/services/ldapService')
+        require('../src/services/webhookService')
+        require('../src/routes/admin')
+
+        ldapLoadedOnRequire = Boolean(require.cache[require.resolve('ldapjs')])
+        nodemailerLoadedOnRequire = Boolean(require.cache[require.resolve('nodemailer')])
+        dashboardLoadedOnRequire = Boolean(
+          require.cache[require.resolve('../src/routes/admin/dashboard')]
+        )
+        openaiAccountsLoadedOnRequire = Boolean(
+          require.cache[require.resolve('../src/routes/admin/openaiAccounts')]
+        )
+      })
+
+      expect(ldapLoadedOnRequire).toBe(false)
+      expect(nodemailerLoadedOnRequire).toBe(false)
+      expect(dashboardLoadedOnRequire).toBe(false)
+      expect(openaiAccountsLoadedOnRequire).toBe(false)
+
+      // 验证 /admin 惰性子路由挂载在首次请求时才按需 require 并正常分发
+      let mockOpenaiAdminLoads = 0
+      let adminRouter
+      jest.isolateModules(() => {
+        const express = require('express')
+        const emptySubRouter = () => express.Router()
+        for (const sub of [
+          './apiKeys',
+          './claudeAccounts',
+          './claudeConsoleAccounts',
+          './openaiResponsesAccounts',
+          './dashboard',
+          './usageStats',
+          './accountBalance',
+          './system',
+          './concurrency',
+          './claudeRelayConfig',
+          './sync',
+          './serviceRates',
+          './quotaCards',
+          './errorHistory',
+          './requestDetails',
+          './accountGroups'
+        ]) {
+          jest.doMock(`../src/routes/admin/${sub.slice(2)}`, () => emptySubRouter())
+        }
+        jest.doMock('../src/routes/admin/openaiAccounts', () => {
+          mockOpenaiAdminLoads++
+          const r = express.Router()
+          r.get('/ping', (_req, res) => res.json({ lazyDispatched: true }))
+          return r
+        })
+
+        adminRouter = require('../src/routes/admin')
+        expect(mockOpenaiAdminLoads).toBe(0)
+      })
+
+      const express = require('express')
+      const http = require('http')
+      const app = express()
+      app.use('/admin', adminRouter)
+      const server = await new Promise((resolve) => {
+        const srv = app.listen(0, '127.0.0.1', () => resolve(srv))
+      })
+      const { port } = server.address()
+      try {
+        const body = await new Promise((resolve, reject) => {
+          http
+            .get(`http://127.0.0.1:${port}/admin/openai-accounts/ping`, (res) => {
+              const chunks = []
+              res.on('data', (c) => chunks.push(c))
+              res.on('end', () => resolve(JSON.parse(Buffer.concat(chunks).toString('utf8'))))
+            })
+            .on('error', reject)
+        })
+        expect(body).toEqual({ lazyDispatched: true })
+        expect(mockOpenaiAdminLoads).toBe(1)
+      } finally {
+        await new Promise((resolve) => server.close(resolve))
+        try {
+          require('../src/utils/cacheMonitor').stopMonitoring?.()
+        } catch (_err) {
+          // ignore
+        }
+      }
+
+      // 验证 ldapService.createClient 与 webhookService.sendToSMTP 在实际调用时才按需加载底层模块
+      let ldapCreateCalls = 0
+      jest.isolateModules(() => {
+        jest.doMock('ldapjs', () => ({
+          createClient: jest.fn(() => {
+            ldapCreateCalls++
+            return { on: jest.fn(), unbind: jest.fn() }
+          })
+        }))
+        const ldapService = require('../src/services/ldapService')
+        expect(ldapCreateCalls).toBe(0)
+        ldapService.config = { server: { url: 'ldap://127.0.0.1:389' } }
+        ldapService.createClient()
+        expect(ldapCreateCalls).toBe(1)
+      })
+
+      let smtpSendCalls = 0
+      await new Promise((resolve, reject) => {
+        jest.isolateModules(() => {
+          jest.doMock('nodemailer', () => ({
+            createTransport: jest.fn(() => ({
+              sendMail: jest.fn(async () => {
+                smtpSendCalls++
+                return { messageId: 'lazy-msg-1' }
+              })
+            }))
+          }))
+          const webhookService = require('../src/services/webhookService')
+          expect(smtpSendCalls).toBe(0)
+          webhookService
+            .sendToSMTP({ host: 'smtp.example.com', user: 'a@b.com', to: 'c@d.com' }, 'test', {
+              message: 'hi'
+            })
+            .then(() => {
+              expect(smtpSendCalls).toBe(1)
+              resolve()
+            })
+            .catch(reject)
+        })
+      })
+    })
+
+    it('compacts disk/remote pricingData by >80% while preserving 100% identical costs across Claude & OpenAI models', () => {
+      const fs = require('fs')
+      const path = require('path')
+      const v8 = require('v8')
+      const pricingService = require('../src/services/pricingService')
+      const CostCalculator = require('../src/utils/costCalculator')
+      const modelsConfig = require('../config/models')
+
+      const fallbackPath = path.join(
+        process.cwd(),
+        'resources',
+        'model-pricing',
+        'model_prices_and_context_window.json'
+      )
+      const bundledRaw = JSON.parse(fs.readFileSync(fallbackPath, 'utf8'))
+
+      // 构造模拟远端 LiteLLM 全量目录（附带大量无关第三方渠道与 supported_openai_params 大数组）
+      const simulatedRemoteCatalog = { ...bundledRaw }
+      const verboseParams = [
+        'temperature',
+        'top_p',
+        'max_tokens',
+        'max_completion_tokens',
+        'stream',
+        'stream_options',
+        'tools',
+        'tool_choice',
+        'parallel_tool_calls',
+        'response_format',
+        'reasoning_effort',
+        'seed',
+        'stop',
+        'presence_penalty',
+        'frequency_penalty',
+        'logit_bias',
+        'logprobs',
+        'top_logprobs',
+        'user',
+        'extra_headers'
+      ]
+      for (const entry of Object.values(simulatedRemoteCatalog)) {
+        if (entry && typeof entry === 'object') {
+          entry.supported_openai_params = [...verboseParams]
+          entry.source = 'https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices.json'
+        }
+      }
+      for (let i = 0; i < 400; i++) {
+        simulatedRemoteCatalog[`replicate/sdxl-variant-${i}`] = {
+          input_cost_per_token: 0.000001,
+          output_cost_per_token: 0.000002,
+          litellm_provider: 'replicate',
+          mode: 'image_generation',
+          supported_openai_params: [...verboseParams],
+          source: 'https://replicate.com/pricing'
+        }
+        simulatedRemoteCatalog[`sagemaker/llama-custom-${i}`] = {
+          input_cost_per_token: 0.000001,
+          output_cost_per_token: 0.000002,
+          litellm_provider: 'sagemaker',
+          mode: 'chat',
+          supported_openai_params: [...verboseParams]
+        }
+      }
+
+      const compacted = pricingService._compactPricingData(simulatedRemoteCatalog)
+      const rawBytes = v8.serialize(simulatedRemoteCatalog).length
+      const compactedBytes = v8.serialize(compacted).length
+
+      expect(compactedBytes).toBeLessThan(rawBytes * 0.2) // >80% 体积/堆结构削减
+      expect(compacted['replicate/sdxl-variant-0']).toBeUndefined()
+      expect(compacted['sagemaker/llama-custom-0']).toBeUndefined()
+      expect(compacted['claude-opus-4-6'].supported_openai_params).toBeUndefined()
+      expect(compacted['claude-opus-4-6'].source).toBeUndefined()
+      expect(compacted['claude-opus-4-6'].provider_specific_entry).toEqual({ fast: 6 })
+
+      // 验证全部受支持模型的计费结果在原始字典与压缩字典下 100% 一致
+      const sampleUsage = {
+        input_tokens: 12000,
+        output_tokens: 3000,
+        cache_creation_input_tokens: 2000,
+        cache_read_input_tokens: 8000,
+        cache_creation: {
+          ephemeral_5m_input_tokens: 1500,
+          ephemeral_1h_input_tokens: 500
+        }
+      }
+      const catalogModels = [...modelsConfig.CLAUDE_MODELS, ...modelsConfig.OPENAI_MODELS].map(
+        (m) => m.value
+      )
+
+      pricingService.pricingData = simulatedRemoteCatalog
+      const baselineCosts = catalogModels.map((m) => ({
+        std: CostCalculator.calculateCost(sampleUsage, m, 'priority').costs.total,
+        svc: pricingService.calculateCost(sampleUsage, m).totalCost
+      }))
+
+      pricingService.pricingData = compacted
+      const compactedCosts = catalogModels.map((m) => ({
+        std: CostCalculator.calculateCost(sampleUsage, m, 'priority').costs.total,
+        svc: pricingService.calculateCost(sampleUsage, m).totalCost
+      }))
+
+      expect(compactedCosts).toEqual(baselineCosts)
+      pricingService.cleanup()
     })
   })
 })

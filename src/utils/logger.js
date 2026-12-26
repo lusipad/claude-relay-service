@@ -6,99 +6,256 @@ const path = require('path')
 const fs = require('fs')
 const os = require('os')
 
+// eslint-disable-next-line no-control-regex
+const VALUE_CONTROL_CHAR_REGEX = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g
+// eslint-disable-next-line no-control-regex
+const KEY_CONTROL_CHAR_REGEX = /[\u0000-\u001F\u007F]/g
+const LONE_SURROGATE_REGEX =
+  /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g
+
+const FILTERED_CONSTRUCTORS = new Set([
+  'Socket',
+  'TLSSocket',
+  'HTTPParser',
+  'IncomingMessage',
+  'ServerResponse'
+])
+
+const FAST_PATH_MAX_DEPTH = 2
+const FAST_PATH_MAX_ARRAY_LEN = 32
+const MAX_SERIALIZED_LENGTH = 50000
+
+/**
+ * 单遍 charCodeAt 检查字符串是否包含控制字符或孤立 UTF-16 代理项。
+ * 99.99%+ 的正常可打印/空白字符（含合法 UTF-16 emoji 代理对）在一次线性扫描后直接返回 false，零正则开销。
+ * @param {string} str
+ * @returns {boolean}
+ */
+function needsStringSanitization(str) {
+  if (typeof str !== 'string') {
+    return false
+  }
+  const len = str.length
+  for (let i = 0; i < len; i++) {
+    const c = str.charCodeAt(i)
+    if (c >= 0x20 && c < 0xd800) {
+      if (c === 0x7f) {
+        return true
+      }
+      continue
+    }
+    if (c === 0x09 || c === 0x0a || c === 0x0d || c > 0xdfff) {
+      continue
+    }
+    if (c >= 0xd800 && c <= 0xdbff && i + 1 < len) {
+      const low = str.charCodeAt(i + 1)
+      if (low >= 0xdc00 && low <= 0xdfff) {
+        i++
+        continue
+      }
+    }
+    return true
+  }
+  return false
+}
+
+function needsKeySanitization(key) {
+  const len = key.length
+  for (let i = 0; i < len; i++) {
+    const c = key.charCodeAt(i)
+    if (c <= 0x1f || c === 0x7f || (c >= 0xd800 && c <= 0xdfff)) {
+      return true
+    }
+  }
+  return false
+}
+
+function sanitizeStringValue(value) {
+  if (!needsStringSanitization(value)) {
+    return value
+  }
+  try {
+    return value.replace(VALUE_CONTROL_CHAR_REGEX, '').replace(LONE_SURROGATE_REGEX, '')
+  } catch (error) {
+    return '[Invalid String Data]'
+  }
+}
+
+function sanitizeKeyString(key) {
+  if (typeof key !== 'string' || !needsKeySanitization(key)) {
+    return key
+  }
+  return key.replace(KEY_CONTROL_CHAR_REGEX, '').replace(LONE_SURROGATE_REGEX, '')
+}
+
+/**
+ * 判断对象是否可直接交由原生 JSON.stringify 序列化（无需构建中间克隆树或 WeakSet）。
+ * 仅对浅层纯对象/短数组（depth <= 2）且键值均无特殊控制字符/循环引用/Socket/自定义 toJSON 时返回 true。
+ */
+function canFastStringify(val, maxDepth, depth, root, parent) {
+  if (depth > maxDepth) {
+    return false
+  }
+  if (val === null) {
+    return true
+  }
+  const type = typeof val
+  if (type === 'string') {
+    return !needsStringSanitization(val)
+  }
+  if (type === 'number' || type === 'boolean' || type === 'undefined') {
+    return true
+  }
+  if (type === 'bigint') {
+    return false
+  }
+  if (type !== 'object') {
+    return true
+  }
+
+  // O(1) 祖先指针比较即可覆盖 depth <= 2 内的任何循环引用，无需分配 WeakSet
+  if (val === root || val === parent) {
+    return false
+  }
+  if (depth >= FAST_PATH_MAX_DEPTH || depth >= maxDepth) {
+    // 若在边界深度，仅当空数组或空纯对象时无需继续展开
+    if (Array.isArray(val)) {
+      return val.length === 0 && depth <= maxDepth
+    }
+    const proto = Object.getPrototypeOf(val)
+    if ((proto !== Object.prototype && proto !== null) || typeof val.toJSON === 'function') {
+      return false
+    }
+    for (const k in val) {
+      if (Object.prototype.hasOwnProperty.call(val, k)) {
+        return false
+      }
+    }
+    return true
+  }
+
+  const nextRoot = root === null ? val : root
+
+  if (Array.isArray(val)) {
+    const len = val.length
+    if (len > FAST_PATH_MAX_ARRAY_LEN) {
+      return false
+    }
+    for (let i = 0; i < len; i++) {
+      if (!canFastStringify(val[i], maxDepth, depth + 1, nextRoot, val)) {
+        return false
+      }
+    }
+    return true
+  }
+
+  const proto = Object.getPrototypeOf(val)
+  if ((proto !== Object.prototype && proto !== null) || typeof val.toJSON === 'function') {
+    return false
+  }
+
+  // proto 已确认为 Object.prototype 或 null，原型链上不存在可枚举属性，无需逐键调用 hasOwnProperty
+  for (const k in val) {
+    if (needsKeySanitization(k) || !canFastStringify(val[k], maxDepth, depth + 1, nextRoot, val)) {
+      return false
+    }
+  }
+  return true
+}
+
+function truncateOversizedObject(sourceObj, serializedResult) {
+  const truncated = { ...sourceObj, _truncated: true, _totalChars: serializedResult.length }
+  // 第一轮: 截断单个大字段 (>10KB)
+  for (const [k, v] of Object.entries(truncated)) {
+    if (k.startsWith('_')) {
+      continue
+    }
+    const fieldStr = typeof v === 'string' ? v : JSON.stringify(v)
+    if (fieldStr && fieldStr.length > 10000) {
+      truncated[k] = `${fieldStr.substring(0, 10000)}...[truncated]`
+    }
+  }
+  // 第二轮: 如果总长度仍超 50KB，逐字段缩减到 2KB
+  let secondResult = JSON.stringify(truncated)
+  if (secondResult.length > MAX_SERIALIZED_LENGTH) {
+    for (const [k, v] of Object.entries(truncated)) {
+      if (k.startsWith('_')) {
+        continue
+      }
+      const fieldStr = typeof v === 'string' ? v : JSON.stringify(v)
+      if (fieldStr && fieldStr.length > 2000) {
+        truncated[k] = `${fieldStr.substring(0, 2000)}...[truncated]`
+      }
+    }
+    secondResult = JSON.stringify(truncated)
+  }
+  return secondResult
+}
+
 // 安全的 JSON 序列化函数，处理循环引用和特殊字符
 const safeStringify = (obj, maxDepth = Infinity) => {
-  const seen = new WeakSet()
-
-  const replacer = (key, value, depth = 0) => {
-    if (depth > maxDepth) {
-      return '[Max Depth Reached]'
+  try {
+    // 热路径快速通道：对干净的原始值及浅层普通日志对象直接调用 JSON.stringify，零克隆/零正则/零 WeakSet
+    if (canFastStringify(obj, maxDepth, 0, null, null)) {
+      const fastResult = JSON.stringify(obj)
+      if (
+        fastResult &&
+        fastResult.length > MAX_SERIALIZED_LENGTH &&
+        obj !== null &&
+        typeof obj === 'object'
+      ) {
+        return truncateOversizedObject(obj, fastResult)
+      }
+      return fastResult
     }
 
-    // 处理字符串值，清理可能导致JSON解析错误的特殊字符
-    if (typeof value === 'string') {
-      try {
-        // 移除或转义可能导致JSON解析错误的字符
-        const cleanValue = value
-          // eslint-disable-next-line no-control-regex
-          .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, '') // 移除控制字符
-          .replace(/[\uD800-\uDFFF]/g, '') // 移除孤立的代理对字符
-          // eslint-disable-next-line no-control-regex
-          .replace(/\u0000/g, '') // 移除NUL字节
+    const seen = new WeakSet()
 
-        return cleanValue
-      } catch (error) {
-        return '[Invalid String Data]'
+    const replacer = (key, value, depth = 0) => {
+      if (depth > maxDepth) {
+        return '[Max Depth Reached]'
       }
-    }
 
-    if (value !== null && typeof value === 'object') {
-      if (seen.has(value)) {
-        return '[Circular Reference]'
+      if (typeof value === 'string') {
+        return sanitizeStringValue(value)
       }
-      seen.add(value)
 
-      // 过滤掉常见的循环引用对象
-      if (value.constructor) {
-        const constructorName = value.constructor.name
-        if (
-          ['Socket', 'TLSSocket', 'HTTPParser', 'IncomingMessage', 'ServerResponse'].includes(
-            constructorName
-          )
-        ) {
-          return `[${constructorName} Object]`
+      if (value !== null && typeof value === 'object') {
+        if (seen.has(value)) {
+          return '[Circular Reference]'
         }
-      }
+        seen.add(value)
 
-      // 递归处理对象属性
-      if (Array.isArray(value)) {
-        return value.map((item, index) => replacer(index, item, depth + 1))
-      } else {
+        // 过滤掉常见的循环引用网络流对象
+        if (value.constructor && FILTERED_CONSTRUCTORS.has(value.constructor.name)) {
+          return `[${value.constructor.name} Object]`
+        }
+
+        if (Array.isArray(value)) {
+          return value.map((item, index) => replacer(index, item, depth + 1))
+        }
+
         const result = {}
         for (const [k, v] of Object.entries(value)) {
-          // 确保键名也是安全的
-          // eslint-disable-next-line no-control-regex
-          const safeKey = typeof k === 'string' ? k.replace(/[\u0000-\u001F\u007F]/g, '') : k
+          const safeKey = sanitizeKeyString(k)
           result[safeKey] = replacer(safeKey, v, depth + 1)
         }
         return result
       }
+
+      return value
     }
 
-    return value
-  }
-
-  try {
     const processed = replacer('', obj)
     const result = JSON.stringify(processed)
     // 体积保护: 超过 50KB 时对大字段做截断，保留顶层结构
-    if (result.length > 50000 && processed && typeof processed === 'object') {
-      const truncated = { ...processed, _truncated: true, _totalChars: result.length }
-      // 第一轮: 截断单个大字段
-      for (const [k, v] of Object.entries(truncated)) {
-        if (k.startsWith('_')) {
-          continue
-        }
-        const fieldStr = typeof v === 'string' ? v : JSON.stringify(v)
-        if (fieldStr && fieldStr.length > 10000) {
-          truncated[k] = `${fieldStr.substring(0, 10000)}...[truncated]`
-        }
-      }
-      // 第二轮: 如果总长度仍超 50KB，逐字段缩减到 2KB
-      let secondResult = JSON.stringify(truncated)
-      if (secondResult.length > 50000) {
-        for (const [k, v] of Object.entries(truncated)) {
-          if (k.startsWith('_')) {
-            continue
-          }
-          const fieldStr = typeof v === 'string' ? v : JSON.stringify(v)
-          if (fieldStr && fieldStr.length > 2000) {
-            truncated[k] = `${fieldStr.substring(0, 2000)}...[truncated]`
-          }
-        }
-        secondResult = JSON.stringify(truncated)
-      }
-      return secondResult
+    if (
+      result &&
+      result.length > MAX_SERIALIZED_LENGTH &&
+      processed &&
+      typeof processed === 'object'
+    ) {
+      return truncateOversizedObject(processed, result)
     }
     return result
   } catch (error) {
@@ -119,30 +276,53 @@ const safeStringify = (obj, maxDepth = Infinity) => {
 // 控制台不显示的 metadata 字段（已在 message 中或低价值）
 const CONSOLE_SKIP_KEYS = new Set(['type', 'level', 'message', 'timestamp', 'stack'])
 
+// 根 Logger 格式化一次时间戳，子 Transport 发现 info.timestamp 已就绪时直接复用
+const ensureTimestamp = winston.format((info) => {
+  if (!info.timestamp) {
+    info.timestamp = formatDateWithTimezone(undefined, false)
+  }
+  return info
+})
+
+const rootBaseFormat = winston.format.combine(
+  winston.format.timestamp({ format: () => formatDateWithTimezone(undefined, false) }),
+  winston.format.errors({ stack: true })
+)
+
 // 控制台格式: 树形展示 metadata
 const createConsoleFormat = () =>
   winston.format.combine(
-    winston.format.timestamp({ format: () => formatDateWithTimezone(new Date(), false) }),
+    ensureTimestamp(),
     winston.format.errors({ stack: true }),
     winston.format.colorize(),
-    winston.format.printf(({ level: _level, message, timestamp, stack, ...rest }) => {
-      // 时间戳只取时分秒
-      const shortTime = timestamp ? timestamp.split(' ').pop() : ''
+    winston.format.printf((info) => {
+      const { message, timestamp, stack } = info
+      // 时间戳只取时分秒（零数组分配）
+      let shortTime = ''
+      if (typeof timestamp === 'string') {
+        const spaceIdx = timestamp.lastIndexOf(' ')
+        shortTime = spaceIdx >= 0 ? timestamp.slice(spaceIdx + 1) : timestamp
+      }
 
       let logMessage = `${shortTime} ${message}`
 
       // 收集要显示的 metadata
-      const entries = Object.entries(rest).filter(([k]) => !CONSOLE_SKIP_KEYS.has(k))
+      const entries = []
+      for (const k in info) {
+        if (Object.prototype.hasOwnProperty.call(info, k) && !CONSOLE_SKIP_KEYS.has(k)) {
+          entries.push([k, info[k]])
+        }
+      }
 
       if (entries.length > 0) {
         const indent = ' '.repeat(shortTime.length + 1)
-        entries.forEach(([key, value], i) => {
-          const isLast = i === entries.length - 1
-          const branch = isLast ? '└─' : '├─'
+        for (let i = 0; i < entries.length; i++) {
+          const [key, value] = entries[i]
+          const branch = i === entries.length - 1 ? '└─' : '├─'
           const displayValue =
             value !== null && typeof value === 'object' ? safeStringify(value) : String(value)
           logMessage += `\n${indent}${branch} ${key}: ${displayValue}`
-        })
+        }
       }
 
       if (stack) {
@@ -155,18 +335,23 @@ const createConsoleFormat = () =>
 // 文件格式: NDJSON（完整结构化数据）
 const createFileFormat = () =>
   winston.format.combine(
-    winston.format.timestamp({ format: () => formatDateWithTimezone(new Date(), false) }),
+    ensureTimestamp(),
     winston.format.errors({ stack: true }),
-    winston.format.printf(({ level, message, timestamp, stack, ...rest }) => {
-      const entry = { ts: timestamp, lvl: level, msg: message }
-      // 合并所有 metadata
-      for (const [k, v] of Object.entries(rest)) {
-        if (k !== 'level' && k !== 'message' && k !== 'timestamp' && k !== 'stack') {
-          entry[k] = v
+    winston.format.printf((info) => {
+      const entry = { ts: info.timestamp, lvl: info.level, msg: info.message }
+      for (const k in info) {
+        if (
+          Object.prototype.hasOwnProperty.call(info, k) &&
+          k !== 'level' &&
+          k !== 'message' &&
+          k !== 'timestamp' &&
+          k !== 'stack'
+        ) {
+          entry[k] = info[k]
         }
       }
-      if (stack) {
-        entry.stack = stack
+      if (info.stack) {
+        entry.stack = info.stack
       }
       return safeStringify(entry)
     })
@@ -221,7 +406,7 @@ const errorFileTransport = createRotateTransport('claude-relay-error-%DATE%.log'
 // 🔒 创建专门的安全日志记录器
 const securityLogger = winston.createLogger({
   level: 'warn',
-  format: fileFormat,
+  format: rootBaseFormat,
   transports: [createRotateTransport('claude-relay-security-%DATE%.log', 'warn')],
   silent: false
 })
@@ -230,7 +415,7 @@ const securityLogger = winston.createLogger({
 const authDetailLogger = winston.createLogger({
   level: 'info',
   format: winston.format.combine(
-    winston.format.timestamp({ format: () => formatDateWithTimezone(new Date(), false) }),
+    winston.format.timestamp({ format: () => formatDateWithTimezone(undefined, false) }),
     winston.format.printf(({ level, message, timestamp, data }) => {
       // 使用更深的深度和格式化的JSON输出
       const jsonData = data ? JSON.stringify(data, null, 2) : '{}'
@@ -244,7 +429,7 @@ const authDetailLogger = winston.createLogger({
 // 🌟 增强的 Winston logger
 const logger = winston.createLogger({
   level: process.env.LOG_LEVEL || config.logging.level,
-  format: fileFormat,
+  format: rootBaseFormat,
   transports: [
     // 📄 文件输出
     dailyRotateFileTransport,
@@ -287,6 +472,10 @@ const logger = winston.createLogger({
   // 防止进程退出
   exitOnError: false
 })
+
+// 导出序列化与清洗辅助函数以便单元测试与基准测试直接调用
+logger.safeStringify = safeStringify
+logger.needsStringSanitization = needsStringSanitization
 
 // 🎯 增强的自定义方法
 logger.success = (message, metadata = {}) => {
@@ -389,7 +578,12 @@ logger.warn = function (message, ...args) {
 
 logger.info = function (message, ...args) {
   // 检查是否是请求类型的日志
-  if (args.length > 0 && typeof args[0] === 'object' && args[0].type === 'request') {
+  if (
+    args.length > 0 &&
+    typeof args[0] === 'object' &&
+    args[0] !== null &&
+    args[0].type === 'request'
+  ) {
     logger.stats.requests++
   }
   return originalInfo.call(this, message, ...args)

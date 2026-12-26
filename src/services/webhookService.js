@@ -1,12 +1,20 @@
 const axios = require('axios')
 const crypto = require('crypto')
-const nodemailer = require('nodemailer')
 const { HttpsProxyAgent } = require('https-proxy-agent')
 const { SocksProxyAgent } = require('socks-proxy-agent')
 const logger = require('../utils/logger')
 const webhookConfigService = require('./webhookConfigService')
 const { getISOStringWithTimezone } = require('../utils/dateHelper')
 const appConfig = require('../../config/config')
+
+let nodemailer = null
+
+function getNodemailer() {
+  if (!nodemailer) {
+    nodemailer = require('nodemailer')
+  }
+  return nodemailer
+}
 
 class WebhookService {
   constructor() {
@@ -286,7 +294,7 @@ class WebhookService {
   async sendToSMTP(platform, type, data) {
     try {
       // 创建SMTP传输器
-      const transporter = nodemailer.createTransport({
+      const transporter = getNodemailer().createTransport({
         host: platform.host,
         port: platform.port || 587,
         secure: platform.secure || false, // true for 465, false for other ports

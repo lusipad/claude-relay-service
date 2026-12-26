@@ -8,26 +8,31 @@ const http = require('http')
 const fs = require('fs')
 const LRUCache = require('./lruCache')
 
-// 连接池配置（从环境变量读取）
-const STREAM_MAX_SOCKETS = parseInt(process.env.HTTPS_MAX_SOCKETS_STREAM) || 65535
-const NON_STREAM_MAX_SOCKETS = parseInt(process.env.HTTPS_MAX_SOCKETS_NON_STREAM) || 16384
-const MAX_FREE_SOCKETS = parseInt(process.env.HTTPS_MAX_FREE_SOCKETS) || 2048
-const FREE_SOCKET_TIMEOUT = parseInt(process.env.HTTPS_FREE_SOCKET_TIMEOUT) || 30000
+// 连接池配置（从环境变量读取；使用 LIFO 调度与精简空闲池避免囤积数千个空闲 OpenSSL TLS socket 浪费百 MB 级原生 RSS）
+const STREAM_MAX_SOCKETS = parseInt(process.env.HTTPS_MAX_SOCKETS_STREAM, 10) || 1024
+const NON_STREAM_MAX_SOCKETS = parseInt(process.env.HTTPS_MAX_SOCKETS_NON_STREAM, 10) || 512
+const MAX_FREE_SOCKETS = parseInt(process.env.HTTPS_MAX_FREE_SOCKETS, 10) || 32
+const FREE_SOCKET_TIMEOUT = parseInt(process.env.HTTPS_FREE_SOCKET_TIMEOUT, 10) || 15000
+const KEEP_ALIVE_MSECS = 30000
 
-// 流式请求 agent：高 maxSockets，timeout=0（不限制）
+// 流式请求 agent：高 maxSockets，LIFO 优先复用最热连接，空闲 15s 自动回收
 const httpsAgentStream = new https.Agent({
   keepAlive: true,
+  keepAliveMsecs: KEEP_ALIVE_MSECS,
   maxSockets: STREAM_MAX_SOCKETS,
   maxFreeSockets: MAX_FREE_SOCKETS,
+  scheduling: 'lifo',
   timeout: 0,
   freeSocketTimeout: FREE_SOCKET_TIMEOUT
 })
 
-// 非流式请求 agent：较小 maxSockets
+// 非流式请求 agent：适度 maxSockets + LIFO 复用
 const httpsAgentNonStream = new https.Agent({
   keepAlive: true,
+  keepAliveMsecs: KEEP_ALIVE_MSECS,
   maxSockets: NON_STREAM_MAX_SOCKETS,
   maxFreeSockets: MAX_FREE_SOCKETS,
+  scheduling: 'lifo',
   timeout: 0, // 不限制，由请求层 REQUEST_TIMEOUT 控制
   freeSocketTimeout: FREE_SOCKET_TIMEOUT
 })
@@ -35,8 +40,10 @@ const httpsAgentNonStream = new https.Agent({
 // HTTP agent（非流式）
 const httpAgent = new http.Agent({
   keepAlive: true,
+  keepAliveMsecs: KEEP_ALIVE_MSECS,
   maxSockets: NON_STREAM_MAX_SOCKETS,
   maxFreeSockets: MAX_FREE_SOCKETS,
+  scheduling: 'lifo',
   timeout: 0, // 不限制，由请求层 REQUEST_TIMEOUT 控制
   freeSocketTimeout: FREE_SOCKET_TIMEOUT
 })
@@ -124,9 +131,10 @@ function setCachedConfig(key, value, ttl = CONFIG_CACHE_TTL) {
 /**
  * 删除配置缓存
  * @param {string} key - 缓存键
+ * @returns {boolean}
  */
 function deleteCachedConfig(key) {
-  configCache.cache.delete(key)
+  return configCache.delete(key)
 }
 
 /**
@@ -138,18 +146,22 @@ function getAgentStats() {
       sockets: Object.keys(httpsAgentStream.sockets).length,
       freeSockets: Object.keys(httpsAgentStream.freeSockets).length,
       requests: Object.keys(httpsAgentStream.requests).length,
-      maxSockets: STREAM_MAX_SOCKETS
+      maxSockets: STREAM_MAX_SOCKETS,
+      maxFreeSockets: MAX_FREE_SOCKETS
     },
     httpsNonStream: {
       sockets: Object.keys(httpsAgentNonStream.sockets).length,
       freeSockets: Object.keys(httpsAgentNonStream.freeSockets).length,
       requests: Object.keys(httpsAgentNonStream.requests).length,
-      maxSockets: NON_STREAM_MAX_SOCKETS
+      maxSockets: NON_STREAM_MAX_SOCKETS,
+      maxFreeSockets: MAX_FREE_SOCKETS
     },
     http: {
       sockets: Object.keys(httpAgent.sockets).length,
       freeSockets: Object.keys(httpAgent.freeSockets).length,
-      requests: Object.keys(httpAgent.requests).length
+      requests: Object.keys(httpAgent.requests).length,
+      maxSockets: NON_STREAM_MAX_SOCKETS,
+      maxFreeSockets: MAX_FREE_SOCKETS
     },
     configCache: configCache.getStats()
   }

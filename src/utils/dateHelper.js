@@ -1,74 +1,152 @@
 const config = require('../../config/config')
 
+// Pre-computed 2-digit zero-padded lookup table ('00'..'59') to avoid per-call padStart allocations
+const PAD2 = Array.from({ length: 60 }, (_, i) => (i < 10 ? `0${i}` : `${i}`))
+
+// Ultra-fast 1-slot per-second memoization cache keyed by (epochSec, timezoneOffset)
+let cachedEpochSec = -Infinity
+let cachedOffset = NaN
+let cachedPlain = ''
+let cachedWithTz = ''
+let cachedIso = ''
+
+// Cached timezone suffix strings keyed by timezoneOffset
+let cachedSuffixOffset = NaN
+let cachedTzSuffix = ''
+let cachedIsoSuffix = ''
+
+function getTimezoneSuffixes(timezoneOffset) {
+  if (timezoneOffset === cachedSuffixOffset) {
+    return { tzSuffix: cachedTzSuffix, isoSuffix: cachedIsoSuffix }
+  }
+  const tzSign = timezoneOffset >= 0 ? '+' : ''
+  const tzSuffix = ` (UTC${tzSign}${timezoneOffset})`
+
+  const isoSign = timezoneOffset >= 0 ? '+' : '-'
+  const absOffset = Math.abs(timezoneOffset)
+  const offsetHours = String(Math.floor(absOffset)).padStart(2, '0')
+  const offsetMinutes = String(Math.round((absOffset % 1) * 60)).padStart(2, '0')
+  const isoSuffix = `${isoSign}${offsetHours}:${offsetMinutes}`
+
+  cachedSuffixOffset = timezoneOffset
+  cachedTzSuffix = tzSuffix
+  cachedIsoSuffix = isoSuffix
+  return { tzSuffix, isoSuffix }
+}
+
+function resolveEpochMs(date) {
+  if (date === undefined) {
+    return Date.now()
+  }
+  if (typeof date === 'number') {
+    // Unix时间戳（秒）通常小于 10^10，毫秒时间戳通常大于 10^12
+    return date < 10000000000 ? date * 1000 : date
+  }
+  if (date instanceof Date) {
+    return date.getTime()
+  }
+  return new Date(date).getTime()
+}
+
+function padTwoDigits(n) {
+  return n >= 0 && n < 60 ? PAD2[n] : String(n).padStart(2, '0')
+}
+
+function ensureSecondCached(ms, timezoneOffset) {
+  const epochSec = Math.floor(ms / 1000)
+  const offsetMs = timezoneOffset * 3600000
+  const canMemoizeBySecond = offsetMs % 1000 === 0
+
+  if (canMemoizeBySecond && epochSec === cachedEpochSec && timezoneOffset === cachedOffset) {
+    return {
+      plain: cachedPlain,
+      withTz: cachedWithTz,
+      iso: cachedIso
+    }
+  }
+
+  const localTime = new Date(ms + offsetMs)
+  const year = localTime.getUTCFullYear()
+  const month = padTwoDigits(localTime.getUTCMonth() + 1)
+  const day = padTwoDigits(localTime.getUTCDate())
+  const hours = padTwoDigits(localTime.getUTCHours())
+  const minutes = padTwoDigits(localTime.getUTCMinutes())
+  const seconds = padTwoDigits(localTime.getUTCSeconds())
+
+  const datePart = `${year}-${month}-${day}`
+  const timePart = `${hours}:${minutes}:${seconds}`
+  const plain = `${datePart} ${timePart}`
+  const { tzSuffix, isoSuffix } = getTimezoneSuffixes(timezoneOffset)
+  const withTz = `${plain}${tzSuffix}`
+  const iso = `${datePart}T${timePart}${isoSuffix}`
+
+  if (canMemoizeBySecond) {
+    cachedEpochSec = epochSec
+    cachedOffset = timezoneOffset
+    cachedPlain = plain
+    cachedWithTz = withTz
+    cachedIso = iso
+  }
+
+  return { plain, withTz, iso }
+}
+
 /**
  * 格式化日期时间为指定时区的本地时间字符串
- * @param {Date|number} date - Date对象或时间戳（秒或毫秒）
- * @param {boolean} includeTimezone - 是否在输出中包含时区信息
+ * @param {Date|number|undefined} [date] - Date对象、时间戳（秒或毫秒），或省略以直接使用 Date.now()
+ * @param {boolean} [includeTimezone=true] - 是否在输出中包含时区信息
  * @returns {string} 格式化后的时间字符串
  */
 function formatDateWithTimezone(date, includeTimezone = true) {
-  // 处理不同类型的输入
-  let dateObj
-  if (typeof date === 'number') {
-    // 判断是秒还是毫秒时间戳
-    // Unix时间戳（秒）通常小于 10^10，毫秒时间戳通常大于 10^12
-    if (date < 10000000000) {
-      dateObj = new Date(date * 1000) // 秒转毫秒
-    } else {
-      dateObj = new Date(date) // 已经是毫秒
+  const ms = resolveEpochMs(date)
+  const timezoneOffset = (config.system && config.system.timezoneOffset) || 8 // 默认 UTC+8
+
+  if (Number.isFinite(ms) && Number.isFinite(timezoneOffset)) {
+    const epochSec = Math.floor(ms / 1000)
+    if (epochSec === cachedEpochSec && timezoneOffset === cachedOffset) {
+      return includeTimezone ? cachedWithTz : cachedPlain
     }
-  } else if (date instanceof Date) {
-    dateObj = date
-  } else {
-    dateObj = new Date(date)
+    const entry = ensureSecondCached(ms, timezoneOffset)
+    return includeTimezone ? entry.withTz : entry.plain
   }
 
-  // 获取配置的时区偏移（小时）
-  const timezoneOffset = config.system.timezoneOffset || 8 // 默认 UTC+8
-
-  // 计算本地时间
-  const offsetMs = timezoneOffset * 3600000 // 转换为毫秒
-  const localTime = new Date(dateObj.getTime() + offsetMs)
-
-  // 格式化为 YYYY-MM-DD HH:mm:ss
+  // Fallback for Invalid Date / NaN inputs without polluting the second cache
+  const localTime = new Date(ms + timezoneOffset * 3600000)
   const year = localTime.getUTCFullYear()
   const month = String(localTime.getUTCMonth() + 1).padStart(2, '0')
   const day = String(localTime.getUTCDate()).padStart(2, '0')
   const hours = String(localTime.getUTCHours()).padStart(2, '0')
   const minutes = String(localTime.getUTCMinutes()).padStart(2, '0')
   const seconds = String(localTime.getUTCSeconds()).padStart(2, '0')
+  const formattedDate = `${year}-${month}-${day} ${hours}:${minutes}:${seconds}`
 
-  let formattedDate = `${year}-${month}-${day} ${hours}:${minutes}:${seconds}`
-
-  // 添加时区信息
   if (includeTimezone) {
     const sign = timezoneOffset >= 0 ? '+' : ''
-    formattedDate += ` (UTC${sign}${timezoneOffset})`
+    return `${formattedDate} (UTC${sign}${timezoneOffset})`
   }
-
   return formattedDate
 }
 
 /**
  * 获取指定时区的ISO格式时间字符串
- * @param {Date|number} date - Date对象或时间戳
+ * @param {Date|number|undefined} [date] - Date对象、时间戳（秒或毫秒），或省略以直接使用 Date.now()
  * @returns {string} ISO格式的时间字符串
  */
 function getISOStringWithTimezone(date) {
-  // 先获取本地格式的时间（不含时区后缀）
+  const ms = resolveEpochMs(date)
+  const timezoneOffset = (config.system && config.system.timezoneOffset) || 8
+
+  if (Number.isFinite(ms) && Number.isFinite(timezoneOffset)) {
+    const epochSec = Math.floor(ms / 1000)
+    if (epochSec === cachedEpochSec && timezoneOffset === cachedOffset) {
+      return cachedIso
+    }
+    return ensureSecondCached(ms, timezoneOffset).iso
+  }
+
   const localTimeStr = formatDateWithTimezone(date, false)
-
-  // 获取时区偏移
-  const timezoneOffset = config.system.timezoneOffset || 8
-
-  // 构建ISO格式，添加时区偏移
-  const sign = timezoneOffset >= 0 ? '+' : '-'
-  const absOffset = Math.abs(timezoneOffset)
-  const offsetHours = String(Math.floor(absOffset)).padStart(2, '0')
-  const offsetMinutes = String(Math.round((absOffset % 1) * 60)).padStart(2, '0')
-
-  // 将空格替换为T，并添加时区
-  return `${localTimeStr.replace(' ', 'T')}${sign}${offsetHours}:${offsetMinutes}`
+  const { isoSuffix } = getTimezoneSuffixes(timezoneOffset)
+  return `${localTimeStr.replace(' ', 'T')}${isoSuffix}`
 }
 
 /**

@@ -8,10 +8,11 @@ const config = require('../../config/config')
 // 代理 Agent 缓存上限：动态代理配置（如按账户轮换的代理）也不会无限增长导致内存泄漏
 const AGENT_CACHE_MAX_SIZE = 500
 
-// 连接池默认值（Keep-Alive 复用 TCP/TLS 连接，避免每个请求重复握手）
+// 连接池默认值（Keep-Alive 复用 TCP/TLS 连接，LIFO + 15s 空闲回收避免囤积多余空闲 TLS socket）
 const DEFAULT_KEEP_ALIVE_MSECS = 30000
 const DEFAULT_MAX_SOCKETS = 256
-const DEFAULT_MAX_FREE_SOCKETS = 64
+const DEFAULT_MAX_FREE_SOCKETS = 32
+const DEFAULT_FREE_SOCKET_TIMEOUT = 15000
 const DEFAULT_SCHEDULING = 'lifo'
 
 const KEY_SEP = '\u0000'
@@ -50,6 +51,7 @@ class ProxyHelper {
       options.keepAliveMsecs = DEFAULT_KEEP_ALIVE_MSECS
       options.maxSockets = DEFAULT_MAX_SOCKETS
       options.maxFreeSockets = DEFAULT_MAX_FREE_SOCKETS
+      options.freeSocketTimeout = DEFAULT_FREE_SOCKET_TIMEOUT
       options.scheduling = DEFAULT_SCHEDULING
     }
 
@@ -59,6 +61,10 @@ class ProxyHelper {
 
     if (isNonNegativeNumber(proxySettings.maxFreeSockets)) {
       options.maxFreeSockets = proxySettings.maxFreeSockets
+    }
+
+    if (isPositiveNumber(proxySettings.freeSocketTimeout)) {
+      options.freeSocketTimeout = proxySettings.freeSocketTimeout
     }
 
     if (isPositiveNumber(proxySettings.timeout)) {
@@ -73,27 +79,13 @@ class ProxyHelper {
    * @private
    */
   static _buildCacheKey(proxy, family, poolOptions) {
-    return (
-      proxy.type +
-      KEY_SEP +
-      proxy.host +
-      KEY_SEP +
-      proxy.port +
-      KEY_SEP +
-      (proxy.username || '') +
-      KEY_SEP +
-      (proxy.password || '') +
-      KEY_SEP +
-      family +
-      KEY_SEP +
-      poolOptions.keepAlive +
-      KEY_SEP +
-      poolOptions.maxSockets +
-      KEY_SEP +
-      poolOptions.maxFreeSockets +
-      KEY_SEP +
-      poolOptions.timeout
-    )
+    return `${proxy.type}${KEY_SEP}${proxy.host}${KEY_SEP}${proxy.port}${KEY_SEP}${
+      proxy.username || ''
+    }${KEY_SEP}${proxy.password || ''}${KEY_SEP}${family}${KEY_SEP}${
+      poolOptions.keepAlive
+    }${KEY_SEP}${poolOptions.maxSockets}${KEY_SEP}${poolOptions.maxFreeSockets}${KEY_SEP}${
+      poolOptions.freeSocketTimeout
+    }${KEY_SEP}${poolOptions.timeout}`
   }
 
   /**
@@ -232,6 +224,9 @@ class ProxyHelper {
       maxFreeSockets: isNonNegativeNumber(proxySettings.maxFreeSockets)
         ? proxySettings.maxFreeSockets
         : DEFAULT_MAX_FREE_SOCKETS,
+      freeSocketTimeout: isPositiveNumber(proxySettings.freeSocketTimeout)
+        ? proxySettings.freeSocketTimeout
+        : DEFAULT_FREE_SOCKET_TIMEOUT,
       scheduling: DEFAULT_SCHEDULING
     }
     return options

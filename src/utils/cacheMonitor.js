@@ -14,19 +14,54 @@ class CacheMonitor {
     this.totalMisses = 0
     this.totalEvictions = 0
 
+    // 惰性启动并全部 .unref() 的定时器句柄列表（避免 require 时启动定时器挂死 CLI/测试进程）
+    this._timersStarted = false
+    this._timers = []
+
     // 🔒 安全配置
     this.securityConfig = {
       maxCacheAge: 15 * 60 * 1000, // 最大缓存年龄 15 分钟
-      forceCleanupInterval: 30 * 60 * 1000, // 强制清理间隔 30 分钟
+      forceCleanupInterval: 30 * 60 * 1000, // 周期性过期项深度清理间隔 30 分钟
       memoryThreshold: 100 * 1024 * 1024, // 内存阈值 100MB
       sensitiveDataPatterns: [/password/i, /token/i, /secret/i, /key/i, /credential/i]
     }
+  }
 
-    // 🧹 定期执行安全清理
+  /**
+   * 登记并 .unref() 一个后台定时器句柄
+   * @param {NodeJS.Timeout} timer
+   * @returns {NodeJS.Timeout}
+   * @private
+   */
+  _trackTimer(timer) {
+    if (timer && typeof timer.unref === 'function') {
+      timer.unref()
+    }
+    this._timers.push(timer)
+    return timer
+  }
+
+  /**
+   * 惰性启动后台清理与统计上报定时器（幂等）
+   */
+  startMonitoring() {
+    if (this._timersStarted) {
+      return
+    }
+    this._timersStarted = true
     this.setupSecurityCleanup()
-
-    // 📊 定期报告统计信息
     this.setupPeriodicReporting()
+  }
+
+  /**
+   * 停止并清理所有后台监控定时器
+   */
+  stopMonitoring() {
+    for (const timer of this._timers) {
+      clearInterval(timer)
+    }
+    this._timers = []
+    this._timersStarted = false
   }
 
   /**
@@ -35,6 +70,10 @@ class CacheMonitor {
    * @param {LRUCache} cache - 缓存实例
    */
   registerCache(name, cache) {
+    if (!this._timersStarted) {
+      this.startMonitoring()
+    }
+
     if (this.monitors.has(name)) {
       logger.warn(`⚠️ Cache ${name} is already registered, updating reference`)
     }
@@ -88,34 +127,26 @@ class CacheMonitor {
 
   /**
    * 🔒 执行安全清理
-   * 清理过期数据和潜在的敏感信息
+   * 仅清理已过期条目（通过 cache.cleanup()），避免暴力 clear() 造成解密缓存雪崩与突发 AES CPU 风暴
    */
   performSecurityCleanup() {
     logger.info('🔒 Starting security cleanup for all caches')
+    const now = Date.now()
 
     for (const [name, monitor] of this.monitors) {
       try {
         const { cache } = monitor
         const beforeSize = cache.cache.size
 
-        // 执行常规清理
-        cache.cleanup()
+        // 仅驱逐已过期条目，保留仍在 TTL 内的热点缓存
+        cache.cleanup(now)
 
-        // 检查缓存年龄，如果太老则完全清空
-        const cacheAge = Date.now() - monitor.registeredAt
-        if (cacheAge > this.securityConfig.maxCacheAge * 2) {
-          logger.warn(
-            `⚠️ Cache ${name} is too old (${Math.floor(cacheAge / 60000)}min), performing full clear`
-          )
-          cache.clear()
-        }
-
-        monitor.lastCleanup = Date.now()
+        monitor.lastCleanup = now
         monitor.totalCleanups++
 
         const afterSize = cache.cache.size
         if (beforeSize !== afterSize) {
-          logger.info(`🧹 Cache ${name}: Cleaned ${beforeSize - afterSize} items`)
+          logger.info(`🧹 Cache ${name}: Cleaned ${beforeSize - afterSize} expired items`)
         }
       } catch (error) {
         logger.error(`❌ Error cleaning cache ${name}:`, error)
@@ -158,25 +189,33 @@ class CacheMonitor {
   }
 
   /**
-   * 🧹 设置定期安全清理
+   * 🧹 设置定期安全清理（仅清理过期项，不再每 30 分钟强制 clear 清空活跃缓存）
    */
   setupSecurityCleanup() {
-    // 每 10 分钟执行一次安全清理
-    setInterval(
-      () => {
-        this.performSecurityCleanup()
-      },
-      10 * 60 * 1000
+    // 每 10 分钟执行一次过期项安全清理
+    this._trackTimer(
+      setInterval(
+        () => {
+          this.performSecurityCleanup()
+        },
+        10 * 60 * 1000
+      )
     )
 
-    // 每 30 分钟强制完整清理
-    setInterval(() => {
-      logger.warn('⚠️ Performing forced complete cleanup for security')
-      for (const [name, monitor] of this.monitors) {
-        monitor.cache.clear()
-        logger.info(`🗑️ Force cleared cache: ${name}`)
-      }
-    }, this.securityConfig.forceCleanupInterval)
+    // 每 30 分钟对所有注册缓存执行一次过期项扫描（替代破坏性的 cache.clear()）
+    this._trackTimer(
+      setInterval(() => {
+        const now = Date.now()
+        for (const [name, monitor] of this.monitors) {
+          const cleaned = monitor.cache.cleanup(now)
+          monitor.lastCleanup = now
+          monitor.totalCleanups++
+          if (cleaned > 0) {
+            logger.info(`🧹 Periodic expired cleanup for ${name}: ${cleaned} items`)
+          }
+        }
+      }, this.securityConfig.forceCleanupInterval)
+    )
   }
 
   /**
@@ -184,22 +223,26 @@ class CacheMonitor {
    */
   setupPeriodicReporting() {
     // 每 5 分钟生成一次简单统计
-    setInterval(
-      () => {
-        const stats = this.getGlobalStats()
-        logger.info(
-          `📊 Quick Stats - Caches: ${stats.cacheCount}, Size: ${stats.totalSize}, Hit Rate: ${stats.averageHitRate}`
-        )
-      },
-      5 * 60 * 1000
+    this._trackTimer(
+      setInterval(
+        () => {
+          const stats = this.getGlobalStats()
+          logger.info(
+            `📊 Quick Stats - Caches: ${stats.cacheCount}, Size: ${stats.totalSize}, Hit Rate: ${stats.averageHitRate}`
+          )
+        },
+        5 * 60 * 1000
+      )
     )
 
     // 每 30 分钟生成一次详细报告
-    setInterval(
-      () => {
-        this.generateReport()
-      },
-      30 * 60 * 1000
+    this._trackTimer(
+      setInterval(
+        () => {
+          this.generateReport()
+        },
+        30 * 60 * 1000
+      )
     )
   }
 
@@ -290,5 +333,7 @@ class CacheMonitor {
   }
 }
 
-// 导出单例
-module.exports = new CacheMonitor()
+// 导出单例（同时在单例上暴露 CacheMonitor 类以便单元测试构造独立实例）
+const cacheMonitor = new CacheMonitor()
+cacheMonitor.CacheMonitor = CacheMonitor
+module.exports = cacheMonitor

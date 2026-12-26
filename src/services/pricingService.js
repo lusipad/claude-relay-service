@@ -15,6 +15,39 @@ const THINKING_LEVEL_SUFFIX_RE = /-(minimal|low|medium|high|xhigh)$/i
 const DATED_SNAPSHOT_SUFFIX_RE = /-(?:latest|\d{8}|\d{4}-\d{2}-\d{2}|v\d+:\d+)$/i
 const hasOwn = (obj, key) => Boolean(obj) && Object.prototype.hasOwnProperty.call(obj, key)
 
+// 仅保留 pricingService 与 costCalculator 实际读取的模型价格/上下文元数据字段
+const COMPACT_PRICING_FIELDS = [
+  'input_cost_per_token',
+  'output_cost_per_token',
+  'input_cost_per_token_above_200k_tokens',
+  'output_cost_per_token_above_200k_tokens',
+  'input_cost_per_token_above_128k_tokens',
+  'output_cost_per_token_above_128k_tokens',
+  'cache_creation_input_token_cost',
+  'cache_read_input_token_cost',
+  'cache_creation_input_token_cost_above_200k_tokens',
+  'cache_read_input_token_cost_above_200k_tokens',
+  'cache_creation_input_token_cost_above_1hr',
+  'cache_creation_input_token_cost_above_1hr_above_200k_tokens',
+  'input_cost_per_token_priority',
+  'output_cost_per_token_priority',
+  'cache_read_input_token_cost_priority',
+  'ephemeral_1h_cost_per_token',
+  'supports_service_tier',
+  'max_tokens',
+  'max_input_tokens',
+  'max_output_tokens',
+  'litellm_provider',
+  'mode'
+]
+const NON_TEXT_RELAY_MODEL_RE =
+  /(?:^|[-_/])(?:audio|realtime|transcribe|tts|whisper|dall-e|embedding|moderation|babbage|davinci)(?:$|[-_/.])/i
+const ALLOWED_PRICING_MODES = new Set(['chat', 'responses', 'completion'])
+
+function flattenV8String(str) {
+  return typeof str === 'string' ? ` ${str}`.slice(1) : str
+}
+
 // 当 LiteLLM model_pricing.json 尚未收录新一代模型时的内置家族级兜底单价（USD / token）
 const SYNTHETIC_FAMILY_PRICING = {
   claudeOpus5: {
@@ -184,6 +217,106 @@ class PricingService {
     this._normalizedPricingEntries = null
   }
 
+  _shouldRetainCatalogModel(modelKey, entry) {
+    if (!modelKey || typeof modelKey !== 'string' || !entry || typeof entry !== 'object') {
+      return false
+    }
+    const lowerKey = modelKey.toLowerCase()
+    if (NON_TEXT_RELAY_MODEL_RE.test(lowerKey)) {
+      return false
+    }
+    if (entry.mode && !ALLOWED_PRICING_MODES.has(entry.mode)) {
+      return false
+    }
+
+    const provider =
+      typeof entry.litellm_provider === 'string' ? entry.litellm_provider.toLowerCase() : ''
+
+    const isClaudeEntry =
+      provider === 'anthropic' ||
+      ((!provider || provider === 'bedrock' || provider.startsWith('vertex_ai')) &&
+        (lowerKey.includes('claude') || isClaudeFamilyModel(lowerKey)))
+
+    if (isClaudeEntry) {
+      return true
+    }
+
+    const isOpenAIProvider =
+      !provider || provider === 'openai' || provider === 'text-completion-openai'
+
+    if (
+      isOpenAIProvider &&
+      (lowerKey.includes('gpt') ||
+        lowerKey.includes('codex') ||
+        lowerKey.includes('chatgpt') ||
+        /(?:^|[/-])o[1-9](?:[-.]|$)/.test(lowerKey))
+    ) {
+      return true
+    }
+
+    return false
+  }
+
+  _compactPricingEntry(entry) {
+    const compacted = {}
+    for (let i = 0; i < COMPACT_PRICING_FIELDS.length; i++) {
+      const field = COMPACT_PRICING_FIELDS[i]
+      const val = entry[field]
+      if (val !== undefined && val !== null) {
+        compacted[field] = typeof val === 'string' ? flattenV8String(val) : val
+      }
+    }
+    if (
+      entry.provider_specific_entry &&
+      typeof entry.provider_specific_entry === 'object' &&
+      entry.provider_specific_entry.fast !== undefined &&
+      entry.provider_specific_entry.fast !== null
+    ) {
+      compacted.provider_specific_entry = { fast: entry.provider_specific_entry.fast }
+    }
+    return compacted
+  }
+
+  // 压缩从磁盘/远端加载的原始价格字典：剔除无关渠道与冗余数组字段，合并同价快照对象以大幅削减 V8 堆占用
+  _compactPricingData(rawData) {
+    if (!rawData || typeof rawData !== 'object') {
+      return {}
+    }
+
+    const compactedData = {}
+    const profilePool = new Map()
+    const rawEntries = Object.entries(rawData)
+    let retainedCount = 0
+
+    for (let i = 0; i < rawEntries.length; i++) {
+      const [modelKey, entry] = rawEntries[i]
+      if (!this._shouldRetainCatalogModel(modelKey, entry)) {
+        continue
+      }
+      const compactedEntry = this._compactPricingEntry(entry)
+      const signature = JSON.stringify(compactedEntry)
+      let sharedEntry = profilePool.get(signature)
+      if (!sharedEntry) {
+        sharedEntry = compactedEntry
+        profilePool.set(signature, sharedEntry)
+      }
+      compactedData[flattenV8String(modelKey)] = sharedEntry
+      retainedCount++
+    }
+
+    // 兼容自定义单测/私有模型价格文件（若全为自定义模型名则仅裁剪冗余字段，不丢弃条目）
+    if (retainedCount === 0 && rawEntries.length > 0) {
+      for (let i = 0; i < rawEntries.length; i++) {
+        const [modelKey, entry] = rawEntries[i]
+        if (entry && typeof entry === 'object') {
+          compactedData[flattenV8String(modelKey)] = this._compactPricingEntry(entry)
+        }
+      }
+    }
+
+    return compactedData
+  }
+
   // 初始化价格服务
   async initialize() {
     try {
@@ -206,6 +339,7 @@ class PricingService {
       this.updateTimer = setInterval(() => {
         this.checkAndUpdatePricing()
       }, this.updateInterval)
+      this.updateTimer.unref?.()
 
       // 设置哈希轮询
       this.setupHashCheck()
@@ -278,6 +412,7 @@ class PricingService {
     this.hashCheckTimer = setInterval(() => {
       this.syncWithRemoteHash()
     }, this.hashCheckInterval)
+    this.hashCheckTimer.unref?.()
 
     logger.info('🕒 已启用价格文件哈希轮询（每10分钟校验一次）')
   }
@@ -399,14 +534,19 @@ class PricingService {
             const jsonData = JSON.parse(rawContent)
 
             // 保存到文件并更新哈希
+            if (!fs.existsSync(this.dataDir)) {
+              fs.mkdirSync(this.dataDir, { recursive: true })
+            }
             fs.writeFileSync(this.pricingFile, rawContent)
             this.persistLocalHash(buffer)
 
-            // 更新内存中的数据
-            this.pricingData = jsonData
+            // 更新内存中的数据（裁剪无关渠道与冗余元数据，降低 V8 堆内存）
+            this.pricingData = this._compactPricingData(jsonData)
             this.lastUpdated = new Date()
 
-            logger.success(`Downloaded pricing data for ${Object.keys(jsonData).length} models`)
+            logger.success(
+              `Downloaded pricing data (${Object.keys(this.pricingData).length}/${Object.keys(jsonData).length} models retained in heap)`
+            )
 
             // 设置或重新设置文件监听器
             this.setupFileWatcher()
@@ -434,7 +574,8 @@ class PricingService {
     try {
       if (fs.existsSync(this.pricingFile)) {
         const data = fs.readFileSync(this.pricingFile, 'utf8')
-        this.pricingData = JSON.parse(data)
+        const rawJson = JSON.parse(data)
+        this.pricingData = this._compactPricingData(rawJson)
 
         const stats = fs.statSync(this.pricingFile)
         this.lastUpdated = stats.mtime
@@ -465,17 +606,22 @@ class PricingService {
         const formattedJson = JSON.stringify(jsonData, null, 2)
 
         // 保存到data目录
+        if (!fs.existsSync(this.dataDir)) {
+          fs.mkdirSync(this.dataDir, { recursive: true })
+        }
         fs.writeFileSync(this.pricingFile, formattedJson)
         this.persistLocalHash(formattedJson)
 
-        // 更新内存中的数据
-        this.pricingData = jsonData
+        // 更新内存中的数据（裁剪无关渠道与冗余元数据）
+        this.pricingData = this._compactPricingData(jsonData)
         this.lastUpdated = new Date()
 
         // 设置或重新设置文件监听器
         this.setupFileWatcher()
 
-        logger.warn(`⚠️  Using fallback pricing data for ${Object.keys(jsonData).length} models`)
+        logger.warn(
+          `⚠️  Using fallback pricing data (${Object.keys(this.pricingData).length}/${Object.keys(jsonData).length} models retained in heap)`
+        )
         logger.info(
           '💡 Note: This fallback data may be outdated. The system will try to update from the remote source on next check.'
         )
@@ -1158,6 +1304,7 @@ class PricingService {
       logger.info('🔄 Reloading pricing data due to file change...')
       await this.reloadPricingData()
     }, 500)
+    this.reloadDebounceTimer.unref?.()
   }
 
   // 重新加载价格数据
@@ -1183,16 +1330,17 @@ class PricingService {
         throw new Error('Invalid pricing data structure')
       }
 
-      // 更新内存中的数据
-      this.pricingData = jsonData
+      // 更新内存中的数据（裁剪无关渠道与冗余元数据）
+      const compactedData = this._compactPricingData(jsonData)
+      this.pricingData = compactedData
       this.lastUpdated = new Date()
 
-      const modelCount = Object.keys(jsonData).length
+      const modelCount = Object.keys(compactedData).length
       logger.success(`Reloaded pricing data for ${modelCount} models from file`)
 
       // 显示一些统计信息
-      const claudeModels = Object.keys(jsonData).filter((k) => k.includes('claude')).length
-      const gptModels = Object.keys(jsonData).filter((k) => k.includes('gpt')).length
+      const claudeModels = Object.keys(compactedData).filter((k) => k.includes('claude')).length
+      const gptModels = Object.keys(compactedData).filter((k) => k.includes('gpt')).length
 
       logger.debug(`💰 Model breakdown: Claude=${claudeModels}, GPT=${gptModels}`)
     } catch (error) {

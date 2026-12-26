@@ -4,7 +4,6 @@ const helmet = require('helmet')
 const compression = require('compression')
 const path = require('path')
 const fs = require('fs')
-const bcrypt = require('bcryptjs')
 
 const config = require('../config/config')
 const logger = require('./utils/logger')
@@ -14,14 +13,74 @@ const cacheMonitor = require('./utils/cacheMonitor')
 const { getSafeMessage } = require('./utils/errorSanitizer')
 const { isWhitespaceOnlyBuffer } = require('./utils/hotPathCache')
 
-// Import routes
+// Import hot relay routes eagerly; cold management/UI routes load lazily on first request
 const apiRoutes = require('./routes/api')
 const adminRoutes = require('./routes/admin')
-const webRoutes = require('./routes/web')
-const apiStatsRoutes = require('./routes/apiStats')
 const openaiRoutes = require('./routes/openaiRoutes')
-const userRoutes = require('./routes/userRoutes')
-const webhookRoutes = require('./routes/webhook')
+
+function lazyRoute(loader) {
+  let cachedRouter = null
+  return (req, res, next) => {
+    if (!cachedRouter) {
+      cachedRouter = loader()
+    }
+    return cachedRouter(req, res, next)
+  }
+}
+
+const webRoutes = lazyRoute(() => require('./routes/web'))
+const apiStatsRoutes = lazyRoute(() => require('./routes/apiStats'))
+const userRoutes = lazyRoute(() => require('./routes/userRoutes'))
+const webhookRoutes = lazyRoute(() => require('./routes/webhook'))
+
+function shouldBypassCompression(reqPath) {
+  if (!reqPath || typeof reqPath !== 'string') {
+    return false
+  }
+  return (
+    reqPath.startsWith('/api/v1/') ||
+    reqPath.startsWith('/claude/') ||
+    reqPath.startsWith('/openai/') ||
+    reqPath.startsWith('/v1/') ||
+    reqPath.startsWith('/api/event_logging')
+  )
+}
+
+function createCompressionMiddleware() {
+  const gzipMiddleware = compression({
+    filter: (req, res) => {
+      // 不压缩 Server-Sent Events
+      if (res.getHeader('Content-Type') === 'text/event-stream') {
+        return false
+      }
+      // 使用默认的压缩判断
+      return compression.filter(req, res)
+    }
+  })
+
+  return (req, res, next) => {
+    // 转发路由完全跳过 compression()，避免为每个并发 SSE/代理连接分配 ~256KB 原生 zlib 缓冲并省去 res.write 包装开销
+    if (shouldBypassCompression(req.path)) {
+      return next()
+    }
+    return gzipMiddleware(req, res, next)
+  }
+}
+
+function createJsonBodyMiddleware(limit = process.env.MAX_JSON_BODY_SIZE || '32mb') {
+  return express.json({
+    limit,
+    verify: (req, _res, buf, encoding) => {
+      // 验证JSON格式：拒绝只有空白的请求体，同时零拷贝挂载 req.rawBody 供透传转发复用
+      if (buf && buf.length) {
+        if (isWhitespaceOnlyBuffer(buf, encoding || 'utf8')) {
+          throw new Error('Invalid JSON: empty body')
+        }
+        req.rawBody = buf
+      }
+    }
+  })
+}
 
 // Import middleware
 const {
@@ -194,19 +253,8 @@ class Application {
       // 🆕 兜底中间件：处理Chrome插件兼容性（必须在认证之前）
       this.app.use(browserFallbackMiddleware)
 
-      // 📦 压缩 - 排除流式响应（SSE）
-      this.app.use(
-        compression({
-          filter: (req, res) => {
-            // 不压缩 Server-Sent Events
-            if (res.getHeader('Content-Type') === 'text/event-stream') {
-              return false
-            }
-            // 使用默认的压缩判断
-            return compression.filter(req, res)
-          }
-        })
-      )
+      // 📦 压缩 - 转发端点直接跳过以节省原生 zlib 内存，其余路由排除流式响应（SSE）
+      this.app.use(createCompressionMiddleware())
 
       // 🚦 全局速率限制（仅在生产环境启用）
       if (process.env.NODE_ENV === 'production') {
@@ -231,19 +279,9 @@ class Application {
       }
 
       // 🔧 基础中间件
-      this.app.use(
-        express.json({
-          limit: '100mb',
-          verify: (req, res, buf, encoding) => {
-            // 验证JSON格式：拒绝只有空白的请求体
-            // 热路径优化：按字节扫描，不再把整个（可能数 MB 的）Buffer 转成字符串再 trim
-            if (buf && buf.length && isWhitespaceOnlyBuffer(buf, encoding || 'utf8')) {
-              throw new Error('Invalid JSON: empty body')
-            }
-          }
-        })
-      )
-      this.app.use(express.urlencoded({ extended: true, limit: '100mb' }))
+      const bodyLimit = process.env.MAX_JSON_BODY_SIZE || '32mb'
+      this.app.use(createJsonBodyMiddleware(bodyLimit))
+      this.app.use(express.urlencoded({ extended: true, limit: bodyLimit }))
       this.app.use(securityMiddleware)
 
       // 🎯 信任代理
@@ -466,7 +504,8 @@ class Application {
       // 从 init.json 读取管理员凭据（作为唯一真实数据源）
       const initData = JSON.parse(fs.readFileSync(initFilePath, 'utf8'))
 
-      // 将明文密码哈希化
+      // 将明文密码哈希化（按需加载 bcryptjs，避免冷路径常驻）
+      const bcrypt = require('bcryptjs')
       const saltRounds = 10
       const passwordHash = await bcrypt.hash(initData.adminPassword, saltRounds)
 
@@ -639,7 +678,7 @@ class Application {
       setTimeout(() => {
         const stats = cacheMonitor.getGlobalStats()
         logger.info(`📊 Cache System - Registered: ${stats.cacheCount} caches`)
-      }, 5000)
+      }, 5000).unref?.()
 
       logger.success('Cache monitoring initialized')
     } catch (error) {
@@ -650,7 +689,7 @@ class Application {
 
   startCleanupTasks() {
     // 🧹 每小时清理一次过期数据
-    setInterval(async () => {
+    const hourlyCleanupTimer = setInterval(async () => {
       try {
         logger.info('🧹 Starting scheduled cleanup...')
 
@@ -672,6 +711,7 @@ class Application {
         logger.error('❌ Cleanup task failed:', error)
       }
     }, config.system.cleanupInterval)
+    hourlyCleanupTimer.unref?.()
 
     logger.info(
       `🔄 Cleanup tasks scheduled every ${config.system.cleanupInterval / 1000 / 60} minutes`
@@ -688,7 +728,7 @@ class Application {
 
     // 🔢 启动并发计数自动清理任务（Phase 1 修复：解决并发泄漏问题）
     // 每分钟主动清理所有过期的并发项，不依赖请求触发
-    setInterval(async () => {
+    const concurrencyCleanupTimer = setInterval(async () => {
       try {
         const keys = await redis.scanKeys('concurrency:*')
         if (keys.length === 0) {
@@ -769,6 +809,7 @@ class Application {
         logger.error('❌ Concurrency cleanup task failed:', error)
       }
     }, 60000) // 每分钟执行一次
+    concurrencyCleanupTimer.unref?.()
 
     logger.info('🔢 Concurrency cleanup task started (running every 1 minute)')
 
@@ -899,7 +940,7 @@ class Application {
         setTimeout(() => {
           logger.warn('⚠️ Forced shutdown due to timeout')
           process.exit(1)
-        }, 10000)
+        }, 10000).unref?.()
       } else {
         process.exit(0)
       }
@@ -920,6 +961,10 @@ class Application {
     })
   }
 }
+
+Application.shouldBypassCompression = shouldBypassCompression
+Application.createCompressionMiddleware = createCompressionMiddleware
+Application.createJsonBodyMiddleware = createJsonBodyMiddleware
 
 // 启动应用
 if (require.main === module) {
