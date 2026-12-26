@@ -1,7 +1,7 @@
 /**
- * Claude Code Headers & Beta Flags 管理服务
- * 负责维护现代 Claude Code CLI (v2.1.x) 默认请求头、按账号捕获最新客户端请求头，
- * 以及合并/规范化 anthropic-version 与 anthropic-beta 标志。
+ * Claude Headers & Beta Flags Utility Service
+ * Maintains fallback version/UA constants, beta header deduplication/merging,
+ * semantic version comparison, and optional account-level client header inspection.
  */
 
 const redis = require('../models/redis')
@@ -36,13 +36,12 @@ const ANTHROPIC_BETA_FLAGS = Object.freeze({
 
 const CLAUDE_CLI_UA_CAPTURE_REGEX = /^claude-cli\/([\d.]+(?:[-.][a-zA-Z0-9.-]+)?)\s+\(/i
 const CLAUDE_CLI_VERSION_REGEX = /claude-cli\/([\d.]+(?:[-.][a-zA-Z0-9.-]+)?)/i
-const LEGACY_HAIKU_3_REGEX = /claude-3(?:[-.]5)?-haiku/i
 
 const MAX_LOCAL_HEADER_CACHE_ENTRIES = 2048
 
 /**
  * Deduplicate and merge comma-separated or array anthropic-beta header values in order,
- * preserving valid client-supplied beta flags without stripping them.
+ * preserving 100% of client-supplied beta flags untouched.
  * @param  {...(string|string[]|null|undefined)} sources
  * @returns {string}
  */
@@ -78,40 +77,6 @@ function mergeBetaHeaders(...sources) {
   }
 
   return merged.join(',')
-}
-
-/**
- * Build the upstream anthropic-beta header for Claude OAuth / Claude Code requests
- * based on target model family/generation while preserving client-supplied beta flags.
- * @param {string|null|undefined} modelId
- * @param  {...(string|string[]|null|undefined)} extraBetaSources
- * @returns {string}
- */
-function buildClaudeBetaHeader(modelId, ...extraBetaSources) {
-  const lowerModel = typeof modelId === 'string' ? modelId.toLowerCase() : ''
-  const isHaiku = lowerModel.includes('haiku')
-
-  let baseBetas
-  if (isHaiku) {
-    // Legacy Haiku 3 / 3.5 rejects claude-code-20250219 and fine-grained-tool-streaming;
-    // Modern Haiku 4.5+ / 5.x supports interleaved thinking + fine-grained tool streaming.
-    baseBetas = LEGACY_HAIKU_3_REGEX.test(lowerModel)
-      ? [ANTHROPIC_BETA_FLAGS.OAUTH, ANTHROPIC_BETA_FLAGS.INTERLEAVED_THINKING]
-      : [
-          ANTHROPIC_BETA_FLAGS.OAUTH,
-          ANTHROPIC_BETA_FLAGS.INTERLEAVED_THINKING,
-          ANTHROPIC_BETA_FLAGS.FINE_GRAINED_TOOL_STREAMING
-        ]
-  } else {
-    baseBetas = [
-      ANTHROPIC_BETA_FLAGS.CLAUDE_CODE,
-      ANTHROPIC_BETA_FLAGS.OAUTH,
-      ANTHROPIC_BETA_FLAGS.INTERLEAVED_THINKING,
-      ANTHROPIC_BETA_FLAGS.FINE_GRAINED_TOOL_STREAMING
-    ]
-  }
-
-  return mergeBetaHeaders(baseBetas, ...extraBetaSources)
 }
 
 /**
@@ -154,9 +119,6 @@ class ClaudeCodeHeadersService {
       'sec-fetch-mode': 'cors'
     }
 
-    // 需要捕获的 Claude Code 特定 headers
-    // 注意：不捕获 accept-encoding（避免 zstd 破坏上游响应解压）与请求级 anthropic-beta
-    // （避免单次请求的 context-1m 等标志污染账号级默认头）
     this.claudeCodeHeaderKeys = [
       'x-stainless-retry-count',
       'x-stainless-timeout',
@@ -177,23 +139,14 @@ class ClaudeCodeHeadersService {
     /** @type {Map<string, string>} */
     this._headerKeyLookup = new Map(this.claudeCodeHeaderKeys.map((k) => [k.toLowerCase(), k]))
 
-    // Headers 缓存 TTL（60秒）
     this.headersCacheTtl = 60000
 
-    /**
-     * Bounded local cache storing both positive hits and default-fallback misses
-     * so non-Claude-Code traffic does not hit Redis GET on every request.
-     * @type {Map<string, { headers: Record<string, string>, version: string|null, isDefault: boolean, expiresAt: number }>}
-     */
+    /** @type {Map<string, { headers: Record<string, string>, version: string|null, isDefault: boolean, expiresAt: number }>} */
     this._localCache = new Map()
   }
 
   mergeBetaHeaders(...sources) {
     return mergeBetaHeaders(...sources)
-  }
-
-  buildClaudeBetaHeader(modelId, ...extraBetaSources) {
-    return buildClaudeBetaHeader(modelId, ...extraBetaSources)
   }
 
   _getLocalCache(cacheKey) {
@@ -205,7 +158,6 @@ class ClaudeCodeHeadersService {
       this._localCache.delete(cacheKey)
       return null
     }
-    // Refresh LRU order
     this._localCache.delete(cacheKey)
     this._localCache.set(cacheKey, entry)
     return entry
@@ -229,9 +181,6 @@ class ClaudeCodeHeadersService {
     setCachedConfig(cacheKey, headers, this.headersCacheTtl)
   }
 
-  /**
-   * 从 user-agent 中提取版本号
-   */
   extractVersionFromUserAgent(userAgent) {
     if (!userAgent || typeof userAgent !== 'string') {
       return null
@@ -240,10 +189,6 @@ class ClaudeCodeHeadersService {
     return match ? match[1] : null
   }
 
-  /**
-   * 比较版本号（兼容多段版本号与 -beta / -rc 预发布标签）
-   * @returns {number} 1 if v1 > v2, -1 if v1 < v2, 0 if equal
-   */
   compareVersions(v1, v2) {
     if (!v1 || !v2) {
       return 0
@@ -267,7 +212,6 @@ class ClaudeCodeHeadersService {
       }
     }
 
-    // Release version > prerelease of same core version (e.g. 2.1.92 > 2.1.92-beta.1)
     if (!parsed1.prerelease && parsed2.prerelease) {
       return 1
     }
@@ -283,9 +227,6 @@ class ClaudeCodeHeadersService {
     return 0
   }
 
-  /**
-   * 从客户端 headers 中单次扫描提取 Claude Code 相关的 headers（无中间对象分配）
-   */
   extractClaudeCodeHeaders(clientHeaders) {
     const headers = {}
     if (!clientHeaders || typeof clientHeaders !== 'object') {
@@ -309,9 +250,6 @@ class ClaudeCodeHeadersService {
     return headers
   }
 
-  /**
-   * 存储账号的 Claude Code headers
-   */
   async storeAccountHeaders(accountId, clientHeaders) {
     try {
       if (!accountId) {
@@ -332,7 +270,6 @@ class ClaudeCodeHeadersService {
 
       const key = `claude_code_headers:${accountId}`
 
-      // Fast path: skip Redis GET when local cache already knows stored version >= incoming version
       const localEntry = this._getLocalCache(key)
       if (localEntry && !localEntry.isDefault && localEntry.version) {
         if (this.compareVersions(version, localEntry.version) <= 0) {
@@ -372,9 +309,6 @@ class ClaudeCodeHeadersService {
     }
   }
 
-  /**
-   * 获取账号的 Claude Code headers（带正/负向内存缓存）
-   */
   async getAccountHeaders(accountId) {
     const cacheKey = `claude_code_headers:${accountId}`
 
@@ -396,15 +330,10 @@ class ClaudeCodeHeadersService {
         const parsed = JSON.parse(data)
         const storedVersion =
           parsed.version || this.extractVersionFromUserAgent(parsed.headers?.['user-agent'])
-        logger.debug(
-          `📋 Retrieved Claude Code headers for account ${accountId}, version: ${storedVersion}`
-        )
         this._setLocalCache(cacheKey, parsed.headers, storedVersion, false)
         return parsed.headers
       }
 
-      // Cache fallback miss in memory too so non-Claude-Code requests avoid per-request Redis GET
-      logger.debug(`📋 Using default Claude Code headers for account ${accountId}`)
       this._setLocalCache(cacheKey, this.defaultHeaders, this.defaultVersion, true)
       return this.defaultHeaders
     } catch (error) {
@@ -413,9 +342,6 @@ class ClaudeCodeHeadersService {
     }
   }
 
-  /**
-   * 清除账号的 Claude Code headers
-   */
   async clearAccountHeaders(accountId) {
     try {
       const cacheKey = `claude_code_headers:${accountId}`
@@ -431,9 +357,6 @@ class ClaudeCodeHeadersService {
     }
   }
 
-  /**
-   * 清空本地内存缓存（供测试或热重载使用）
-   */
   clearMemoryCache() {
     for (const key of this._localCache.keys()) {
       deleteCachedConfig(key)
@@ -441,9 +364,6 @@ class ClaudeCodeHeadersService {
     this._localCache.clear()
   }
 
-  /**
-   * 获取所有账号的 headers 信息（优先使用 mget 批量读取替代逐条 get）
-   */
   async getAllAccountHeaders() {
     try {
       const pattern = 'claude_code_headers:*'
@@ -493,6 +413,5 @@ instance.DEFAULT_CLAUDE_CODE_USER_AGENT = DEFAULT_CLAUDE_CODE_USER_AGENT
 instance.DEFAULT_ANTHROPIC_VERSION = DEFAULT_ANTHROPIC_VERSION
 instance.ANTHROPIC_BETA_FLAGS = ANTHROPIC_BETA_FLAGS
 instance.mergeBetaHeaders = mergeBetaHeaders
-instance.buildClaudeBetaHeader = buildClaudeBetaHeader
 
 module.exports = instance

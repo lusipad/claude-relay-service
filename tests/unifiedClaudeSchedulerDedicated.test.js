@@ -1,10 +1,6 @@
 // Regression test: an API key bound to a dedicated Claude account must NEVER be
-// silently routed to a different account.
-//
-// Bug: markAccountRateLimited sets schedulable='false' AND the relay writes a
-// temp_unavailable key. The bound-account path checked temp_unavailable FIRST and only
-// logged "falling back to pool", so the CLAUDE_DEDICATED_RATE_LIMITED throw was dead code
-// and the dedicated key quietly used other accounts from the shared pool.
+// silently routed to a different account, and UnifiedClaudeScheduler must support
+// ONLY claude-official and claude-console accounts.
 
 const mockConfig = { claude: {} }
 
@@ -16,11 +12,15 @@ jest.mock('../src/services/account/claudeAccountService', () => ({
   getAccountModelRateLimitInfo: jest.fn(),
   clearExpiredModelRateLimit: jest.fn()
 }))
-jest.mock('../src/services/account/claudeConsoleAccountService', () => ({}))
-jest.mock('../src/services/account/bedrockAccountService', () => ({}))
-jest.mock('../src/services/account/ccrAccountService', () => ({}))
+jest.mock('../src/services/account/claudeConsoleAccountService', () => ({
+  getAccount: jest.fn(),
+  getAllAccounts: jest.fn(async () => [])
+}))
 jest.mock('../src/services/accountGroupService', () => ({}))
-jest.mock('../src/models/redis', () => ({ getClaudeAccount: jest.fn() }))
+jest.mock('../src/models/redis', () => ({
+  getClaudeAccount: jest.fn(),
+  getAllClaudeAccounts: jest.fn(async () => [])
+}))
 jest.mock('../src/utils/logger', () => ({
   debug: jest.fn(),
   info: jest.fn(),
@@ -39,7 +39,6 @@ const redis = require('../src/models/redis')
 const scheduler = require('../src/services/scheduler/unifiedClaudeScheduler')
 
 const BOUND_ID = 'acct-0w'
-// mirrors production: API key "river" bound to account "0w"
 const apiKeyData = { id: 'key-river', name: 'river', claudeAccountId: BOUND_ID }
 
 const healthyAccount = {
@@ -74,13 +73,11 @@ describe('dedicated (bound) Claude account never silently falls back to the shar
     redis.getClaudeAccount.mockResolvedValue(healthyAccount)
 
     await expect(
-      scheduler.selectAccountForApiKey(apiKeyData, null, 'claude-opus-4-8')
+      scheduler.selectAccountForApiKey(apiKeyData, null, 'claude-opus-5-6')
     ).resolves.toEqual({ accountId: BOUND_ID, accountType: 'claude-official' })
   })
 
   it('throws CLAUDE_DEDICATED_RATE_LIMITED when rate limited AND temp-unavailable (the production bug)', async () => {
-    // markAccountRateLimited sets schedulable=false + rateLimitAutoStopped,
-    // and the relay also writes temp_unavailable — the exact state of "0w".
     redis.getClaudeAccount.mockResolvedValue({
       ...healthyAccount,
       schedulable: 'false',
@@ -91,7 +88,7 @@ describe('dedicated (bound) Claude account never silently falls back to the shar
     tempSpy.mockResolvedValue(true)
 
     await expect(
-      scheduler.selectAccountForApiKey(apiKeyData, null, 'claude-opus-4-8')
+      scheduler.selectAccountForApiKey(apiKeyData, null, 'claude-opus-5-6')
     ).rejects.toMatchObject({ code: 'CLAUDE_DEDICATED_RATE_LIMITED', accountId: BOUND_ID })
   })
 
@@ -103,7 +100,7 @@ describe('dedicated (bound) Claude account never silently falls back to the shar
     })
 
     await expect(
-      scheduler.selectAccountForApiKey(apiKeyData, null, 'claude-opus-4-8')
+      scheduler.selectAccountForApiKey(apiKeyData, null, 'claude-opus-5-6')
     ).rejects.toMatchObject({ code: 'CLAUDE_DEDICATED_RATE_LIMITED' })
   })
 
@@ -113,7 +110,7 @@ describe('dedicated (bound) Claude account never silently falls back to the shar
     claudeAccountService.getAccountModelRateLimitInfo.mockResolvedValue({ resetAt: 'soon' })
 
     await expect(
-      scheduler.selectAccountForApiKey(apiKeyData, null, 'claude-sonnet-4-5')
+      scheduler.selectAccountForApiKey(apiKeyData, null, 'claude-sonnet-5-6')
     ).rejects.toMatchObject({ code: 'CLAUDE_DEDICATED_RATE_LIMITED', modelFamily: 'sonnet' })
   })
 
@@ -122,7 +119,7 @@ describe('dedicated (bound) Claude account never silently falls back to the shar
     tempSpy.mockResolvedValue(true)
 
     await expect(
-      scheduler.selectAccountForApiKey(apiKeyData, null, 'claude-opus-4-8')
+      scheduler.selectAccountForApiKey(apiKeyData, null, 'claude-opus-5-6')
     ).rejects.toMatchObject({
       code: 'CLAUDE_DEDICATED_UNAVAILABLE',
       reason: 'temporarily_unavailable'
@@ -133,7 +130,7 @@ describe('dedicated (bound) Claude account never silently falls back to the shar
     redis.getClaudeAccount.mockResolvedValue({ ...healthyAccount, isActive: 'false' })
 
     await expect(
-      scheduler.selectAccountForApiKey(apiKeyData, null, 'claude-opus-4-8')
+      scheduler.selectAccountForApiKey(apiKeyData, null, 'claude-opus-5-6')
     ).rejects.toMatchObject({ code: 'CLAUDE_DEDICATED_UNAVAILABLE', reason: 'inactive_or_error' })
   })
 
@@ -144,10 +141,15 @@ describe('dedicated (bound) Claude account never silently falls back to the shar
     const poolSpy = jest.spyOn(scheduler, '_getAllAvailableAccounts').mockResolvedValue([])
 
     await expect(
-      scheduler.selectAccountForApiKey(apiKeyData, null, 'claude-opus-4-8')
+      scheduler.selectAccountForApiKey(apiKeyData, null, 'claude-opus-5-6')
     ).rejects.toThrow(/No available Claude accounts/)
     expect(poolSpy).toHaveBeenCalled()
 
     poolSpy.mockRestore()
+  })
+
+  it('rejects non-Claude/Console account types in _isAccountAvailable', async () => {
+    await expect(scheduler._isAccountAvailable('legacy-1', 'bedrock')).resolves.toBe(false)
+    await expect(scheduler._isAccountAvailable('legacy-2', 'ccr')).resolves.toBe(false)
   })
 })

@@ -31,67 +31,17 @@ function getDirectHttpAgent() {
   return directHttpAgent
 }
 
-// Parse Claude model generation/family (supports Claude 3.x, 4.x, 4.6, 5.x, and Fable)
-const MODERN_CLAUDE_MODEL_REGEX =
-  /claude-(opus|sonnet|haiku|fable)-(\d{1,2})(?:[.-](\d{1,2})(?!\d))?/i
-const LEGACY_CLAUDE_MODEL_REGEX =
-  /claude-(\d{1,2})(?:[.-](\d{1,2})(?!\d))?-(opus|sonnet|haiku|fable)/i
-
-/**
- * Determine whether a Claude model ID natively supports adaptive thinking (`thinking.type = "adaptive"`).
- * Claude 4.6+ (e.g. claude-opus-4-6, claude-sonnet-4-6) and all Claude 5.x / Fable models
- * (claude-opus-5-6, claude-sonnet-5-6, claude-opus-5-5, claude-sonnet-5-5, claude-haiku-5-5, claude-fable-5-2)
- * support adaptive thinking natively.
- * @param {string} model
- * @returns {boolean}
- */
-function supportsAdaptiveThinking(model) {
-  if (typeof model !== 'string' || !model) {
-    return false
-  }
-  const lower = model.toLowerCase()
-  if (lower.includes('fable')) {
-    return true
-  }
-  const modernMatch = lower.match(MODERN_CLAUDE_MODEL_REGEX)
-  if (modernMatch) {
-    const major = parseInt(modernMatch[2], 10)
-    const minor = modernMatch[3] !== undefined ? parseInt(modernMatch[3], 10) : 0
-    return major >= 5 || (major === 4 && minor >= 6)
-  }
-  const legacyMatch = lower.match(LEGACY_CLAUDE_MODEL_REGEX)
-  if (legacyMatch) {
-    const major = parseInt(legacyMatch[1], 10)
-    const minor = legacyMatch[2] !== undefined ? parseInt(legacyMatch[2], 10) : 0
-    return major >= 5 || (major === 4 && minor >= 6)
-  }
-  return false
-}
-
-// 将原始错误信息映射为安全的标准错误码消息
 const sanitizeErrorMsg = (msg) => {
   const mapped = mapToErrorCode({ message: msg }, { logOriginal: false })
   return `[${mapped.code}] ${mapped.message}`
 }
 
-/**
- * 生成随机十六进制字符串
- * @param {number} bytes - 字节数
- * @returns {string} 十六进制字符串
- */
 function randomHex(bytes = 32) {
   return crypto.randomBytes(bytes).toString('hex')
 }
 
-/**
- * 生成 Claude Code 风格的会话字符串
- * 默认使用 Claude Code v2.1.78+ JSON 格式，可通过 { legacy: true } 生成旧格式
- * @param {object} [options]
- * @param {boolean} [options.legacy=false]
- * @returns {string}
- */
 function generateSessionString(options = {}) {
-  const hex64 = randomHex(32) // 32 bytes => 64 hex characters
+  const hex64 = randomHex(32)
   const uuid = crypto.randomUUID()
   if (options && options.legacy === true) {
     return `user_${hex64}_account__session_${uuid}`
@@ -104,15 +54,11 @@ function generateSessionString(options = {}) {
 }
 
 /**
- * 生成 Claude 测试请求体（兼容 Claude 4.6 / 5.x thinking 与 output_config.effort）
- * @param {string} model - 模型名称
- * @param {object} options - 可选配置
- * @param {boolean} [options.stream] - 是否流式（默认false）
- * @param {string} [options.prompt] - 自定义提示词（默认 'hi'）
- * @param {number} [options.maxTokens] - 最大输出 token（默认 1000）
- * @param {object} [options.thinking] - thinking 配置（enabled 或 adaptive）
- * @param {string} [options.effort] - 推理强度（low | medium | high | max），写入 output_config.effort
- * @returns {object} 测试请求体
+ * Build a minimal native Anthropic /v1/messages connectivity test payload
+ * with zero built-in prompt injection or parameter tampering.
+ * @param {string} model
+ * @param {object} [options]
+ * @returns {object}
  */
 function createClaudeTestPayload(model = DEFAULT_CLAUDE_TEST_MODEL, options = {}) {
   const { stream, prompt = 'hi', maxTokens = 1000, thinking, effort } = options
@@ -120,49 +66,17 @@ function createClaudeTestPayload(model = DEFAULT_CLAUDE_TEST_MODEL, options = {}
 
   const payload = {
     model: effectiveModel,
+    max_tokens: maxTokens,
     messages: [
       {
         role: 'user',
-        content: [
-          {
-            type: 'text',
-            text: prompt,
-            cache_control: {
-              type: 'ephemeral'
-            }
-          }
-        ]
+        content: prompt
       }
-    ],
-    system: [
-      {
-        type: 'text',
-        text: "You are Claude Code, Anthropic's official CLI for Claude.",
-        cache_control: {
-          type: 'ephemeral'
-        }
-      }
-    ],
-    metadata: {
-      user_id: generateSessionString()
-    },
-    max_tokens: maxTokens,
-    temperature: 1
+    ]
   }
 
   if (thinking && typeof thinking === 'object') {
-    if (thinking.type === 'adaptive' && !supportsAdaptiveThinking(effectiveModel)) {
-      const budgetTokens = Math.max(1024, maxTokens > 1024 ? maxTokens - 1 : 1024)
-      if (payload.max_tokens <= budgetTokens) {
-        payload.max_tokens = budgetTokens + 256
-      }
-      payload.thinking = { type: 'enabled', budget_tokens: budgetTokens }
-    } else if (thinking.type === 'adaptive') {
-      const { budget_tokens: _ignored, ...restThinking } = thinking
-      payload.thinking = restThinking
-    } else {
-      payload.thinking = { ...thinking }
-    }
+    payload.thinking = { ...thinking }
   }
 
   if (typeof effort === 'string' && effort.trim()) {
@@ -177,16 +91,7 @@ function createClaudeTestPayload(model = DEFAULT_CLAUDE_TEST_MODEL, options = {}
 }
 
 /**
- * 发送流式测试请求并处理SSE响应
- * @param {object} options - 配置选项
- * @param {string} options.apiUrl - API URL
- * @param {string} options.authorization - Authorization header值
- * @param {object} options.responseStream - Express响应流
- * @param {object} [options.payload] - 请求体（默认使用createClaudeTestPayload）
- * @param {object} [options.proxyAgent] - 代理agent
- * @param {number} [options.timeout] - 超时时间（默认30000）
- * @param {object} [options.extraHeaders] - 额外的请求头
- * @returns {Promise<void>}
+ * Send a streaming connectivity test request and emit SSE events to the admin UI stream.
  */
 async function sendStreamTestRequest(options) {
   const axios = require('axios')
@@ -226,7 +131,6 @@ async function sendStreamTestRequest(options) {
     }
   }
 
-  // 设置响应头
   if (!responseStream.headersSent) {
     responseStream.writeHead(200, {
       'Content-Type': 'text/event-stream',
@@ -267,7 +171,6 @@ async function sendStreamTestRequest(options) {
     const response = await axios(requestConfig)
     logger.debug(`🌊 Test response status: ${response.status}`)
 
-    // 处理非200响应
     if (response.status !== 200) {
       return new Promise((resolve) => {
         const chunks = []
@@ -293,7 +196,6 @@ async function sendStreamTestRequest(options) {
       })
     }
 
-    // 处理成功的流式响应
     return new Promise((resolve) => {
       let buffer = ''
 
@@ -349,36 +251,7 @@ async function sendStreamTestRequest(options) {
 }
 
 /**
- * 生成 Gemini 测试请求体
- * @param {string} model - 模型名称
- * @param {object} options - 可选配置
- * @param {string} options.prompt - 自定义提示词（默认 'hi'）
- * @param {number} options.maxTokens - 最大输出 token（默认 100）
- * @returns {object} 测试请求体
- */
-function createGeminiTestPayload(_model = 'gemini-2.5-pro', options = {}) {
-  const { prompt = 'hi', maxTokens = 100 } = options
-  return {
-    contents: [
-      {
-        role: 'user',
-        parts: [{ text: prompt }]
-      }
-    ],
-    generationConfig: {
-      maxOutputTokens: maxTokens,
-      temperature: 1
-    }
-  }
-}
-
-/**
- * 生成 OpenAI Responses 测试请求体
- * @param {string} model - 模型名称
- * @param {object} options - 可选配置
- * @param {string} options.prompt - 自定义提示词（默认 'hi'）
- * @param {number} options.maxTokens - 最大输出 token（默认 100）
- * @returns {object} 测试请求体
+ * Build a minimal native OpenAI Responses connectivity test payload.
  */
 function createOpenAITestPayload(model = 'gpt-5', options = {}) {
   const { prompt = 'hi', maxTokens = 100, stream = true } = options
@@ -395,59 +268,25 @@ function createOpenAITestPayload(model = 'gpt-5', options = {}) {
   }
 }
 
-/**
- * 生成 Chat Completions 测试请求体（用于 Azure OpenAI 等 Chat Completions 端点）
- * @param {string} model - 模型名称
- * @param {object} options - 可选配置
- * @param {string} options.prompt - 自定义提示词（默认 'hi'）
- * @param {number} options.maxTokens - 最大输出 token（默认 100）
- * @returns {object} 测试请求体
- */
-function createChatCompletionsTestPayload(model = 'gpt-4o-mini', options = {}) {
-  const { prompt = 'hi', maxTokens = 100 } = options
-  return {
-    model,
-    messages: [
-      {
-        role: 'user',
-        content: prompt
-      }
-    ],
-    max_tokens: maxTokens
-  }
-}
-
-/**
- * 从各种格式的错误响应中提取可读错误信息
- * 支持格式: {message}, {error:{message}}, {msg:{error:{message}}}, {error:"string"} 等
- * @param {object} json - 解析后的 JSON 错误响应
- * @param {string} fallback - 提取失败时的回退信息
- * @returns {string} 错误信息
- */
 function extractErrorMessage(json, fallback) {
   if (!json || typeof json !== 'object') {
     return fallback
   }
-  // 直接 message
   if (json.message && typeof json.message === 'string') {
     return json.message
   }
-  // {error: {message: "..."}}
   if (json.error?.message) {
     return json.error.message
   }
-  // {msg: {error: {message: "..."}}} (relay 包装格式)
   if (json.msg?.error?.message) {
     return json.msg.error.message
   }
   if (json.msg?.message) {
     return json.msg.message
   }
-  // {error: "string"}
   if (typeof json.error === 'string') {
     return json.error
   }
-  // {msg: "string"}
   if (typeof json.msg === 'string') {
     return json.msg
   }
@@ -456,15 +295,12 @@ function extractErrorMessage(json, fallback) {
 
 module.exports = {
   DEFAULT_CLAUDE_TEST_MODEL,
-  supportsAdaptiveThinking,
   getDirectHttpsAgent,
   getDirectHttpAgent,
   randomHex,
   generateSessionString,
   createClaudeTestPayload,
-  createGeminiTestPayload,
   createOpenAITestPayload,
-  createChatCompletionsTestPayload,
   extractErrorMessage,
   sanitizeErrorMsg,
   sendStreamTestRequest

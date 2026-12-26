@@ -1,5 +1,6 @@
 const http = require('http')
 const https = require('https')
+const { StringDecoder } = require('string_decoder')
 const axios = require('axios')
 const { v4: uuidv4 } = require('uuid')
 const claudeConsoleAccountService = require('../account/claudeConsoleAccountService')
@@ -18,7 +19,6 @@ const { filterForClaude } = require('../../utils/headerFilter')
 const {
   DEFAULT_CLAUDE_CODE_USER_AGENT,
   DEFAULT_ANTHROPIC_VERSION,
-  ANTHROPIC_BETA_FLAGS,
   mergeBetaHeaders
 } = require('../claudeCodeHeadersService')
 
@@ -35,10 +35,14 @@ const directConsoleHttpAgent = new http.Agent({
   maxFreeSockets: 64
 })
 
-const MODERN_CLAUDE_MODEL_REGEX =
-  /claude-(opus|sonnet|haiku|fable)-(\d{1,2})(?:[.-](\d{1,2})(?!\d))?/i
-const LEGACY_CLAUDE_MODEL_REGEX =
-  /claude-(\d{1,2})(?:[.-](\d{1,2})(?!\d))?-(opus|sonnet|haiku|fable)/i
+const MANAGED_CONSOLE_HEADER_KEYS = new Set([
+  'user-agent',
+  'content-type',
+  'anthropic-version',
+  'anthropic-beta',
+  'authorization',
+  'x-api-key'
+])
 
 class ClaudeConsoleRelayService {
   constructor() {
@@ -51,174 +55,63 @@ class ClaudeConsoleRelayService {
     return typeof logger.isLevelEnabled === 'function' ? logger.isLevelEnabled('debug') : false
   }
 
-  /**
-   * Parse Claude model family & version (supports Claude 3.x, 4.x, 4.6, 5.x, and Fable)
-   * @param {string|undefined|null} modelId
-   * @returns {{ family: string|null, major: number|null, minor: number, supportsAdaptiveThinking: boolean, isPre46Claude: boolean }}
-   */
-  _parseClaudeModelCapabilities(modelId) {
-    if (typeof modelId !== 'string' || !modelId) {
-      return {
-        family: null,
-        major: null,
-        minor: 0,
-        supportsAdaptiveThinking: false,
-        isPre46Claude: false
+  _getHeaderValueCaseInsensitive(headers, key) {
+    if (!headers || typeof headers !== 'object') {
+      return undefined
+    }
+    const lowerKey = key.toLowerCase()
+    const keys = Object.keys(headers)
+    for (let i = 0; i < keys.length; i++) {
+      if (keys[i].toLowerCase() === lowerKey) {
+        return headers[keys[i]]
       }
     }
-    const lower = modelId.toLowerCase()
-    const modernMatch = lower.match(MODERN_CLAUDE_MODEL_REGEX)
-    if (modernMatch) {
-      const family = modernMatch[1]
-      const major = parseInt(modernMatch[2], 10)
-      const minor = modernMatch[3] !== undefined ? parseInt(modernMatch[3], 10) : 0
-      const supportsAdaptive = family === 'fable' || major >= 5 || (major === 4 && minor >= 6)
-      return {
-        family,
-        major,
-        minor,
-        supportsAdaptiveThinking: supportsAdaptive,
-        isPre46Claude: !supportsAdaptive
-      }
-    }
-    const legacyMatch = lower.match(LEGACY_CLAUDE_MODEL_REGEX)
-    if (legacyMatch) {
-      const major = parseInt(legacyMatch[1], 10)
-      const minor = legacyMatch[2] !== undefined ? parseInt(legacyMatch[2], 10) : 0
-      const family = legacyMatch[3]
-      const supportsAdaptive = family === 'fable' || major >= 5 || (major === 4 && minor >= 6)
-      return {
-        family,
-        major,
-        minor,
-        supportsAdaptiveThinking: supportsAdaptive,
-        isPre46Claude: !supportsAdaptive
-      }
-    }
-    if (lower.includes('fable')) {
-      return {
-        family: 'fable',
-        major: 5,
-        minor: 0,
-        supportsAdaptiveThinking: true,
-        isPre46Claude: false
-      }
-    }
-    return {
-      family: null,
-      major: null,
-      minor: 0,
-      supportsAdaptiveThinking: false,
-      isPre46Claude: false
-    }
+    return undefined
   }
 
   /**
-   * Copy-on-write normalization for Claude 4.6 / 5.x thinking, effort, and sampling params
+   * Pure pass-through payload preparation:
+   * Zero prompt/tool/parameter tampering. Only performs shallow Copy-on-Write if the Console
+   * account explicitly maps the requested model ID to a different target model ID.
    */
   _prepareConsoleRequestBody(requestBody, mappedModel) {
     if (!requestBody || typeof requestBody !== 'object') {
       return requestBody
     }
-    const payload = {
-      ...requestBody,
-      model: mappedModel
-    }
-
-    // Normalize top-level `effort` into `output_config.effort` for Anthropic /v1/messages
-    if (payload.effort !== undefined) {
-      const rawEffort = payload.effort
-      delete payload.effort
-      if (typeof rawEffort === 'string' && rawEffort.trim()) {
-        const existingOutputConfig =
-          payload.output_config && typeof payload.output_config === 'object'
-            ? payload.output_config
-            : {}
-        if (existingOutputConfig.effort === undefined) {
-          payload.output_config = {
-            ...existingOutputConfig,
-            effort: rawEffort.trim()
-          }
-        }
+    if (mappedModel && mappedModel !== requestBody.model) {
+      return {
+        ...requestBody,
+        model: mappedModel
       }
     }
-
-    if (payload.thinking && typeof payload.thinking === 'object') {
-      const caps = this._parseClaudeModelCapabilities(mappedModel)
-      if (payload.thinking.type === 'adaptive') {
-        if (caps.isPre46Claude) {
-          // Downgrade adaptive thinking when mapped onto a pre-4.6 Claude model
-          const maxTok = typeof payload.max_tokens === 'number' ? payload.max_tokens : 8192
-          if (maxTok > 1024) {
-            payload.thinking = {
-              type: 'enabled',
-              budget_tokens: Math.min(16000, maxTok - 1)
-            }
-          } else {
-            delete payload.thinking
-          }
-        } else if (payload.thinking.budget_tokens !== undefined) {
-          const { budget_tokens: _ignored, ...restThinking } = payload.thinking
-          payload.thinking = restThinking
-        }
-      }
-
-      const isThinkingActive =
-        payload.thinking &&
-        (payload.thinking.type === 'enabled' || payload.thinking.type === 'adaptive')
-
-      if (isThinkingActive) {
-        delete payload.top_p
-        delete payload.top_k
-        if (payload.temperature !== undefined && payload.temperature !== 1) {
-          delete payload.temperature
-        }
-        if (
-          payload.thinking.type === 'enabled' &&
-          typeof payload.thinking.budget_tokens === 'number' &&
-          typeof payload.max_tokens === 'number' &&
-          payload.max_tokens > 1024 &&
-          payload.max_tokens <= payload.thinking.budget_tokens
-        ) {
-          payload.thinking = {
-            ...payload.thinking,
-            budget_tokens: payload.max_tokens - 1
-          }
-        }
-      }
-    } else if (payload.top_p === null) {
-      delete payload.top_p
-    } else if (
-      payload.temperature !== undefined &&
-      payload.temperature !== null &&
-      payload.top_p !== undefined
-    ) {
-      delete payload.top_p
-    }
-
-    return payload
+    return requestBody
   }
 
   /**
-   * Build clean upstream headers without duplicate mixed-case keys or overwritten client beta flags
+   * Build clean upstream headers swapping Console x-api-key / Authorization while preserving
+   * client anthropic-version, anthropic-beta, and User-Agent untouched.
    */
-  _buildConsoleUpstreamHeaders(account, clientHeaders, filteredHeaders, betaOption, payload) {
-    const cleanFiltered = { ...filteredHeaders }
-    const clientBeta = cleanFiltered['anthropic-beta']
-    const clientVersion = cleanFiltered['anthropic-version']
-    delete cleanFiltered['user-agent']
-    delete cleanFiltered['content-type']
-    delete cleanFiltered['anthropic-version']
-    delete cleanFiltered['anthropic-beta']
+  _buildConsoleUpstreamHeaders(account, clientHeaders, filteredHeaders, betaOption) {
+    const clientBeta = this._getHeaderValueCaseInsensitive(clientHeaders, 'anthropic-beta')
+    const clientVersion = this._getHeaderValueCaseInsensitive(clientHeaders, 'anthropic-version')
+    const clientUserAgent = this._getHeaderValueCaseInsensitive(clientHeaders, 'user-agent')
+    const clientContentType = this._getHeaderValueCaseInsensitive(clientHeaders, 'content-type')
 
-    const userAgent =
-      account.userAgent ||
-      clientHeaders?.['user-agent'] ||
-      clientHeaders?.['User-Agent'] ||
-      this.defaultUserAgent
+    const cleanFiltered = {}
+    if (filteredHeaders && typeof filteredHeaders === 'object') {
+      const keys = Object.keys(filteredHeaders)
+      for (let i = 0; i < keys.length; i++) {
+        const key = keys[i]
+        if (!MANAGED_CONSOLE_HEADER_KEYS.has(key.toLowerCase())) {
+          cleanFiltered[key] = filteredHeaders[key]
+        }
+      }
+    }
+
+    const userAgent = account.userAgent || clientUserAgent || this.defaultUserAgent
 
     const headers = {
-      'Content-Type': 'application/json',
+      'Content-Type': clientContentType || 'application/json',
       'anthropic-version': clientVersion || config?.claude?.apiVersion || DEFAULT_ANTHROPIC_VERSION,
       'User-Agent': userAgent,
       ...cleanFiltered
@@ -230,23 +123,19 @@ class ClaudeConsoleRelayService {
       headers['Authorization'] = `Bearer ${account.apiKey}`
     }
 
-    // Preserve and merge both route-supplied betaHeader and client-supplied anthropic-beta flags
-    let effortBeta = null
-    if (payload?.output_config?.effort) {
-      const caps = this._parseClaudeModelCapabilities(payload.model)
-      if (caps.major === 4 && caps.minor === 5) {
-        effortBeta = ANTHROPIC_BETA_FLAGS.EFFORT
+    if (betaOption) {
+      const mergedBeta = mergeBetaHeaders(betaOption, clientBeta)
+      if (mergedBeta) {
+        headers['anthropic-beta'] = mergedBeta
       }
-    }
-    const mergedBeta = mergeBetaHeaders(betaOption, clientBeta, effortBeta)
-    if (mergedBeta) {
-      headers['anthropic-beta'] = mergedBeta
+    } else if (clientBeta) {
+      headers['anthropic-beta'] = clientBeta
     }
 
     return headers
   }
 
-  // 🚀 转发请求到Claude Console API
+  // 🚀 转发非流式请求到 Claude Console API（纯透传）
   async relayRequest(
     requestBody,
     apiKeyData,
@@ -258,22 +147,19 @@ class ClaudeConsoleRelayService {
   ) {
     let abortController = null
     let account = null
-    const requestId = uuidv4() // 用于并发追踪
+    const requestId = uuidv4()
     let concurrencyAcquired = false
     let queueLockAcquired = false
     let queueRequestId = null
 
     try {
-      // 📬 用户消息队列处理：如果是用户消息请求，需要获取队列锁
       if (userMessageQueueService.isUserMessageRequest(requestBody)) {
-        // 校验 accountId 非空，避免空值污染队列锁键
         if (!accountId || accountId === '') {
           logger.error('❌ accountId missing for queue lock in console relayRequest')
           throw new Error('accountId missing for queue lock')
         }
         const queueResult = await userMessageQueueService.acquireQueueLock(accountId)
         if (!queueResult.acquired && !queueResult.skipped) {
-          // 区分 Redis 后端错误和队列超时
           const isBackendError = queueResult.error === 'queue_backend_error'
           const errorCode = isBackendError ? 'QUEUE_BACKEND_ERROR' : 'QUEUE_TIMEOUT'
           const errorType = isBackendError ? 'queue_backend_error' : 'queue_timeout'
@@ -282,7 +168,6 @@ class ClaudeConsoleRelayService {
             : 'User message queue wait timeout, please retry later'
           const statusCode = isBackendError ? 500 : 503
 
-          // 结构化性能日志，用于后续统计
           logger.performance('user_message_queue_error', {
             errorType,
             errorCode,
@@ -322,7 +207,6 @@ class ClaudeConsoleRelayService {
         }
       }
 
-      // 获取账户信息
       account = await claudeConsoleAccountService.getAccount(accountId)
       if (!account) {
         throw new Error('Claude Console Claude account not found')
@@ -334,17 +218,13 @@ class ClaudeConsoleRelayService {
         `📤 Processing Claude Console API request for key: ${apiKeyData.name || apiKeyData.id}, account: ${account.name} (${accountId}), request: ${requestId}`
       )
 
-      // 🔒 并发控制：原子性抢占槽位
       if (account.maxConcurrentTasks > 0) {
-        // 先抢占，再检查 - 避免竞态条件
         const newConcurrency = Number(
           await redis.incrConsoleAccountConcurrency(accountId, requestId, 600)
         )
         concurrencyAcquired = true
 
-        // 检查是否超过限制
         if (newConcurrency > account.maxConcurrentTasks) {
-          // 超限，立即回滚
           await redis.decrConsoleAccountConcurrency(accountId, requestId)
           concurrencyAcquired = false
 
@@ -362,13 +242,8 @@ class ClaudeConsoleRelayService {
           `🔓 Acquired concurrency slot for account ${account.name} (${accountId}), current: ${newConcurrency}/${account.maxConcurrentTasks}, request: ${requestId}`
         )
       }
-      logger.debug(`🌐 Account API URL: ${account.apiUrl}`)
-      logger.debug(`🔍 Account supportedModels: ${JSON.stringify(account.supportedModels)}`)
-      logger.debug(`🔑 Account has apiKey: ${!!account.apiKey}`)
-      logger.debug(`📝 Request model: ${requestBody.model}`)
 
-      // 处理模型映射
-      let mappedModel = requestBody.model
+      let mappedModel = requestBody?.model
       if (
         account.supportedModels &&
         typeof account.supportedModels === 'object' &&
@@ -376,26 +251,20 @@ class ClaudeConsoleRelayService {
       ) {
         const newModel = claudeConsoleAccountService.getMappedModel(
           account.supportedModels,
-          requestBody.model
+          requestBody?.model
         )
-        if (newModel !== requestBody.model) {
-          logger.info(`🔄 Mapping model from ${requestBody.model} to ${newModel}`)
+        if (newModel && newModel !== requestBody?.model) {
+          logger.info(`🔄 Mapping model from ${requestBody?.model} to ${newModel}`)
           mappedModel = newModel
         }
       }
 
-      // 创建修改后的请求体（含 Claude 4.6 / 5.x thinking & effort 参数规范化）
-      const modifiedRequestBody = this._prepareConsoleRequestBody(requestBody, mappedModel)
+      const outboundRequestBody = this._prepareConsoleRequestBody(requestBody, mappedModel)
 
-      // 模型兼容性检查已经在调度器中完成，这里不需要再检查
-
-      // 创建代理agent
       const proxyAgent = claudeConsoleAccountService._createProxyAgent(account.proxy)
 
-      // 创建AbortController用于取消请求
       abortController = new AbortController()
 
-      // 设置客户端断开监听器
       const handleClientDisconnect = () => {
         logger.info('🔌 Client disconnected, aborting Claude Console Claude request')
         if (abortController && !abortController.signal.aborted) {
@@ -403,7 +272,6 @@ class ClaudeConsoleRelayService {
         }
       }
 
-      // 监听客户端断开事件
       if (clientRequest) {
         clientRequest.once('close', handleClientDisconnect)
       }
@@ -411,27 +279,21 @@ class ClaudeConsoleRelayService {
         clientResponse.once('close', handleClientDisconnect)
       }
 
-      // 构建完整的API URL
-      const cleanUrl = account.apiUrl.replace(/\/$/, '') // 移除末尾斜杠
+      const cleanUrl = account.apiUrl.replace(/\/$/, '')
       let apiEndpoint
-
       if (options.customPath) {
-        // 如果指定了自定义路径（如 count_tokens），使用它
-        const baseUrl = cleanUrl.replace(/\/v1\/messages$/, '') // 移除已有的 /v1/messages
+        const baseUrl = cleanUrl.replace(/\/v1\/messages$/, '')
         apiEndpoint = `${baseUrl}${options.customPath}`
       } else {
-        // 默认使用 messages 端点
         apiEndpoint = cleanUrl.endsWith('/v1/messages') ? cleanUrl : `${cleanUrl}/v1/messages`
       }
 
-      // 过滤客户端请求头并构建上游请求头
       const filteredHeaders = this._filterClientHeaders(clientHeaders)
       const upstreamHeaders = this._buildConsoleUpstreamHeaders(
         account,
         clientHeaders,
         filteredHeaders,
-        options.betaHeader,
-        modifiedRequestBody
+        options.betaHeader
       )
 
       if (this._isDebugEnabled()) {
@@ -439,15 +301,14 @@ class ClaudeConsoleRelayService {
         logger.debug(`[DEBUG] Filtered client headers: ${JSON.stringify(filteredHeaders)}`)
       }
 
-      // 准备请求配置
       const requestConfig = {
         method: 'POST',
         url: apiEndpoint,
-        data: modifiedRequestBody,
+        data: outboundRequestBody,
         headers: upstreamHeaders,
         timeout: config.requestTimeout || 600000,
         signal: abortController.signal,
-        validateStatus: () => true // 接受所有状态码
+        validateStatus: () => true
       }
 
       if (proxyAgent) {
@@ -461,12 +322,10 @@ class ClaudeConsoleRelayService {
 
       const response = await axios(requestConfig)
 
-      // 📬 请求已发送成功，立即释放队列锁（无需等待响应处理完成）
-      // 因为 Claude API 限流基于请求发送时刻计算（RPM），不是请求完成时刻
       if (queueLockAcquired && queueRequestId && accountId) {
         try {
           await userMessageQueueService.releaseQueueLock(accountId, queueRequestId)
-          queueLockAcquired = false // 标记已释放，防止 finally 重复释放
+          queueLockAcquired = false
           logger.debug(
             `📬 User message queue lock released early for console account ${accountId}, requestId: ${queueRequestId}`
           )
@@ -478,7 +337,6 @@ class ClaudeConsoleRelayService {
         }
       }
 
-      // 移除监听器（请求成功完成）
       if (clientRequest) {
         clientRequest.removeListener('close', handleClientDisconnect)
       }
@@ -488,22 +346,19 @@ class ClaudeConsoleRelayService {
 
       logger.debug(`🔗 Claude Console API response: ${response.status}`)
 
-      // 对于错误响应，记录原始错误和清理后的预览
       if (response.status < 200 || response.status >= 300) {
-        // 记录原始错误响应（包含供应商信息，用于调试）
         const rawData =
           typeof response.data === 'string' ? response.data : JSON.stringify(response.data)
         logger.error(
           `📝 Upstream error response from ${account?.name || accountId}: ${rawData.substring(0, 500)}`
         )
 
-        // 记录清理后的数据到error
         try {
           const responseData =
             typeof response.data === 'string' ? JSON.parse(response.data) : response.data
           const sanitizedData = sanitizeUpstreamError(responseData)
           logger.error(`🧹 [SANITIZED] Error response to client: ${JSON.stringify(sanitizedData)}`)
-        } catch (e) {
+        } catch {
           const sanitizedText = sanitizeErrorMessage(rawData)
           logger.error(`🧹 [SANITIZED] Error response to client: ${sanitizedText}`)
         }
@@ -515,10 +370,8 @@ class ClaudeConsoleRelayService {
         logger.debug(`[DEBUG] Response data preview: ${preview}`)
       }
 
-      // 检查是否为账户禁用/不可用的 400 错误
       const accountDisabledError = isAccountDisabledError(response.status, response.data)
 
-      // 检查错误状态并相应处理
       if (response.status === 401) {
         logger.warn(
           `🚫 Unauthorized error detected for Claude Console account ${accountId}${autoProtectionDisabled ? ' (auto-protection disabled, skipping status change)' : ''}`
@@ -532,7 +385,6 @@ class ClaudeConsoleRelayService {
         logger.error(
           `🚫 Account disabled error (400) detected for Claude Console account ${accountId}${autoProtectionDisabled ? ' (auto-protection disabled, skipping status change)' : ''}`
         )
-        // 传入完整的错误详情到 webhook
         const errorDetails =
           typeof response.data === 'string' ? response.data : JSON.stringify(response.data)
         if (!autoProtectionDisabled) {
@@ -542,7 +394,6 @@ class ClaudeConsoleRelayService {
         logger.warn(
           `🚫 Rate limit detected for Claude Console account ${accountId}${autoProtectionDisabled ? ' (auto-protection disabled, skipping status change)' : ''}`
         )
-        // 收到429先检查是否因为超过了手动配置的每日额度
         await claudeConsoleAccountService.checkQuotaUsage(accountId).catch((err) => {
           logger.error('❌ Failed to check quota after 429 error:', err)
         })
@@ -578,7 +429,6 @@ class ClaudeConsoleRelayService {
             .catch(() => {})
         }
       } else if (response.status === 200 || response.status === 201) {
-        // 如果请求成功，检查并移除错误状态
         const isRateLimited = await claudeConsoleAccountService.isAccountRateLimited(accountId)
         if (isRateLimited) {
           await claudeConsoleAccountService.removeAccountRateLimit(accountId)
@@ -589,33 +439,24 @@ class ClaudeConsoleRelayService {
         }
       }
 
-      // 更新最后使用时间
       await this._updateLastUsedTime(accountId)
 
-      // 准备响应体并清理错误信息（如果是错误响应）
       let responseBody
       if (response.status < 200 || response.status >= 300) {
-        // 错误响应，清理供应商信息
         try {
           const responseData =
             typeof response.data === 'string' ? JSON.parse(response.data) : response.data
           const sanitizedData = sanitizeUpstreamError(responseData)
           responseBody = JSON.stringify(sanitizedData)
-          logger.debug(`🧹 Sanitized error response`)
-        } catch (parseError) {
-          // 如果无法解析为JSON，尝试清理文本
+        } catch {
           const rawText =
             typeof response.data === 'string' ? response.data : JSON.stringify(response.data)
           responseBody = sanitizeErrorMessage(rawText)
-          logger.debug(`🧹 Sanitized error text`)
         }
       } else {
-        // 成功响应，不需要清理
         responseBody =
           typeof response.data === 'string' ? response.data : JSON.stringify(response.data)
       }
-
-      logger.debug(`[DEBUG] Final response body to return: ${responseBody.substring(0, 200)}...`)
 
       return {
         statusCode: response.status,
@@ -624,7 +465,6 @@ class ClaudeConsoleRelayService {
         accountId
       }
     } catch (error) {
-      // 处理特定错误
       if (
         error.name === 'AbortError' ||
         error.name === 'CanceledError' ||
@@ -640,11 +480,8 @@ class ClaudeConsoleRelayService {
         error.message
       )
 
-      // 不再因为模型不支持而block账号
-
       throw error
     } finally {
-      // 🔓 并发控制：释放并发槽位
       if (concurrencyAcquired) {
         try {
           await redis.decrConsoleAccountConcurrency(accountId, requestId)
@@ -659,7 +496,6 @@ class ClaudeConsoleRelayService {
         }
       }
 
-      // 📬 释放用户消息队列锁（兜底，正常情况下已在请求发送后提前释放）
       if (queueLockAcquired && queueRequestId && accountId) {
         try {
           await userMessageQueueService.releaseQueueLock(accountId, queueRequestId)
@@ -676,7 +512,7 @@ class ClaudeConsoleRelayService {
     }
   }
 
-  // 🌊 处理流式响应
+  // 🌊 处理流式响应（原生 chunk 直写 + 被动捕获 usage）
   async relayStreamRequestWithUsageCapture(
     requestBody,
     apiKeyData,
@@ -688,16 +524,14 @@ class ClaudeConsoleRelayService {
     options = {}
   ) {
     let account = null
-    const requestId = uuidv4() // 用于并发追踪
+    const requestId = uuidv4()
     let concurrencyAcquired = false
-    let leaseRefreshInterval = null // 租约刷新定时器
+    let leaseRefreshInterval = null
     let queueLockAcquired = false
     let queueRequestId = null
 
     try {
-      // 📬 用户消息队列处理：如果是用户消息请求，需要获取队列锁
       if (userMessageQueueService.isUserMessageRequest(requestBody)) {
-        // 校验 accountId 非空，避免空值污染队列锁键
         if (!accountId || accountId === '') {
           logger.error(
             '❌ accountId missing for queue lock in console relayStreamRequestWithUsageCapture'
@@ -706,7 +540,6 @@ class ClaudeConsoleRelayService {
         }
         const queueResult = await userMessageQueueService.acquireQueueLock(accountId)
         if (!queueResult.acquired && !queueResult.skipped) {
-          // 区分 Redis 后端错误和队列超时
           const isBackendError = queueResult.error === 'queue_backend_error'
           const errorCode = isBackendError ? 'QUEUE_BACKEND_ERROR' : 'QUEUE_TIMEOUT'
           const errorType = isBackendError ? 'queue_backend_error' : 'queue_timeout'
@@ -715,7 +548,6 @@ class ClaudeConsoleRelayService {
             : 'User message queue wait timeout, please retry later'
           const statusCode = isBackendError ? 500 : 503
 
-          // 结构化性能日志，用于后续统计
           logger.performance('user_message_queue_error', {
             errorType,
             errorCode,
@@ -756,7 +588,6 @@ class ClaudeConsoleRelayService {
         }
       }
 
-      // 获取账户信息
       account = await claudeConsoleAccountService.getAccount(accountId)
       if (!account) {
         throw new Error('Claude Console Claude account not found')
@@ -766,17 +597,13 @@ class ClaudeConsoleRelayService {
         `📡 Processing streaming Claude Console API request for key: ${apiKeyData.name || apiKeyData.id}, account: ${account.name} (${accountId}), request: ${requestId}`
       )
 
-      // 🔒 并发控制：原子性抢占槽位
       if (account.maxConcurrentTasks > 0) {
-        // 先抢占，再检查 - 避免竞态条件
         const newConcurrency = Number(
           await redis.incrConsoleAccountConcurrency(accountId, requestId, 600)
         )
         concurrencyAcquired = true
 
-        // 检查是否超过限制
         if (newConcurrency > account.maxConcurrentTasks) {
-          // 超限，立即回滚
           await redis.decrConsoleAccountConcurrency(accountId, requestId)
           concurrencyAcquired = false
 
@@ -794,7 +621,6 @@ class ClaudeConsoleRelayService {
           `🔓 Acquired concurrency slot for stream account ${account.name} (${accountId}), current: ${newConcurrency}/${account.maxConcurrentTasks}, request: ${requestId}`
         )
 
-        // 🔄 启动租约刷新定时器（每5分钟刷新一次，防止长连接租约过期）
         leaseRefreshInterval = setInterval(
           async () => {
             try {
@@ -810,13 +636,13 @@ class ClaudeConsoleRelayService {
             }
           },
           5 * 60 * 1000
-        ) // 5分钟刷新一次
+        )
+        if (leaseRefreshInterval && typeof leaseRefreshInterval.unref === 'function') {
+          leaseRefreshInterval.unref()
+        }
       }
 
-      logger.debug(`🌐 Account API URL: ${account.apiUrl}`)
-
-      // 处理模型映射
-      let mappedModel = requestBody.model
+      let mappedModel = requestBody?.model
       if (
         account.supportedModels &&
         typeof account.supportedModels === 'object' &&
@@ -824,25 +650,20 @@ class ClaudeConsoleRelayService {
       ) {
         const newModel = claudeConsoleAccountService.getMappedModel(
           account.supportedModels,
-          requestBody.model
+          requestBody?.model
         )
-        if (newModel !== requestBody.model) {
-          logger.info(`🔄 [Stream] Mapping model from ${requestBody.model} to ${newModel}`)
+        if (newModel && newModel !== requestBody?.model) {
+          logger.info(`🔄 [Stream] Mapping model from ${requestBody?.model} to ${newModel}`)
           mappedModel = newModel
         }
       }
 
-      // 创建修改后的请求体（含 Claude 4.6 / 5.x thinking & effort 参数规范化）
-      const modifiedRequestBody = this._prepareConsoleRequestBody(requestBody, mappedModel)
+      const outboundRequestBody = this._prepareConsoleRequestBody(requestBody, mappedModel)
 
-      // 模型兼容性检查已经在调度器中完成，这里不需要再检查
-
-      // 创建代理agent
       const proxyAgent = claudeConsoleAccountService._createProxyAgent(account.proxy)
 
-      // 发送流式请求
       await this._makeClaudeConsoleStreamRequest(
-        modifiedRequestBody,
+        outboundRequestBody,
         account,
         proxyAgent,
         clientHeaders,
@@ -851,12 +672,11 @@ class ClaudeConsoleRelayService {
         usageCallback,
         streamTransformer,
         options,
-        // 📬 回调：在收到响应头时释放队列锁
         async () => {
           if (queueLockAcquired && queueRequestId && accountId) {
             try {
               await userMessageQueueService.releaseQueueLock(accountId, queueRequestId)
-              queueLockAcquired = false // 标记已释放，防止 finally 重复释放
+              queueLockAcquired = false
               logger.debug(
                 `📬 User message queue lock released early for console stream account ${accountId}, requestId: ${queueRequestId}`
               )
@@ -870,10 +690,8 @@ class ClaudeConsoleRelayService {
         }
       )
 
-      // 更新最后使用时间
       await this._updateLastUsedTime(accountId)
     } catch (error) {
-      // 客户端主动断开连接是正常情况，使用 INFO 级别
       if (error.message === 'Client disconnected') {
         logger.info(
           `🔌 Claude Console stream relay ended: Client disconnected (Account: ${account?.name || accountId})`
@@ -886,15 +704,10 @@ class ClaudeConsoleRelayService {
       }
       throw error
     } finally {
-      // 🛑 清理租约刷新定时器
       if (leaseRefreshInterval) {
         clearInterval(leaseRefreshInterval)
-        logger.debug(
-          `🛑 Cleared lease refresh interval for stream account ${account?.name || accountId}, request: ${requestId}`
-        )
       }
 
-      // 🔓 并发控制:释放并发槽位
       if (concurrencyAcquired) {
         try {
           await redis.decrConsoleAccountConcurrency(accountId, requestId)
@@ -909,7 +722,6 @@ class ClaudeConsoleRelayService {
         }
       }
 
-      // 📬 释放用户消息队列锁（兜底，正常情况下已在收到响应头后提前释放）
       if (queueLockAcquired && queueRequestId && accountId) {
         try {
           await userMessageQueueService.releaseQueueLock(accountId, queueRequestId)
@@ -926,7 +738,7 @@ class ClaudeConsoleRelayService {
     }
   }
 
-  // 🌊 发送流式请求到Claude Console API
+  // 🌊 发送流式请求到 Claude Console API（HTTP 200 原生 chunk 直写 + 被动捕获 usage）
   async _makeClaudeConsoleStreamRequest(
     body,
     account,
@@ -941,19 +753,17 @@ class ClaudeConsoleRelayService {
   ) {
     return new Promise((resolve, reject) => {
       let aborted = false
+      const abortController = new AbortController()
 
-      // 构建完整的API URL
-      const cleanUrl = account.apiUrl.replace(/\/$/, '') // 移除末尾斜杠
+      const cleanUrl = account.apiUrl.replace(/\/$/, '')
       const apiEndpoint = cleanUrl.endsWith('/v1/messages') ? cleanUrl : `${cleanUrl}/v1/messages`
 
-      // 过滤客户端请求头并构建上游请求头
       const filteredHeaders = this._filterClientHeaders(clientHeaders)
       const upstreamHeaders = this._buildConsoleUpstreamHeaders(
         account,
         clientHeaders,
         filteredHeaders,
-        requestOptions.betaHeader,
-        body
+        requestOptions.betaHeader
       )
 
       if (this._isDebugEnabled()) {
@@ -961,7 +771,6 @@ class ClaudeConsoleRelayService {
         logger.debug(`[DEBUG] Filtered client headers: ${JSON.stringify(filteredHeaders)}`)
       }
 
-      // 准备请求配置
       const requestConfig = {
         method: 'POST',
         url: apiEndpoint,
@@ -969,7 +778,8 @@ class ClaudeConsoleRelayService {
         headers: upstreamHeaders,
         timeout: config.requestTimeout || 600000,
         responseType: 'stream',
-        validateStatus: () => true // 接受所有状态码
+        signal: abortController.signal,
+        validateStatus: () => true
       }
 
       if (proxyAgent) {
@@ -981,43 +791,30 @@ class ClaudeConsoleRelayService {
         requestConfig.httpsAgent = this.directHttpsAgent
       }
 
-      // 发送请求
       const request = axios(requestConfig)
 
-      // 注意：使用 .then(async ...) 模式处理响应
-      // - 内部的 releaseQueueLock 有独立的 try-catch，不会导致未捕获异常
-      // - queueLockAcquired = false 的赋值会在 finally 执行前完成（JS 单线程保证）
       request
         .then(async (response) => {
           logger.debug(`🌊 Claude Console Claude stream response status: ${response.status}`)
 
-          // 错误响应处理
           if (response.status !== 200) {
             logger.error(
               `❌ Claude Console API returned error status: ${response.status} | Account: ${account?.name || accountId}`
             )
 
-            // 收集错误数据用于检测
-            let errorDataForCheck = ''
             const errorChunks = []
-
             response.data.on('data', (chunk) => {
-              errorChunks.push(chunk)
-              errorDataForCheck += chunk.toString()
+              errorChunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk)))
             })
 
             response.data.on('end', async () => {
+              const fullErrorData = Buffer.concat(errorChunks).toString('utf8')
               const autoProtectionDisabled = account.disableAutoProtection === true
-              // 记录原始错误消息到日志（方便调试，包含供应商信息）
               logger.error(
-                `📝 [Stream] Upstream error response from ${account?.name || accountId}: ${errorDataForCheck.substring(0, 500)}`
+                `📝 [Stream] Upstream error response from ${account?.name || accountId}: ${fullErrorData.substring(0, 500)}`
               )
 
-              // 检查是否为账户禁用错误
-              const accountDisabledError = isAccountDisabledError(
-                response.status,
-                errorDataForCheck
-              )
+              const accountDisabledError = isAccountDisabledError(response.status, fullErrorData)
 
               if (response.status === 401) {
                 logger.warn(
@@ -1032,18 +829,16 @@ class ClaudeConsoleRelayService {
                 logger.error(
                   `🚫 [Stream] Account disabled error (400) detected for Claude Console account ${accountId}${autoProtectionDisabled ? ' (auto-protection disabled, skipping status change)' : ''}`
                 )
-                // 传入完整的错误详情到 webhook
                 if (!autoProtectionDisabled) {
                   await claudeConsoleAccountService.markConsoleAccountBlocked(
                     accountId,
-                    errorDataForCheck
+                    fullErrorData
                   )
                 }
               } else if (response.status === 429) {
                 logger.warn(
                   `🚫 [Stream] Rate limit detected for Claude Console account ${accountId}${autoProtectionDisabled ? ' (auto-protection disabled, skipping status change)' : ''}`
                 )
-                // 检查是否因为超过每日额度
                 claudeConsoleAccountService.checkQuotaUsage(accountId).catch((err) => {
                   logger.error('❌ Failed to check quota after 429 error:', err)
                 })
@@ -1079,7 +874,6 @@ class ClaudeConsoleRelayService {
                 }
               }
 
-              // 设置响应头
               if (!responseStream.headersSent) {
                 responseStream.writeHead(response.status, {
                   'Content-Type': 'application/json',
@@ -1087,38 +881,30 @@ class ClaudeConsoleRelayService {
                 })
               }
 
-              // 清理并发送错误响应
               try {
-                const fullErrorData = Buffer.concat(errorChunks).toString()
                 const errorJson = JSON.parse(fullErrorData)
                 const sanitizedError = sanitizeUpstreamError(errorJson)
-
-                // 记录清理后的错误消息（发送给客户端的，完整记录）
                 logger.error(
                   `🧹 [Stream] [SANITIZED] Error response to client: ${JSON.stringify(sanitizedError)}`
                 )
-
                 if (isStreamWritable(responseStream)) {
                   responseStream.write(JSON.stringify(sanitizedError))
                   responseStream.end()
                 }
-              } catch (parseError) {
-                const sanitizedText = sanitizeErrorMessage(errorDataForCheck)
+              } catch {
+                const sanitizedText = sanitizeErrorMessage(fullErrorData)
                 logger.error(`🧹 [Stream] [SANITIZED] Error response to client: ${sanitizedText}`)
-
                 if (isStreamWritable(responseStream)) {
                   responseStream.write(sanitizedText)
                   responseStream.end()
                 }
               }
-              resolve() // 不抛出异常，正常完成流处理
+              resolve()
             })
 
             return
           }
 
-          // 📬 收到成功响应头（HTTP 200），调用回调释放队列锁
-          // 此时请求已被 Claude API 接受并计入 RPM 配额，无需等待响应完成
           if (onResponseHeaderReceived && typeof onResponseHeaderReceived === 'function') {
             try {
               await onResponseHeaderReceived()
@@ -1130,7 +916,6 @@ class ClaudeConsoleRelayService {
             }
           }
 
-          // 成功响应，检查并移除错误状态
           claudeConsoleAccountService.isAccountRateLimited(accountId).then((isRateLimited) => {
             if (isRateLimited) {
               claudeConsoleAccountService.removeAccountRateLimit(accountId)
@@ -1142,19 +927,11 @@ class ClaudeConsoleRelayService {
             }
           })
 
-          // 设置响应头
-          // ⚠️ 关键修复：尊重 auth.js 提前设置的 Connection: close
-          // 当并发队列功能启用时，auth.js 会设置 Connection: close 来禁用 Keep-Alive
           if (!responseStream.headersSent) {
             const existingConnection = responseStream.getHeader
               ? responseStream.getHeader('Connection')
               : null
             const connectionHeader = existingConnection || 'keep-alive'
-            if (existingConnection) {
-              logger.debug(
-                `🔌 [Console Stream] Preserving existing Connection header: ${existingConnection}`
-              )
-            }
             responseStream.writeHead(200, {
               'Content-Type': 'text/event-stream',
               'Cache-Control': 'no-cache',
@@ -1164,154 +941,128 @@ class ClaudeConsoleRelayService {
           }
 
           let buffer = ''
+          const decoder = new StringDecoder('utf8')
           let finalUsageReported = false
           const collectedUsageData = {
-            model: body.model || account?.defaultModel || null
+            model: body?.model || account?.defaultModel || null
           }
 
-          // 处理流数据
+          const parseConsoleSseLine = (rawLine) => {
+            const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine
+            if (!line.startsWith('data:')) {
+              return
+            }
+            const jsonStr = line.slice(5).trimStart()
+            if (!jsonStr || jsonStr === '[DONE]') {
+              return
+            }
+            try {
+              const data = JSON.parse(jsonStr)
+
+              if (data.type === 'message_start' && data.message && data.message.usage) {
+                collectedUsageData.input_tokens = data.message.usage.input_tokens || 0
+                collectedUsageData.cache_creation_input_tokens =
+                  data.message.usage.cache_creation_input_tokens || 0
+                collectedUsageData.cache_read_input_tokens =
+                  data.message.usage.cache_read_input_tokens || 0
+                collectedUsageData.model = data.message.model
+                if (
+                  typeof data.message.usage.speed === 'string' &&
+                  data.message.usage.speed.trim()
+                ) {
+                  collectedUsageData.speed = data.message.usage.speed.trim().toLowerCase()
+                }
+
+                if (
+                  data.message.usage.cache_creation &&
+                  typeof data.message.usage.cache_creation === 'object'
+                ) {
+                  collectedUsageData.cache_creation = {
+                    ephemeral_5m_input_tokens:
+                      data.message.usage.cache_creation.ephemeral_5m_input_tokens || 0,
+                    ephemeral_1h_input_tokens:
+                      data.message.usage.cache_creation.ephemeral_1h_input_tokens || 0
+                  }
+                }
+              }
+
+              if (data.type === 'message_delta' && data.usage) {
+                if (data.usage.output_tokens !== undefined) {
+                  collectedUsageData.output_tokens = data.usage.output_tokens || 0
+                }
+                if (data.usage.input_tokens !== undefined) {
+                  collectedUsageData.input_tokens = data.usage.input_tokens || 0
+                }
+                if (data.usage.cache_creation_input_tokens !== undefined) {
+                  collectedUsageData.cache_creation_input_tokens =
+                    data.usage.cache_creation_input_tokens || 0
+                }
+                if (data.usage.cache_read_input_tokens !== undefined) {
+                  collectedUsageData.cache_read_input_tokens =
+                    data.usage.cache_read_input_tokens || 0
+                }
+                if (typeof data.usage.speed === 'string' && data.usage.speed.trim()) {
+                  collectedUsageData.speed = data.usage.speed.trim().toLowerCase()
+                }
+                if (data.usage.cache_creation && typeof data.usage.cache_creation === 'object') {
+                  collectedUsageData.cache_creation = {
+                    ephemeral_5m_input_tokens:
+                      data.usage.cache_creation.ephemeral_5m_input_tokens || 0,
+                    ephemeral_1h_input_tokens:
+                      data.usage.cache_creation.ephemeral_1h_input_tokens || 0
+                  }
+                }
+
+                if (
+                  collectedUsageData.input_tokens !== undefined &&
+                  collectedUsageData.output_tokens !== undefined &&
+                  !finalUsageReported
+                ) {
+                  if (!collectedUsageData.model) {
+                    collectedUsageData.model = body?.model || account?.defaultModel || null
+                  }
+                  if (usageCallback && typeof usageCallback === 'function') {
+                    usageCallback({ ...collectedUsageData, accountId })
+                  }
+                  finalUsageReported = true
+                }
+              }
+            } catch {
+              // ignore non-JSON SSE lines
+            }
+          }
+
           response.data.on('data', (chunk) => {
             try {
               if (aborted) {
                 return
               }
 
-              const chunkStr = chunk.toString()
-              buffer += chunkStr
+              // 1. 原生块直写：常规转发直接将原始 chunk 写给客户端，零行切分/重组
+              if (!streamTransformer) {
+                if (isStreamWritable(responseStream)) {
+                  responseStream.write(chunk)
+                } else {
+                  logger.warn(
+                    `⚠️ [Console] Client disconnected during stream for account: ${account?.name || accountId}`
+                  )
+                }
+              }
 
-              // 处理完整的SSE行
+              // 2. 被动解析 SSE data: 行提取 usage
+              buffer += typeof chunk === 'string' ? chunk : decoder.write(chunk)
               const lines = buffer.split('\n')
               buffer = lines.pop() || ''
 
-              // 转发数据并解析usage
-              if (lines.length > 0) {
-                // 检查流是否可写（客户端连接是否有效）
-                if (isStreamWritable(responseStream)) {
-                  const linesToForward = lines.join('\n') + (lines.length > 0 ? '\n' : '')
-
-                  // 应用流转换器如果有
-                  let dataToWrite = linesToForward
-                  if (streamTransformer) {
-                    const transformed = streamTransformer(linesToForward)
-                    if (transformed) {
-                      dataToWrite = transformed
-                    } else {
-                      dataToWrite = null
-                    }
-                  }
-
-                  if (dataToWrite) {
-                    responseStream.write(dataToWrite)
-                  }
-                } else {
-                  // 客户端连接已断开，记录警告（但仍继续解析usage）
-                  logger.warn(
-                    `⚠️ [Console] Client disconnected during stream, skipping ${lines.length} lines for account: ${account?.name || accountId}`
-                  )
+              if (streamTransformer && lines.length > 0 && isStreamWritable(responseStream)) {
+                const transformed = streamTransformer(`${lines.join('\n')}\n`)
+                if (transformed) {
+                  responseStream.write(transformed)
                 }
+              }
 
-                // 解析SSE数据寻找usage信息（无论连接状态如何）
-                for (const line of lines) {
-                  if (line.startsWith('data:')) {
-                    const jsonStr = line.slice(5).trimStart()
-                    if (!jsonStr || jsonStr === '[DONE]') {
-                      continue
-                    }
-                    try {
-                      const data = JSON.parse(jsonStr)
-
-                      // 收集usage数据
-                      if (data.type === 'message_start' && data.message && data.message.usage) {
-                        collectedUsageData.input_tokens = data.message.usage.input_tokens || 0
-                        collectedUsageData.cache_creation_input_tokens =
-                          data.message.usage.cache_creation_input_tokens || 0
-                        collectedUsageData.cache_read_input_tokens =
-                          data.message.usage.cache_read_input_tokens || 0
-                        collectedUsageData.model = data.message.model
-
-                        // 检查是否有详细的 cache_creation 对象
-                        if (
-                          data.message.usage.cache_creation &&
-                          typeof data.message.usage.cache_creation === 'object'
-                        ) {
-                          collectedUsageData.cache_creation = {
-                            ephemeral_5m_input_tokens:
-                              data.message.usage.cache_creation.ephemeral_5m_input_tokens || 0,
-                            ephemeral_1h_input_tokens:
-                              data.message.usage.cache_creation.ephemeral_1h_input_tokens || 0
-                          }
-                          logger.info(
-                            '📊 Collected detailed cache creation data:',
-                            JSON.stringify(collectedUsageData.cache_creation)
-                          )
-                        }
-                      }
-
-                      if (data.type === 'message_delta' && data.usage) {
-                        // 提取所有usage字段，message_delta可能包含完整的usage信息
-                        if (data.usage.output_tokens !== undefined) {
-                          collectedUsageData.output_tokens = data.usage.output_tokens || 0
-                        }
-
-                        // 提取input_tokens（如果存在）
-                        if (data.usage.input_tokens !== undefined) {
-                          collectedUsageData.input_tokens = data.usage.input_tokens || 0
-                        }
-
-                        // 提取cache相关的tokens
-                        if (data.usage.cache_creation_input_tokens !== undefined) {
-                          collectedUsageData.cache_creation_input_tokens =
-                            data.usage.cache_creation_input_tokens || 0
-                        }
-                        if (data.usage.cache_read_input_tokens !== undefined) {
-                          collectedUsageData.cache_read_input_tokens =
-                            data.usage.cache_read_input_tokens || 0
-                        }
-
-                        // 检查是否有详细的 cache_creation 对象
-                        if (
-                          data.usage.cache_creation &&
-                          typeof data.usage.cache_creation === 'object'
-                        ) {
-                          collectedUsageData.cache_creation = {
-                            ephemeral_5m_input_tokens:
-                              data.usage.cache_creation.ephemeral_5m_input_tokens || 0,
-                            ephemeral_1h_input_tokens:
-                              data.usage.cache_creation.ephemeral_1h_input_tokens || 0
-                          }
-                        }
-
-                        logger.info(
-                          '📊 [Console] Collected usage data from message_delta:',
-                          JSON.stringify(collectedUsageData)
-                        )
-
-                        // 如果已经收集到了完整数据，触发回调
-                        if (
-                          collectedUsageData.input_tokens !== undefined &&
-                          collectedUsageData.output_tokens !== undefined &&
-                          !finalUsageReported
-                        ) {
-                          if (!collectedUsageData.model) {
-                            collectedUsageData.model = body.model || account?.defaultModel || null
-                          }
-                          logger.info(
-                            '🎯 [Console] Complete usage data collected:',
-                            JSON.stringify(collectedUsageData)
-                          )
-                          if (usageCallback && typeof usageCallback === 'function') {
-                            usageCallback({ ...collectedUsageData, accountId })
-                          }
-                          finalUsageReported = true
-                        }
-                      }
-
-                      // 不再因为模型不支持而block账号
-                    } catch (e) {
-                      // 忽略解析错误
-                    }
-                  }
-                }
+              for (let i = 0; i < lines.length; i++) {
+                parseConsoleSseLine(lines[i])
               }
             } catch (error) {
               logger.error(
@@ -1319,7 +1070,6 @@ class ClaudeConsoleRelayService {
                 error
               )
               if (isStreamWritable(responseStream)) {
-                // 如果有 streamTransformer（如测试请求），使用前端期望的格式
                 if (streamTransformer) {
                   responseStream.write(
                     `data: ${JSON.stringify({ type: 'error', error: error.message })}\n\n`
@@ -1340,44 +1090,31 @@ class ClaudeConsoleRelayService {
 
           response.data.on('end', () => {
             try {
-              // 处理缓冲区中剩余的数据
-              if (buffer.trim() && isStreamWritable(responseStream)) {
-                if (streamTransformer) {
+              buffer += decoder.end()
+              if (buffer.trim()) {
+                if (streamTransformer && isStreamWritable(responseStream)) {
                   const transformed = streamTransformer(buffer)
                   if (transformed) {
                     responseStream.write(transformed)
                   }
-                } else {
-                  responseStream.write(buffer)
                 }
+                parseConsoleSseLine(buffer)
               }
 
-              // 🔧 兜底逻辑：确保所有未保存的usage数据都不会丢失
               if (!finalUsageReported) {
                 if (
                   collectedUsageData.input_tokens !== undefined ||
                   collectedUsageData.output_tokens !== undefined
                 ) {
-                  // 补全缺失的字段
                   if (collectedUsageData.input_tokens === undefined) {
                     collectedUsageData.input_tokens = 0
-                    logger.warn(
-                      '⚠️ [Console] message_delta missing input_tokens, setting to 0. This may indicate incomplete usage data.'
-                    )
                   }
                   if (collectedUsageData.output_tokens === undefined) {
                     collectedUsageData.output_tokens = 0
-                    logger.warn(
-                      '⚠️ [Console] message_delta missing output_tokens, setting to 0. This may indicate incomplete usage data.'
-                    )
                   }
-                  // 确保有 model 字段
                   if (!collectedUsageData.model) {
-                    collectedUsageData.model = body.model || account?.defaultModel || null
+                    collectedUsageData.model = body?.model || account?.defaultModel || null
                   }
-                  logger.info(
-                    `📊 [Console] Saving incomplete usage data via fallback: ${JSON.stringify(collectedUsageData)}`
-                  )
                   if (usageCallback && typeof usageCallback === 'function') {
                     usageCallback({ ...collectedUsageData, accountId })
                   }
@@ -1389,31 +1126,16 @@ class ClaudeConsoleRelayService {
                 }
               }
 
-              // 确保流正确结束
               if (isStreamWritable(responseStream)) {
-                // 📊 诊断日志：流结束前状态
-                logger.info(
-                  `📤 [STREAM] Ending response | destroyed: ${responseStream.destroyed}, ` +
-                    `socketDestroyed: ${responseStream.socket?.destroyed}, ` +
-                    `socketBytesWritten: ${responseStream.socket?.bytesWritten || 0}`
-                )
-
-                // 禁用 Nagle 算法确保数据立即发送
                 if (responseStream.socket && !responseStream.socket.destroyed) {
                   responseStream.socket.setNoDelay(true)
                 }
-
-                // 等待数据完全 flush 到客户端后再 resolve
                 responseStream.end(() => {
-                  logger.info(
-                    `✅ [STREAM] Response ended and flushed | socketBytesWritten: ${responseStream.socket?.bytesWritten || 'unknown'}`
-                  )
                   resolve()
                 })
               } else {
-                // 连接已断开，记录警告
                 logger.warn(
-                  `⚠️ [Console] Client disconnected before stream end, data may not have been received | account: ${account?.name || accountId}`
+                  `⚠️ [Console] Client disconnected before stream end | account: ${account?.name || accountId}`
                 )
                 resolve()
               }
@@ -1424,12 +1146,15 @@ class ClaudeConsoleRelayService {
           })
 
           response.data.on('error', (error) => {
+            if (aborted) {
+              resolve()
+              return
+            }
             logger.error(
               `❌ Claude Console stream error (Account: ${account?.name || accountId}):`,
               error
             )
             if (isStreamWritable(responseStream)) {
-              // 如果有 streamTransformer（如测试请求），使用前端期望的格式
               if (streamTransformer) {
                 responseStream.write(
                   `data: ${JSON.stringify({ type: 'error', error: error.message })}\n\n`
@@ -1451,6 +1176,7 @@ class ClaudeConsoleRelayService {
         })
         .catch((error) => {
           if (aborted) {
+            resolve()
             return
           }
 
@@ -1459,7 +1185,6 @@ class ClaudeConsoleRelayService {
             error.message
           )
 
-          // 检查错误状态
           if (error.response) {
             const catchAutoProtectionDisabled =
               account?.disableAutoProtection === true || account?.disableAutoProtection === 'true'
@@ -1472,7 +1197,6 @@ class ClaudeConsoleRelayService {
             } else if (error.response.status === 429) {
               if (!catchAutoProtectionDisabled) {
                 claudeConsoleAccountService.markAccountRateLimited(accountId)
-                // 检查是否因为超过每日额度
                 claudeConsoleAccountService.checkQuotaUsage(accountId).catch((err) => {
                   logger.error('❌ Failed to check quota after 429 error:', err)
                 })
@@ -1495,7 +1219,6 @@ class ClaudeConsoleRelayService {
             }
           }
 
-          // 发送错误响应
           if (!responseStream.headersSent) {
             const existingConnection = responseStream.getHeader
               ? responseStream.getHeader('Connection')
@@ -1508,7 +1231,6 @@ class ClaudeConsoleRelayService {
           }
 
           if (isStreamWritable(responseStream)) {
-            // 如果有 streamTransformer（如测试请求），使用前端期望的格式
             if (streamTransformer) {
               responseStream.write(
                 `data: ${JSON.stringify({ type: 'error', error: error.message })}\n\n`
@@ -1529,25 +1251,23 @@ class ClaudeConsoleRelayService {
           reject(error)
         })
 
-      // 处理客户端断开连接
       responseStream.on('close', () => {
         logger.debug('🔌 Client disconnected, cleaning up Claude Console stream')
         aborted = true
+        if (!abortController.signal.aborted) {
+          abortController.abort()
+        }
       })
     })
   }
 
-  // 🔧 过滤客户端请求头
   _filterClientHeaders(clientHeaders) {
-    // 使用统一的 headerFilter 工具类（白名单模式）
-    // 与 claudeRelayService 保持一致，避免透传 CDN headers 触发上游 API 安全检查
     return filterForClaude(clientHeaders)
   }
 
-  // 🕐 更新最后使用时间
   async _updateLastUsedTime(accountId) {
     try {
-      const client = require('../../models/redis').getClientSafe()
+      const client = redis.getClientSafe()
       const accountKey = `claude_console_account:${accountId}`
       const exists = await client.exists(accountKey)
 
@@ -1565,7 +1285,6 @@ class ClaudeConsoleRelayService {
     }
   }
 
-  // 🧪 创建测试用的流转换器，将 Claude API SSE 格式转换为前端期望的格式
   _createTestStreamTransformer() {
     let testStartSent = false
 
@@ -1574,15 +1293,14 @@ class ClaudeConsoleRelayService {
       const outputLines = []
 
       for (const line of lines) {
-        if (!line.startsWith('data: ')) {
-          // 保留空行用于 SSE 分隔
+        if (!line.startsWith('data:')) {
           if (line.trim() === '') {
             outputLines.push('')
           }
           continue
         }
 
-        const jsonStr = line.substring(6).trim()
+        const jsonStr = line.slice(5).trim()
         if (!jsonStr || jsonStr === '[DONE]') {
           continue
         }
@@ -1590,33 +1308,29 @@ class ClaudeConsoleRelayService {
         try {
           const data = JSON.parse(jsonStr)
 
-          // 发送 test_start 事件（只在第一次 message_start 时发送）
           if (data.type === 'message_start' && !testStartSent) {
             testStartSent = true
             outputLines.push(`data: ${JSON.stringify({ type: 'test_start' })}`)
             outputLines.push('')
           }
 
-          // 转换 content_block_delta 为 content
           if (data.type === 'content_block_delta' && data.delta && data.delta.text) {
             outputLines.push(`data: ${JSON.stringify({ type: 'content', text: data.delta.text })}`)
             outputLines.push('')
           }
 
-          // 转换 message_stop 为 test_complete
           if (data.type === 'message_stop') {
             outputLines.push(`data: ${JSON.stringify({ type: 'test_complete', success: true })}`)
             outputLines.push('')
           }
 
-          // 处理错误事件
           if (data.type === 'error') {
             const errorMsg = data.error?.message || data.message || '未知错误'
             outputLines.push(`data: ${JSON.stringify({ type: 'error', error: errorMsg })}`)
             outputLines.push('')
           }
         } catch {
-          // 忽略解析错误
+          // ignore parse errors
         }
       }
 
@@ -1624,7 +1338,6 @@ class ClaudeConsoleRelayService {
     }
   }
 
-  // 🧪 测试账号连接（供Admin API使用）
   async testAccountConnection(accountId, responseStream, model) {
     const {
       createClaudeTestPayload,
@@ -1662,7 +1375,7 @@ class ClaudeConsoleRelayService {
 
       await sendStreamTestRequest(requestOptions)
     } catch (error) {
-      logger.error(`❌ Test account connection failed:`, error)
+      logger.error('❌ Test account connection failed:', error)
       if (!responseStream.headersSent) {
         responseStream.writeHead(200, {
           'Content-Type': 'text/event-stream',
@@ -1678,7 +1391,6 @@ class ClaudeConsoleRelayService {
     }
   }
 
-  // 🎯 健康检查
   async healthCheck() {
     try {
       const accounts = await claudeConsoleAccountService.getAllAccounts()
