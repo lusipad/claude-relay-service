@@ -1072,101 +1072,131 @@ const authenticateApiKey = async (req, res, next) => {
 
       const now = Date.now()
       const windowDuration = rateLimitWindow * 60 * 1000 // 转换为毫秒
-
-      // 获取窗口开始时间
-      let windowStart = await redis.getClient().get(windowStartKey)
-
-      if (!windowStart) {
-        // 第一次请求，设置窗口开始时间
-        await redis.getClient().set(windowStartKey, now, 'PX', windowDuration)
-        await redis.getClient().set(requestCountKey, 0, 'PX', windowDuration)
-        await redis.getClient().set(tokenCountKey, 0, 'PX', windowDuration)
-        await redis.getClient().set(costCountKey, 0, 'PX', windowDuration) // 新增：重置费用
-        windowStart = now
-      } else {
-        windowStart = parseInt(windowStart)
-
-        // 检查窗口是否已过期
-        if (now - windowStart >= windowDuration) {
-          // 窗口已过期，重置
-          await redis.getClient().set(windowStartKey, now, 'PX', windowDuration)
-          await redis.getClient().set(requestCountKey, 0, 'PX', windowDuration)
-          await redis.getClient().set(tokenCountKey, 0, 'PX', windowDuration)
-          await redis.getClient().set(costCountKey, 0, 'PX', windowDuration) // 新增：重置费用
-          windowStart = now
-        }
-      }
-
-      // 获取当前计数
-      const currentRequests = parseInt((await redis.getClient().get(requestCountKey)) || '0')
-      const currentTokens = parseInt((await redis.getClient().get(tokenCountKey)) || '0')
-      const currentCost = parseFloat((await redis.getClient().get(costCountKey)) || '0') // 新增：当前费用
-
-      // 检查请求次数限制
-      if (rateLimitRequests > 0 && currentRequests >= rateLimitRequests) {
-        const resetTime = new Date(windowStart + windowDuration)
-        const remainingMinutes = Math.ceil((resetTime - now) / 60000)
-
-        logger.security(
-          `🚦 Rate limit exceeded (requests) for key: ${validation.keyData.id} (${validation.keyData.name}), requests: ${currentRequests}/${rateLimitRequests}`
-        )
-
-        return res.status(429).json({
-          error: 'Rate limit exceeded',
-          message: `已达到请求次数限制 (${rateLimitRequests} 次)，将在 ${remainingMinutes} 分钟后重置`,
-          currentRequests,
-          requestLimit: rateLimitRequests,
-          resetAt: resetTime.toISOString(),
-          remainingMinutes
-        })
-      }
-
-      // 兼容性检查：优先使用Token限制（历史数据），否则使用费用限制
       const tokenLimit = parseInt(validation.keyData.tokenLimit)
-      if (tokenLimit > 0) {
-        // 使用Token限制（向后兼容）
-        if (currentTokens >= tokenLimit) {
-          const resetTime = new Date(windowStart + windowDuration)
-          const remainingMinutes = Math.ceil((resetTime - now) / 60000)
+      const client = redis.getClient()
 
-          logger.security(
-            `🚦 Rate limit exceeded (tokens) for key: ${validation.keyData.id} (${validation.keyData.name}), tokens: ${currentTokens}/${tokenLimit}`
-          )
-
-          return res.status(429).json({
-            error: 'Rate limit exceeded',
-            message: `已达到 Token 使用限制 (${tokenLimit} tokens)，将在 ${remainingMinutes} 分钟后重置`,
-            currentTokens,
-            tokenLimit,
-            resetAt: resetTime.toISOString(),
-            remainingMinutes
-          })
-        }
-      } else if (rateLimitCost > 0) {
-        // 使用费用限制（新功能）
-        if (currentCost >= rateLimitCost) {
-          const resetTime = new Date(windowStart + windowDuration)
-          const remainingMinutes = Math.ceil((resetTime - now) / 60000)
-
-          logger.security(
-            `💰 Rate limit exceeded (cost) for key: ${validation.keyData.id} (${
-              validation.keyData.name
-            }), cost: $${currentCost.toFixed(2)}/$${rateLimitCost}`
-          )
-
-          return res.status(429).json({
-            error: 'Rate limit exceeded',
-            message: `已达到费用限制 ($${rateLimitCost})，将在 ${remainingMinutes} 分钟后重置`,
-            currentCost,
-            costLimit: rateLimitCost,
-            resetAt: resetTime.toISOString(),
-            remainingMinutes
-          })
-        }
+      // 🚀 单次 pipeline 批量读取窗口开始时间与三个计数器（原为 4 次串行 GET，重置时更高达 9 次串行往返）
+      let rawWindowStart
+      let rawRequests
+      let rawTokens
+      let rawCost
+      if (typeof client.pipeline === 'function') {
+        const readResults = await client
+          .pipeline()
+          .get(windowStartKey)
+          .get(requestCountKey)
+          .get(tokenCountKey)
+          .get(costCountKey)
+          .exec()
+        rawWindowStart = readResults?.[0]?.[1]
+        rawRequests = readResults?.[1]?.[1]
+        rawTokens = readResults?.[2]?.[1]
+        rawCost = readResults?.[3]?.[1]
+      } else {
+        ;[rawWindowStart, rawRequests, rawTokens, rawCost] = await Promise.all([
+          client.get(windowStartKey),
+          client.get(requestCountKey),
+          client.get(tokenCountKey),
+          client.get(costCountKey)
+        ])
       }
 
-      // 增加请求计数
-      await redis.getClient().incr(requestCountKey)
+      let windowStart = rawWindowStart ? parseInt(rawWindowStart) : 0
+      const needResetWindow =
+        !rawWindowStart || Number.isNaN(windowStart) || now - windowStart >= windowDuration
+
+      let currentRequests = 0
+      let currentTokens = 0
+      let currentCost = 0
+
+      if (needResetWindow) {
+        // 新窗口（或已过期窗口）：所有启用限制均 > 0，因此当前请求必然放行。
+        // 单次 pipeline 重置窗口并将 requestCountKey 直接置为 1，省去重置后的 3 次 GET + 1 次 INCR
+        windowStart = now
+        if (typeof client.pipeline === 'function') {
+          await client
+            .pipeline()
+            .set(windowStartKey, now, 'PX', windowDuration)
+            .set(requestCountKey, 1, 'PX', windowDuration)
+            .set(tokenCountKey, 0, 'PX', windowDuration)
+            .set(costCountKey, 0, 'PX', windowDuration)
+            .exec()
+        } else {
+          await Promise.all([
+            client.set(windowStartKey, now, 'PX', windowDuration),
+            client.set(requestCountKey, 1, 'PX', windowDuration),
+            client.set(tokenCountKey, 0, 'PX', windowDuration),
+            client.set(costCountKey, 0, 'PX', windowDuration)
+          ])
+        }
+      } else {
+        currentRequests = parseInt(rawRequests || '0')
+        currentTokens = parseInt(rawTokens || '0')
+        currentCost = parseFloat(rawCost || '0')
+
+        // 检查请求次数限制
+        if (rateLimitRequests > 0 && currentRequests >= rateLimitRequests) {
+          const resetTime = new Date(windowStart + windowDuration)
+          const remainingMinutes = Math.ceil((resetTime - now) / 60000)
+
+          logger.security(
+            `🚦 Rate limit exceeded (requests) for key: ${validation.keyData.id} (${validation.keyData.name}), requests: ${currentRequests}/${rateLimitRequests}`
+          )
+
+          return res.status(429).json({
+            error: 'Rate limit exceeded',
+            message: `已达到请求次数限制 (${rateLimitRequests} 次)，将在 ${remainingMinutes} 分钟后重置`,
+            currentRequests,
+            requestLimit: rateLimitRequests,
+            resetAt: resetTime.toISOString(),
+            remainingMinutes
+          })
+        }
+
+        // 兼容性检查：优先使用Token限制（历史数据），否则使用费用限制
+        if (tokenLimit > 0) {
+          if (currentTokens >= tokenLimit) {
+            const resetTime = new Date(windowStart + windowDuration)
+            const remainingMinutes = Math.ceil((resetTime - now) / 60000)
+
+            logger.security(
+              `🚦 Rate limit exceeded (tokens) for key: ${validation.keyData.id} (${validation.keyData.name}), tokens: ${currentTokens}/${tokenLimit}`
+            )
+
+            return res.status(429).json({
+              error: 'Rate limit exceeded',
+              message: `已达到 Token 使用限制 (${tokenLimit} tokens)，将在 ${remainingMinutes} 分钟后重置`,
+              currentTokens,
+              tokenLimit,
+              resetAt: resetTime.toISOString(),
+              remainingMinutes
+            })
+          }
+        } else if (rateLimitCost > 0) {
+          if (currentCost >= rateLimitCost) {
+            const resetTime = new Date(windowStart + windowDuration)
+            const remainingMinutes = Math.ceil((resetTime - now) / 60000)
+
+            logger.security(
+              `💰 Rate limit exceeded (cost) for key: ${validation.keyData.id} (${
+                validation.keyData.name
+              }), cost: $${currentCost.toFixed(2)}/$${rateLimitCost}`
+            )
+
+            return res.status(429).json({
+              error: 'Rate limit exceeded',
+              message: `已达到费用限制 ($${rateLimitCost})，将在 ${remainingMinutes} 分钟后重置`,
+              currentCost,
+              costLimit: rateLimitCost,
+              resetAt: resetTime.toISOString(),
+              remainingMinutes
+            })
+          }
+        }
+
+        // 增加请求计数
+        await client.incr(requestCountKey)
+      }
 
       // 存储限流信息到请求对象
       req.rateLimitInfo = {
@@ -1775,21 +1805,24 @@ const requestLogger = (req, res, next) => {
   const clientIP = req.ip || req.connection?.remoteAddress || req.socket?.remoteAddress || 'unknown'
   const userAgent = req.get('User-Agent') || 'unknown'
   const referer = req.get('Referer') || 'none'
+  const logBodies = process.env.LOG_REQUEST_BODY === 'true'
 
-  // 请求开始 → debug 级别（减少正常请求的日志量）
+  // 请求开始 → debug 级别（默认不附带大体积 req.body，避免 safeStringify 深度克隆整个上下文）
   const isDebugRoute = req.originalUrl.includes('event_logging')
-  if (req.originalUrl !== '/health') {
+  if (req.originalUrl !== '/health' && logger.isLevelEnabled?.('debug')) {
     logger.debug(`▶ [${requestId}] ${req.method} ${req.originalUrl}`, {
       ip: clientIP,
-      body: req.body && Object.keys(req.body).length > 0 ? req.body : undefined
+      body: logBodies && req.body && Object.keys(req.body).length > 0 ? req.body : undefined
     })
   }
 
-  // 拦截 res.json() 捕获响应体
-  const originalJson = res.json.bind(res)
-  res.json = (body) => {
-    res._responseBody = body
-    return originalJson(body)
+  // 仅在显式开启 LOG_REQUEST_BODY=true 时拦截 res.json() 捕获响应体
+  if (logBodies) {
+    const originalJson = res.json.bind(res)
+    res.json = (body) => {
+      res._responseBody = body
+      return originalJson(body)
+    }
   }
 
   res.on('finish', () => {
@@ -1807,11 +1840,10 @@ const requestLogger = (req, res, next) => {
     // 主消息行
     const msg = `${emoji} ${status} ${req.method} ${req.originalUrl}  ${duration}ms ${contentLength}B`
 
-    // 构建树形 metadata
+    // 构建树形 metadata（请求明细由 requestDetailService 按需采集，访问日志默认不序列化数 MB 请求体）
     const meta = { requestId }
 
-    // 请求体（非 GET 且有内容时显示）
-    if (req.method !== 'GET' && req.body && Object.keys(req.body).length > 0) {
+    if (logBodies && req.method !== 'GET' && req.body && Object.keys(req.body).length > 0) {
       meta.req = req.body
     }
 
@@ -1821,8 +1853,7 @@ const requestLogger = (req, res, next) => {
       meta.query = req.originalUrl.substring(queryIdx + 1)
     }
 
-    // 响应体
-    if (res._responseBody) {
+    if (logBodies && res._responseBody) {
       meta.res = res._responseBody
     }
 

@@ -12,6 +12,7 @@ const redis = require('./models/redis')
 const pricingService = require('./services/pricingService')
 const cacheMonitor = require('./utils/cacheMonitor')
 const { getSafeMessage } = require('./utils/errorSanitizer')
+const { isWhitespaceOnlyBuffer } = require('./utils/hotPathCache')
 
 // Import routes
 const apiRoutes = require('./routes/api')
@@ -159,17 +160,24 @@ class Application {
       })
 
       // 超早期拦截 /admin-next/ 请求 - 在所有中间件之前
+      // 热路径优化：先做廉价的 method 判断，再读 req.path；index.html 是否存在只在命中时检查，
+      // 不再为每次命中打印 warn 级日志
+      const earlyAdminIndexPath = path.join(
+        __dirname,
+        '..',
+        'web',
+        'admin-spa',
+        'dist',
+        'index.html'
+      )
       this.app.use((req, res, next) => {
-        if (req.path === '/admin-next/' && req.method === 'GET') {
-          logger.warn('🚨 INTERCEPTING /admin-next/ request at the very beginning!')
-          const adminSpaPath = path.join(__dirname, '..', 'web', 'admin-spa', 'dist')
-          const indexPath = path.join(adminSpaPath, 'index.html')
-
-          if (fs.existsSync(indexPath)) {
+        if (req.method === 'GET' && req.path === '/admin-next/') {
+          logger.debug('🎯 Serving /admin-next/ via early interceptor')
+          if (fs.existsSync(earlyAdminIndexPath)) {
             res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate')
-            return res.sendFile(indexPath)
+            return res.sendFile(earlyAdminIndexPath)
           } else {
-            logger.error('❌ index.html not found at:', indexPath)
+            logger.error('❌ index.html not found at:', earlyAdminIndexPath)
             return res.status(404).send('index.html not found')
           }
         }
@@ -235,8 +243,9 @@ class Application {
         express.json({
           limit: '100mb',
           verify: (req, res, buf, encoding) => {
-            // 验证JSON格式
-            if (buf && buf.length && !buf.toString(encoding || 'utf8').trim()) {
+            // 验证JSON格式：拒绝只有空白的请求体
+            // 热路径优化：按字节扫描，不再把整个（可能数 MB 的）Buffer 转成字符串再 trim
+            if (buf && buf.length && isWhitespaceOnlyBuffer(buf, encoding || 'utf8')) {
               throw new Error('Invalid JSON: empty body')
             }
           }
@@ -250,15 +259,17 @@ class Application {
         this.app.set('trust proxy', 1)
       }
 
-      // 调试中间件 - 拦截所有 /admin-next 请求
-      this.app.use((req, res, next) => {
-        if (req.path.startsWith('/admin-next')) {
-          logger.info(
-            `🔍 DEBUG: Incoming request - method: ${req.method}, path: ${req.path}, originalUrl: ${req.originalUrl}`
-          )
-        }
-        next()
-      })
+      // 调试中间件 - 拦截所有 /admin-next 请求（仅在 debug 日志级别启用时注册，避免每个请求的额外开销）
+      if (logger.isLevelEnabled?.('debug')) {
+        this.app.use((req, res, next) => {
+          if (req.path.startsWith('/admin-next')) {
+            logger.debug(
+              `🔍 DEBUG: Incoming request - method: ${req.method}, path: ${req.path}, originalUrl: ${req.originalUrl}`
+            )
+          }
+          next()
+        })
+      }
 
       // 🎨 新版管理界面静态文件服务（必须在其他路由之前）
       const adminSpaPath = path.join(__dirname, '..', 'web', 'admin-spa', 'dist')

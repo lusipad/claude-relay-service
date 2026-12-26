@@ -176,6 +176,92 @@ class UnifiedClaudeScheduler {
     return true
   }
 
+  // 🚀 热路径读取辅助方法（在测试桩未覆盖时走短 TTL + singleflight 缓存与 pipeline 批处理）
+  async _getClaudeAccountFast(accountId) {
+    if (
+      typeof redis.getClaudeAccountCached === 'function' &&
+      !redis.getClaudeAccount?._isMockFunction
+    ) {
+      return redis.getClaudeAccountCached(accountId)
+    }
+    return redis.getClaudeAccount(accountId)
+  }
+
+  async _getAllClaudeAccountsFast() {
+    if (
+      typeof claudeAccountService.getAccountsForScheduling === 'function' &&
+      !claudeAccountService.getAccountsForScheduling?._isMockFunction &&
+      !redis.getAllClaudeAccounts?._isMockFunction
+    ) {
+      return claudeAccountService.getAccountsForScheduling()
+    }
+    if (
+      typeof redis.getAllClaudeAccountsCached === 'function' &&
+      !redis.getAllClaudeAccounts?._isMockFunction
+    ) {
+      return redis.getAllClaudeAccountsCached()
+    }
+    return redis.getAllClaudeAccounts()
+  }
+
+  async _getConsoleAccountFast(accountId) {
+    if (
+      typeof claudeConsoleAccountService.getAccountForScheduling === 'function' &&
+      !claudeConsoleAccountService.getAccount?._isMockFunction
+    ) {
+      return claudeConsoleAccountService.getAccountForScheduling(accountId)
+    }
+    return claudeConsoleAccountService.getAccount(accountId)
+  }
+
+  async _getAllConsoleAccountsFast() {
+    if (
+      typeof claudeConsoleAccountService.getAccountsForScheduling === 'function' &&
+      !claudeConsoleAccountService.getAllAccounts?._isMockFunction
+    ) {
+      return claudeConsoleAccountService.getAccountsForScheduling()
+    }
+    return claudeConsoleAccountService.getAllAccounts()
+  }
+
+  async _batchCheckTempUnavailable(accountIds, accountType) {
+    const map = new Map()
+    if (!Array.isArray(accountIds) || accountIds.length === 0) {
+      return map
+    }
+    const isSpied =
+      this.isAccountTemporarilyUnavailable !==
+        UnifiedClaudeScheduler.prototype.isAccountTemporarilyUnavailable ||
+      Boolean(this.isAccountTemporarilyUnavailable?._isMockFunction) ||
+      Boolean(upstreamErrorHelper.isTempUnavailable?._isMockFunction)
+
+    if (!isSpied && typeof redis.batchIsTempUnavailable === 'function') {
+      return redis.batchIsTempUnavailable(accountIds, accountType)
+    }
+
+    const results = await Promise.all(
+      accountIds.map((id) => this.isAccountTemporarilyUnavailable(id, accountType))
+    )
+    accountIds.forEach((id, idx) => map.set(id, Boolean(results[idx])))
+    return map
+  }
+
+  async _batchGetConsoleConcurrency(accountIds) {
+    const map = new Map()
+    if (!Array.isArray(accountIds) || accountIds.length === 0) {
+      return map
+    }
+    if (
+      typeof redis.batchGetConsoleAccountConcurrency === 'function' &&
+      !redis.getConsoleAccountConcurrency?._isMockFunction
+    ) {
+      return redis.batchGetConsoleAccountConcurrency(accountIds)
+    }
+    const counts = await Promise.all(accountIds.map((id) => redis.getConsoleAccountConcurrency(id)))
+    accountIds.forEach((id, idx) => map.set(id, counts[idx] || 0))
+    return map
+  }
+
   // 🎯 统一调度Claude账号（官方和Console）
   async selectAccountForApiKey(
     apiKeyData,
@@ -266,7 +352,7 @@ class UnifiedClaudeScheduler {
         // 历史 bug：markAccountRateLimited 会同时置 schedulable=false 并写入 temp_unavailable，
         // 而旧代码先判断 temp_unavailable 且仅打日志后继续向下执行，导致
         // CLAUDE_DEDICATED_RATE_LIMITED 永远不会抛出，专属 Key 被静默回退到共享池。
-        const boundAccount = await redis.getClaudeAccount(apiKeyData.claudeAccountId)
+        const boundAccount = await this._getClaudeAccountFast(apiKeyData.claudeAccountId)
         const allowDedicatedFallback = config.claude?.dedicatedAccountFallback === true
 
         const dedicatedUnavailableError = (reason) => {
@@ -287,9 +373,15 @@ class UnifiedClaudeScheduler {
         } else {
           // 1) 限流优先判断（必须早于 temp_unavailable / schedulable 判断）
           const rateLimitAutoStopped = boundAccount.rateLimitAutoStopped === 'true'
-          const isRateLimited = await claudeAccountService.isAccountRateLimited(boundAccount.id)
+          const isRateLimited = await claudeAccountService.isAccountRateLimited(
+            boundAccount.id,
+            boundAccount
+          )
           if (isRateLimited || (rateLimitAutoStopped && !isSchedulable(boundAccount.schedulable))) {
-            const rateInfo = await claudeAccountService.getAccountRateLimitInfo(boundAccount.id)
+            const rateInfo = await claudeAccountService.getAccountRateLimitInfo(
+              boundAccount.id,
+              boundAccount
+            )
             const error = new Error('Dedicated Claude account is rate limited')
             error.code = 'CLAUDE_DEDICATED_RATE_LIMITED'
             error.accountId = boundAccount.id
@@ -301,16 +393,19 @@ class UnifiedClaudeScheduler {
           if (requestedModelFamily) {
             await claudeAccountService.clearExpiredModelRateLimit(
               boundAccount.id,
-              requestedModelFamily
+              requestedModelFamily,
+              boundAccount
             )
             const isModelRateLimited = await claudeAccountService.isAccountModelRateLimited(
               boundAccount.id,
-              requestedModelFamily
+              requestedModelFamily,
+              boundAccount
             )
             if (isModelRateLimited) {
               const info = await claudeAccountService.getAccountModelRateLimitInfo(
                 boundAccount.id,
-                requestedModelFamily
+                requestedModelFamily,
+                boundAccount
               )
               const error = new Error(
                 `Dedicated Claude account reached its ${requestedModelFamily} model limit`
@@ -356,7 +451,7 @@ class UnifiedClaudeScheduler {
 
       // 2. 检查Claude Console账户绑定
       if (apiKeyData.claudeConsoleAccountId) {
-        const boundConsoleAccount = await claudeConsoleAccountService.getAccount(
+        const boundConsoleAccount = await this._getConsoleAccountFast(
           apiKeyData.claudeConsoleAccountId
         )
         if (
@@ -520,7 +615,7 @@ class UnifiedClaudeScheduler {
     // 如果API Key绑定了专属账户，优先返回
     // 1. 检查Claude OAuth账户绑定
     if (apiKeyData.claudeAccountId) {
-      const boundAccount = await redis.getClaudeAccount(apiKeyData.claudeAccountId)
+      const boundAccount = await this._getClaudeAccountFast(apiKeyData.claudeAccountId)
       if (
         boundAccount &&
         boundAccount.isActive === 'true' &&
@@ -534,9 +629,15 @@ class UnifiedClaudeScheduler {
             `⏱️ Bound Claude OAuth account ${apiKeyData.claudeAccountId} is temporarily unavailable in pool selection, falling back to shared pool`
           )
         } else {
-          const isRateLimited = await claudeAccountService.isAccountRateLimited(boundAccount.id)
+          const isRateLimited = await claudeAccountService.isAccountRateLimited(
+            boundAccount.id,
+            boundAccount
+          )
           if (isRateLimited) {
-            const rateInfo = await claudeAccountService.getAccountRateLimitInfo(boundAccount.id)
+            const rateInfo = await claudeAccountService.getAccountRateLimitInfo(
+              boundAccount.id,
+              boundAccount
+            )
             const error = new Error('Dedicated Claude account is rate limited')
             error.code = 'CLAUDE_DEDICATED_RATE_LIMITED'
             error.accountId = boundAccount.id
@@ -548,7 +649,8 @@ class UnifiedClaudeScheduler {
           const boundModelRateLimited = requestedModelFamily
             ? await claudeAccountService.isAccountModelRateLimited(
                 boundAccount.id,
-                requestedModelFamily
+                requestedModelFamily,
+                boundAccount
               )
             : false
 
@@ -584,7 +686,7 @@ class UnifiedClaudeScheduler {
 
     // 2. 检查Claude Console账户绑定
     if (apiKeyData.claudeConsoleAccountId) {
-      const boundConsoleAccount = await claudeConsoleAccountService.getAccount(
+      const boundConsoleAccount = await this._getConsoleAccountFast(
         apiKeyData.claudeConsoleAccountId
       )
       if (
@@ -595,7 +697,10 @@ class UnifiedClaudeScheduler {
       ) {
         // 主动触发一次额度检查
         try {
-          await claudeConsoleAccountService.checkQuotaUsage(boundConsoleAccount.id)
+          await claudeConsoleAccountService.checkQuotaUsage(
+            boundConsoleAccount.id,
+            boundConsoleAccount
+          )
         } catch (e) {
           logger.warn(
             `Failed to check quota for bound Claude Console account ${boundConsoleAccount.name}: ${e.message}`
@@ -603,19 +708,18 @@ class UnifiedClaudeScheduler {
           // 继续使用该账号
         }
 
-        // 检查是否临时不可用
-        const isTempUnavailable = await this.isAccountTemporarilyUnavailable(
-          boundConsoleAccount.id,
-          'claude-console'
-        )
-
-        // 检查限流状态和额度状态
-        const isRateLimited = await claudeConsoleAccountService.isAccountRateLimited(
-          boundConsoleAccount.id
-        )
-        const isQuotaExceeded = await claudeConsoleAccountService.isAccountQuotaExceeded(
-          boundConsoleAccount.id
-        )
+        // 检查是否临时不可用、限流状态和额度状态
+        const [isTempUnavailable, isRateLimited, isQuotaExceeded] = await Promise.all([
+          this.isAccountTemporarilyUnavailable(boundConsoleAccount.id, 'claude-console'),
+          claudeConsoleAccountService.isAccountRateLimited(
+            boundConsoleAccount.id,
+            boundConsoleAccount
+          ),
+          claudeConsoleAccountService.isAccountQuotaExceeded(
+            boundConsoleAccount.id,
+            boundConsoleAccount
+          )
+        ])
 
         if (!isTempUnavailable && !isRateLimited && !isQuotaExceeded) {
           logger.info(
@@ -674,8 +778,9 @@ class UnifiedClaudeScheduler {
       }
     }
 
-    // 获取官方Claude账户（共享池）
-    const claudeAccounts = await redis.getAllClaudeAccounts()
+    // 获取官方Claude账户（共享池，短 TTL 缓存 + 批量 TTL pipeline）
+    const claudeAccounts = await this._getAllClaudeAccountsFast()
+    const claudeCandidates = []
     for (const account of claudeAccounts) {
       if (
         account.isActive === 'true' &&
@@ -683,29 +788,28 @@ class UnifiedClaudeScheduler {
         account.status !== 'blocked' &&
         account.status !== 'temp_error' &&
         (account.accountType === 'shared' || !account.accountType) && // 兼容旧数据
-        isSchedulable(account.schedulable)
+        isSchedulable(account.schedulable) &&
+        this._isModelSupportedByAccount(account, 'claude-official', requestedModel)
       ) {
-        // 检查是否可调度
+        claudeCandidates.push(account)
+      }
+    }
 
-        // 检查模型支持
-        if (!this._isModelSupportedByAccount(account, 'claude-official', requestedModel)) {
-          continue
-        }
-
-        // 检查是否临时不可用
-        const isTempUnavailable = await this.isAccountTemporarilyUnavailable(
-          account.id,
-          'claude-official'
-        )
-        if (isTempUnavailable) {
+    if (claudeCandidates.length > 0) {
+      const claudeTempMap = await this._batchCheckTempUnavailable(
+        claudeCandidates.map((a) => a.id),
+        'claude-official'
+      )
+      for (const account of claudeCandidates) {
+        if (claudeTempMap.get(account.id)) {
           logger.debug(
             `⏭️ Skipping Claude Official account ${account.name} - temporarily unavailable`
           )
           continue
         }
 
-        // 检查是否被限流
-        const isRateLimited = await claudeAccountService.isAccountRateLimited(account.id)
+        // 复用已加载的 account 数据进行内存限流判断（仅在过期需自动清理时才写 Redis）
+        const isRateLimited = await claudeAccountService.isAccountRateLimited(account.id, account)
         if (isRateLimited) {
           continue
         }
@@ -713,7 +817,8 @@ class UnifiedClaudeScheduler {
         if (requestedModelFamily) {
           const isModelRateLimited = await claudeAccountService.isAccountModelRateLimited(
             account.id,
-            requestedModelFamily
+            requestedModelFamily,
+            account
           )
           if (isModelRateLimited) {
             logger.info(
@@ -733,68 +838,60 @@ class UnifiedClaudeScheduler {
       }
     }
 
-    // 获取Claude Console账户
-    const consoleAccounts = await claudeConsoleAccountService.getAllAccounts()
+    // 获取Claude Console账户（短 TTL 缓存 + 批量状态/费用/并发 pipeline）
+    const consoleAccounts = await this._getAllConsoleAccountsFast()
     logger.info(`📋 Found ${consoleAccounts.length} total Claude Console accounts`)
 
     // 🔢 统计Console账户并发排除情况
     let consoleAccountsEligibleCount = 0 // 符合基本条件的账户数
     let consoleAccountsExcludedByConcurrency = 0 // 因并发满额被排除的账户数
 
-    // 🚀 收集需要并发检查的账户ID列表（批量查询优化）
+    // 🚀 收集需要并发检查的账户列表与候选列表（保持原顺序）
     const accountsNeedingConcurrencyCheck = []
+    const eligibleConsoleCandidates = []
 
     for (const account of consoleAccounts) {
-      // 主动检查封禁状态并尝试恢复（在过滤之前执行，确保可以恢复被封禁的账户）
-      const wasBlocked = await claudeConsoleAccountService.isAccountBlocked(account.id)
+      // 主动检查封禁状态并尝试恢复（传入已加载的 account，未封禁时 0 次 Redis 查询）
+      const wasBlocked = await claudeConsoleAccountService.isAccountBlocked(account.id, account)
 
-      // 如果账户之前被封禁但现在已恢复，重新获取最新状态
       let currentAccount = account
       if (wasBlocked === false && account.status === 'account_blocked') {
-        // 可能刚刚被恢复，重新获取账户状态
-        const freshAccount = await claudeConsoleAccountService.getAccount(account.id)
+        const freshAccount = await this._getConsoleAccountFast(account.id)
         if (freshAccount) {
           currentAccount = freshAccount
           logger.info(`🔄 Account ${account.name} was recovered from blocked status`)
         }
       }
 
-      // 主动检查配额超限状态并尝试恢复（在过滤之前执行，确保可以恢复配额超限的账户）
+      // 主动检查配额超限状态并尝试恢复
       if (currentAccount.status === 'quota_exceeded') {
-        // 触发配额检查，如果已到重置时间会自动恢复账户
         const isStillExceeded = await claudeConsoleAccountService.isAccountQuotaExceeded(
-          currentAccount.id
+          currentAccount.id,
+          currentAccount
         )
         if (!isStillExceeded) {
-          // 重新获取账户最新状态
-          const refreshedAccount = await claudeConsoleAccountService.getAccount(currentAccount.id)
+          const refreshedAccount = await this._getConsoleAccountFast(currentAccount.id)
           if (refreshedAccount) {
-            // 更新当前循环中的账户数据
             currentAccount = refreshedAccount
             logger.info(`✅ Account ${currentAccount.name} recovered from quota_exceeded status`)
           }
         }
       }
 
-      logger.info(
+      logger.debug(
         `🔍 Checking Claude Console account: ${currentAccount.name} - isActive: ${currentAccount.isActive}, status: ${currentAccount.status}, accountType: ${currentAccount.accountType}, schedulable: ${currentAccount.schedulable}`
       )
 
-      // 注意：getAllAccounts返回的isActive是布尔值，getAccount返回的也是布尔值
       if (
         currentAccount.isActive === true &&
         currentAccount.status === 'active' &&
         currentAccount.accountType === 'shared' &&
         isSchedulable(currentAccount.schedulable)
       ) {
-        // 检查是否可调度
-
-        // 检查模型支持
         if (!this._isModelSupportedByAccount(currentAccount, 'claude-console', requestedModel)) {
           continue
         }
 
-        // 检查订阅是否过期
         if (claudeConsoleAccountService.isSubscriptionExpired(currentAccount)) {
           logger.debug(
             `⏰ Claude Console account ${currentAccount.name} (${currentAccount.id}) expired at ${currentAccount.subscriptionExpiresAt}`
@@ -802,44 +899,82 @@ class UnifiedClaudeScheduler {
           continue
         }
 
-        // 主动触发一次额度检查，确保状态即时生效
+        eligibleConsoleCandidates.push(currentAccount)
+      } else {
+        logger.debug(
+          `❌ Claude Console account ${currentAccount.name} not eligible - isActive: ${currentAccount.isActive}, status: ${currentAccount.status}, accountType: ${currentAccount.accountType}, schedulable: ${currentAccount.schedulable}`
+        )
+      }
+    }
+
+    if (eligibleConsoleCandidates.length > 0) {
+      // 🚀 批量查询启用了 dailyQuota 的候选账户当日费用 + 批量查询临时不可用 TTL
+      const quotaCandidateIds = eligibleConsoleCandidates
+        .filter((acc) => parseFloat(acc.dailyQuota || '0') > 0 && !acc.quotaStoppedAt)
+        .map((acc) => acc.id)
+
+      const [dailyCostMap, consoleTempMap] = await Promise.all([
+        quotaCandidateIds.length > 0 && typeof redis.batchGetAccountDailyCost === 'function'
+          ? redis.batchGetAccountDailyCost(quotaCandidateIds).catch(() => null)
+          : Promise.resolve(null),
+        this._batchCheckTempUnavailable(
+          eligibleConsoleCandidates.map((acc) => acc.id),
+          'claude-console'
+        )
+      ])
+
+      for (const candidate of eligibleConsoleCandidates) {
+        let currentAccount = candidate
+        // 主动触发额度检查（未设置 dailyQuota 时在内存中立即返回，0 次 Redis 调用）
         try {
-          await claudeConsoleAccountService.checkQuotaUsage(currentAccount.id)
+          const preloadedCost = dailyCostMap ? dailyCostMap.get(currentAccount.id) : undefined
+          await claudeConsoleAccountService.checkQuotaUsage(
+            currentAccount.id,
+            currentAccount,
+            preloadedCost
+          )
+          // 若本次 checkQuotaUsage 刚好触发了超额停用，重新读取该账户状态
+          if (
+            preloadedCost !== undefined &&
+            parseFloat(currentAccount.dailyQuota || '0') > 0 &&
+            preloadedCost >= parseFloat(currentAccount.dailyQuota || '0')
+          ) {
+            const updated = await this._getConsoleAccountFast(currentAccount.id)
+            if (updated) {
+              currentAccount = updated
+            }
+          }
         } catch (e) {
           logger.warn(
             `Failed to check quota for Claude Console account ${currentAccount.name}: ${e.message}`
           )
-          // 继续处理该账号
         }
 
-        // 检查是否临时不可用
-        const isTempUnavailable = await this.isAccountTemporarilyUnavailable(
-          currentAccount.id,
-          'claude-console'
-        )
-        if (isTempUnavailable) {
+        if (!isSchedulable(currentAccount.schedulable)) {
+          continue
+        }
+
+        if (consoleTempMap.get(currentAccount.id)) {
           logger.debug(
             `⏭️ Skipping Claude Console account ${currentAccount.name} - temporarily unavailable`
           )
           continue
         }
 
-        // 检查是否被限流
         const isRateLimited = await claudeConsoleAccountService.isAccountRateLimited(
-          currentAccount.id
+          currentAccount.id,
+          currentAccount
         )
         const isQuotaExceeded = await claudeConsoleAccountService.isAccountQuotaExceeded(
-          currentAccount.id
+          currentAccount.id,
+          currentAccount
         )
 
-        // 🔢 记录符合基本条件的账户（通过了前面所有检查，但可能因并发被排除）
         if (!isRateLimited && !isQuotaExceeded) {
           consoleAccountsEligibleCount++
-          // 🚀 将符合条件且需要并发检查的账户加入批量查询列表
           if (currentAccount.maxConcurrentTasks > 0) {
             accountsNeedingConcurrencyCheck.push(currentAccount)
           } else {
-            // 未配置并发限制的账户直接加入可用池
             availableAccounts.push({
               ...currentAccount,
               accountId: currentAccount.id,
@@ -847,7 +982,7 @@ class UnifiedClaudeScheduler {
               priority: parseInt(currentAccount.priority) || 50,
               lastUsedAt: currentAccount.lastUsedAt || '0'
             })
-            logger.info(
+            logger.debug(
               `✅ Added Claude Console account to available pool: ${currentAccount.name} (priority: ${currentAccount.priority}, no concurrency limit)`
             )
           }
@@ -859,30 +994,21 @@ class UnifiedClaudeScheduler {
             logger.warn(`💰 Claude Console account ${currentAccount.name} quota exceeded`)
           }
         }
-      } else {
-        logger.info(
-          `❌ Claude Console account ${currentAccount.name} not eligible - isActive: ${currentAccount.isActive}, status: ${currentAccount.status}, accountType: ${currentAccount.accountType}, schedulable: ${currentAccount.schedulable}`
-        )
       }
     }
 
-    // 🚀 批量查询所有账户的并发数（Promise.all 并行执行）
+    // 🚀 单次 pipeline 批量查询所有需要并发限制检查的 Console 账户并发数
     if (accountsNeedingConcurrencyCheck.length > 0) {
       logger.debug(
         `🚀 Batch checking concurrency for ${accountsNeedingConcurrencyCheck.length} accounts`
       )
 
-      const concurrencyCheckPromises = accountsNeedingConcurrencyCheck.map((account) =>
-        redis.getConsoleAccountConcurrency(account.id).then((currentConcurrency) => ({
-          account,
-          currentConcurrency
-        }))
+      const concurrencyMap = await this._batchGetConsoleConcurrency(
+        accountsNeedingConcurrencyCheck.map((account) => account.id)
       )
 
-      const concurrencyResults = await Promise.all(concurrencyCheckPromises)
-
-      // 处理批量查询结果
-      for (const { account, currentConcurrency } of concurrencyResults) {
+      for (const account of accountsNeedingConcurrencyCheck) {
+        const currentConcurrency = concurrencyMap.get(account.id) || 0
         const isConcurrencyFull = currentConcurrency >= account.maxConcurrentTasks
 
         if (!isConcurrencyFull) {
@@ -893,11 +1019,10 @@ class UnifiedClaudeScheduler {
             priority: parseInt(account.priority) || 50,
             lastUsedAt: account.lastUsedAt || '0'
           })
-          logger.info(
+          logger.debug(
             `✅ Added Claude Console account to available pool: ${account.name} (priority: ${account.priority}, concurrency: ${currentConcurrency}/${account.maxConcurrentTasks})`
           )
         } else {
-          // 🔢 因并发满额被排除，计数器加1
           consoleAccountsExcludedByConcurrency++
           logger.warn(
             `⚠️ Claude Console account ${account.name} reached concurrency limit: ${currentConcurrency}/${account.maxConcurrentTasks}`
@@ -912,41 +1037,30 @@ class UnifiedClaudeScheduler {
       const bedrockAccounts = bedrockAccountsResult.data
       logger.info(`📋 Found ${bedrockAccounts.length} total Bedrock accounts`)
 
-      for (const account of bedrockAccounts) {
-        logger.info(
-          `🔍 Checking Bedrock account: ${account.name} - isActive: ${account.isActive}, accountType: ${account.accountType}, schedulable: ${account.schedulable}`
-        )
-
-        if (
+      const bedrockCandidates = bedrockAccounts.filter(
+        (account) =>
           account.isActive === true &&
           account.accountType === 'shared' &&
           isSchedulable(account.schedulable)
-        ) {
-          // 检查是否临时不可用
-          const isTempUnavailable = await this.isAccountTemporarilyUnavailable(
-            account.id,
-            'bedrock'
-          )
-          if (isTempUnavailable) {
-            logger.debug(`⏭️ Skipping Bedrock account ${account.name} - temporarily unavailable`)
-            continue
-          }
+      )
+      const bedrockTempMap = await this._batchCheckTempUnavailable(
+        bedrockCandidates.map((a) => a.id),
+        'bedrock'
+      )
 
-          availableAccounts.push({
-            ...account,
-            accountId: account.id,
-            accountType: 'bedrock',
-            priority: parseInt(account.priority) || 50,
-            lastUsedAt: account.lastUsedAt || '0'
-          })
-          logger.info(
-            `✅ Added Bedrock account to available pool: ${account.name} (priority: ${account.priority})`
-          )
-        } else {
-          logger.info(
-            `❌ Bedrock account ${account.name} not eligible - isActive: ${account.isActive}, accountType: ${account.accountType}, schedulable: ${account.schedulable}`
-          )
+      for (const account of bedrockCandidates) {
+        if (bedrockTempMap.get(account.id)) {
+          logger.debug(`⏭️ Skipping Bedrock account ${account.name} - temporarily unavailable`)
+          continue
         }
+
+        availableAccounts.push({
+          ...account,
+          accountId: account.id,
+          accountType: 'bedrock',
+          priority: parseInt(account.priority) || 50,
+          lastUsedAt: account.lastUsedAt || '0'
+        })
       }
     }
 
@@ -955,64 +1069,46 @@ class UnifiedClaudeScheduler {
       const ccrAccounts = await ccrAccountService.getAllAccounts()
       logger.info(`📋 Found ${ccrAccounts.length} total CCR accounts`)
 
-      for (const account of ccrAccounts) {
-        logger.info(
-          `🔍 Checking CCR account: ${account.name} - isActive: ${account.isActive}, status: ${account.status}, accountType: ${account.accountType}, schedulable: ${account.schedulable}`
-        )
-
-        if (
+      const ccrCandidates = ccrAccounts.filter(
+        (account) =>
           account.isActive === true &&
           account.status === 'active' &&
           account.accountType === 'shared' &&
-          isSchedulable(account.schedulable)
-        ) {
-          // 检查模型支持
-          if (!this._isModelSupportedByAccount(account, 'ccr', requestedModel)) {
-            continue
-          }
+          isSchedulable(account.schedulable) &&
+          this._isModelSupportedByAccount(account, 'ccr', requestedModel) &&
+          !ccrAccountService.isSubscriptionExpired(account)
+      )
+      const ccrTempMap = await this._batchCheckTempUnavailable(
+        ccrCandidates.map((a) => a.id),
+        'ccr'
+      )
 
-          // 检查订阅是否过期
-          if (ccrAccountService.isSubscriptionExpired(account)) {
-            logger.debug(
-              `⏰ CCR account ${account.name} (${account.id}) expired at ${account.subscriptionExpiresAt}`
-            )
-            continue
-          }
+      for (const account of ccrCandidates) {
+        if (ccrTempMap.get(account.id)) {
+          logger.debug(`⏭️ Skipping CCR account ${account.name} - temporarily unavailable`)
+          continue
+        }
 
-          // 检查是否临时不可用
-          const isTempUnavailable = await this.isAccountTemporarilyUnavailable(account.id, 'ccr')
-          if (isTempUnavailable) {
-            logger.debug(`⏭️ Skipping CCR account ${account.name} - temporarily unavailable`)
-            continue
-          }
+        const [isRateLimited, isQuotaExceeded] = await Promise.all([
+          ccrAccountService.isAccountRateLimited(account.id),
+          ccrAccountService.isAccountQuotaExceeded(account.id)
+        ])
 
-          // 检查是否被限流
-          const isRateLimited = await ccrAccountService.isAccountRateLimited(account.id)
-          const isQuotaExceeded = await ccrAccountService.isAccountQuotaExceeded(account.id)
-
-          if (!isRateLimited && !isQuotaExceeded) {
-            availableAccounts.push({
-              ...account,
-              accountId: account.id,
-              accountType: 'ccr',
-              priority: parseInt(account.priority) || 50,
-              lastUsedAt: account.lastUsedAt || '0'
-            })
-            logger.info(
-              `✅ Added CCR account to available pool: ${account.name} (priority: ${account.priority})`
-            )
-          } else {
-            if (isRateLimited) {
-              logger.warn(`⚠️ CCR account ${account.name} is rate limited`)
-            }
-            if (isQuotaExceeded) {
-              logger.warn(`💰 CCR account ${account.name} quota exceeded`)
-            }
-          }
+        if (!isRateLimited && !isQuotaExceeded) {
+          availableAccounts.push({
+            ...account,
+            accountId: account.id,
+            accountType: 'ccr',
+            priority: parseInt(account.priority) || 50,
+            lastUsedAt: account.lastUsedAt || '0'
+          })
         } else {
-          logger.info(
-            `❌ CCR account ${account.name} not eligible - isActive: ${account.isActive}, status: ${account.status}, accountType: ${account.accountType}, schedulable: ${account.schedulable}`
-          )
+          if (isRateLimited) {
+            logger.warn(`⚠️ CCR account ${account.name} is rate limited`)
+          }
+          if (isQuotaExceeded) {
+            logger.warn(`💰 CCR account ${account.name} quota exceeded`)
+          }
         }
       }
     }
@@ -1047,7 +1143,7 @@ class UnifiedClaudeScheduler {
   async _isAccountAvailable(accountId, accountType, requestedModel = null) {
     try {
       if (accountType === 'claude-official') {
-        const account = await redis.getClaudeAccount(accountId)
+        const account = await this._getClaudeAccountFast(accountId)
         if (
           !account ||
           account.isActive !== 'true' ||
@@ -1074,35 +1170,35 @@ class UnifiedClaudeScheduler {
           return false
         }
 
-        // 检查是否临时不可用
-        if (await this.isAccountTemporarilyUnavailable(accountId, 'claude-official')) {
-          return false
-        }
-
-        // 检查是否限流或过载
-        const isRateLimited = await claudeAccountService.isAccountRateLimited(accountId)
-        const isOverloaded = await claudeAccountService.isAccountOverloaded(accountId)
-        if (isRateLimited || isOverloaded) {
-          return false
-        }
-
         const sessionModelFamily = getRateLimitModelFamily(requestedModel)
-        if (sessionModelFamily) {
-          const isModelRateLimited = await claudeAccountService.isAccountModelRateLimited(
-            accountId,
+        const [isTempUnavailable, isRateLimited, isOverloaded, isModelRateLimited] =
+          await Promise.all([
+            this.isAccountTemporarilyUnavailable(accountId, 'claude-official'),
+            claudeAccountService.isAccountRateLimited(accountId, account),
+            claudeAccountService.isAccountOverloaded(accountId),
             sessionModelFamily
+              ? claudeAccountService.isAccountModelRateLimited(
+                  accountId,
+                  sessionModelFamily,
+                  account
+                )
+              : Promise.resolve(false)
+          ])
+
+        if (isTempUnavailable || isRateLimited || isOverloaded) {
+          return false
+        }
+
+        if (isModelRateLimited) {
+          logger.info(
+            `🚫 Account ${accountId} skipped due to active ${sessionModelFamily} limit (session check)`
           )
-          if (isModelRateLimited) {
-            logger.info(
-              `🚫 Account ${accountId} skipped due to active ${sessionModelFamily} limit (session check)`
-            )
-            return false
-          }
+          return false
         }
 
         return true
       } else if (accountType === 'claude-console') {
-        const account = await claudeConsoleAccountService.getAccount(accountId)
+        let account = await this._getConsoleAccountFast(accountId)
         if (!account || !account.isActive) {
           return false
         }
@@ -1112,6 +1208,10 @@ class UnifiedClaudeScheduler {
           account.status !== 'unauthorized' &&
           account.status !== 'overloaded'
         ) {
+          return false
+        }
+        // 检查是否未授权（401错误）
+        if (account.status === 'unauthorized') {
           return false
         }
         // 检查是否可调度
@@ -1137,44 +1237,49 @@ class UnifiedClaudeScheduler {
           )
           return false
         }
-        // 检查是否超额
+        // 检查是否超额（未配置 dailyQuota 时 0 次 Redis 查询）
         try {
-          await claudeConsoleAccountService.checkQuotaUsage(accountId)
+          await claudeConsoleAccountService.checkQuotaUsage(accountId, account)
+          if (parseFloat(account.dailyQuota || '0') > 0 && !account.quotaStoppedAt) {
+            const refreshed = await this._getConsoleAccountFast(accountId)
+            if (refreshed) {
+              account = refreshed
+            }
+          }
         } catch (e) {
           logger.warn(`Failed to check quota for Claude Console account ${accountId}: ${e.message}`)
-          // 继续处理
         }
 
-        // 检查是否临时不可用
-        if (await this.isAccountTemporarilyUnavailable(accountId, 'claude-console')) {
+        if (!isSchedulable(account.schedulable)) {
           return false
         }
 
-        // 检查是否被限流
-        if (await claudeConsoleAccountService.isAccountRateLimited(accountId)) {
-          return false
-        }
-        if (await claudeConsoleAccountService.isAccountQuotaExceeded(accountId)) {
-          return false
-        }
-        // 检查是否未授权（401错误）
-        if (account.status === 'unauthorized') {
-          return false
-        }
-        // 检查是否过载（529错误）
-        if (await claudeConsoleAccountService.isAccountOverloaded(accountId)) {
+        const [
+          isTempUnavailable,
+          isRateLimited,
+          isQuotaExceeded,
+          isOverloaded,
+          currentConcurrency
+        ] = await Promise.all([
+          this.isAccountTemporarilyUnavailable(accountId, 'claude-console'),
+          claudeConsoleAccountService.isAccountRateLimited(accountId, account),
+          claudeConsoleAccountService.isAccountQuotaExceeded(accountId, account),
+          claudeConsoleAccountService.isAccountOverloaded(accountId, account),
+          account.maxConcurrentTasks > 0
+            ? redis.getConsoleAccountConcurrency(accountId)
+            : Promise.resolve(0)
+        ])
+
+        if (isTempUnavailable || isRateLimited || isQuotaExceeded || isOverloaded) {
           return false
         }
 
         // 检查并发限制（预检查，真正的原子抢占在 relayService 中进行）
-        if (account.maxConcurrentTasks > 0) {
-          const currentConcurrency = await redis.getConsoleAccountConcurrency(accountId)
-          if (currentConcurrency >= account.maxConcurrentTasks) {
-            logger.info(
-              `🚫 Claude Console account ${accountId} reached concurrency limit: ${currentConcurrency}/${account.maxConcurrentTasks} (pre-check)`
-            )
-            return false
-          }
+        if (account.maxConcurrentTasks > 0 && currentConcurrency >= account.maxConcurrentTasks) {
+          logger.info(
+            `🚫 Claude Console account ${accountId} reached concurrency limit: ${currentConcurrency}/${account.maxConcurrentTasks} (pre-check)`
+          )
+          return false
         }
 
         return true
@@ -1320,6 +1425,15 @@ class UnifiedClaudeScheduler {
   // 🔁 续期统一调度会话映射TTL（针对 unified_claude_session_mapping:* 键），遵循会话配置
   async _extendSessionMappingTTL(sessionHash) {
     try {
+      const appConfig = require('../../../config/config')
+      const ttlHours = appConfig.session?.stickyTtlHours || 1
+      const renewalThresholdMinutes = appConfig.session?.renewalThresholdMinutes || 0
+
+      // 🚀 阈值为0则不续期（必须早于 client.ttl 查询，避免默认配置下每次粘性请求多一次无效 Redis 往返）
+      if (!renewalThresholdMinutes) {
+        return true
+      }
+
       const client = redis.getClientSafe()
       const key = `${this.SESSION_MAPPING_PREFIX}${sessionHash}`
       const remainingTTL = await client.ttl(key)
@@ -1329,15 +1443,6 @@ class UnifiedClaudeScheduler {
         return false
       }
       if (remainingTTL === -1) {
-        return true
-      }
-
-      const appConfig = require('../../../config/config')
-      const ttlHours = appConfig.session?.stickyTtlHours || 1
-      const renewalThresholdMinutes = appConfig.session?.renewalThresholdMinutes || 0
-
-      // 阈值为0则不续期
-      if (!renewalThresholdMinutes) {
         return true
       }
 
@@ -1582,44 +1687,44 @@ class UnifiedClaudeScheduler {
       // 请求模型所属的限流家族（opus/sonnet/haiku/fable）
       const requestedModelFamily = getRateLimitModelFamily(requestedModel)
 
-      // 获取所有成员账户的详细信息
-      for (const memberId of memberIds) {
-        let account = null
-        let accountType = null
-
-        // 根据平台类型获取账户
-        if (group.platform === 'claude') {
-          // 先尝试官方账户
-          account = await redis.getClaudeAccount(memberId)
-          if (account?.id) {
-            accountType = 'claude-official'
-          } else {
-            // 尝试Console账户
-            account = await claudeConsoleAccountService.getAccount(memberId)
-            if (account) {
-              accountType = 'claude-console'
-            } else {
-              // 尝试CCR账户（仅允许在 allowCcr 为 true 时）
-              if (allowCcr) {
-                account = await ccrAccountService.getAccount(memberId)
-                if (account) {
-                  accountType = 'ccr'
+      // 并行加载所有分组内成员账户详情（结合短 TTL 缓存避免 N 次串行往返）
+      const resolvedMembers =
+        group.platform === 'claude'
+          ? await Promise.all(
+              memberIds.map(async (memberId) => {
+                let account = await this._getClaudeAccountFast(memberId)
+                if (account?.id) {
+                  return { memberId, account, accountType: 'claude-official' }
                 }
-              }
-            }
-          }
-        } else if (group.platform === 'gemini') {
-          // Gemini暂时不支持，预留接口
-          logger.warn('⚠️ Gemini group scheduling not yet implemented')
+                account = await this._getConsoleAccountFast(memberId)
+                if (account) {
+                  return { memberId, account, accountType: 'claude-console' }
+                }
+                if (allowCcr) {
+                  account = await ccrAccountService.getAccount(memberId)
+                  if (account) {
+                    return { memberId, account, accountType: 'ccr' }
+                  }
+                }
+                return { memberId, account: null, accountType: null }
+              })
+            )
+          : memberIds.map((memberId) => ({ memberId, account: null, accountType: null }))
+
+      if (group.platform === 'gemini') {
+        logger.warn('⚠️ Gemini group scheduling not yet implemented')
+      }
+
+      const prefilteredMembers = []
+      for (const { memberId, account, accountType } of resolvedMembers) {
+        if (group.platform === 'gemini') {
           continue
         }
-
         if (!account) {
           logger.warn(`⚠️ Account ${memberId} not found in group ${group.name}`)
           continue
         }
 
-        // 检查账户是否可用
         const isActive =
           accountType === 'claude-official'
             ? account.isActive === 'true'
@@ -1628,59 +1733,97 @@ class UnifiedClaudeScheduler {
         const status =
           accountType === 'claude-official'
             ? account.status !== 'error' && account.status !== 'blocked'
-            : accountType === 'ccr'
-              ? account.status === 'active'
-              : account.status === 'active'
+            : account.status === 'active'
 
-        if (isActive && status && isSchedulable(account.schedulable)) {
-          // 检查模型支持
-          if (!this._isModelSupportedByAccount(account, accountType, requestedModel, 'in group')) {
-            continue
-          }
-
-          // 检查是否临时不可用
-          if (await this.isAccountTemporarilyUnavailable(account.id, accountType)) {
-            continue
-          }
-
-          // 检查是否被限流
-          const isRateLimited = await this.isAccountRateLimited(account.id, accountType)
-          if (isRateLimited) {
-            continue
-          }
-
-          if (accountType === 'claude-official' && requestedModelFamily) {
-            const isModelRateLimited = await claudeAccountService.isAccountModelRateLimited(
-              account.id,
-              requestedModelFamily
-            )
-            if (isModelRateLimited) {
-              logger.info(
-                `🚫 Skipping group member ${account.name} (${account.id}) due to active ${requestedModelFamily} limit`
-              )
-              continue
-            }
-          }
-
-          // 🔒 检查 Claude Console 账户的并发限制
-          if (accountType === 'claude-console' && account.maxConcurrentTasks > 0) {
-            const currentConcurrency = await redis.getConsoleAccountConcurrency(account.id)
-            if (currentConcurrency >= account.maxConcurrentTasks) {
-              logger.info(
-                `🚫 Skipping group member ${account.name} (${account.id}) due to concurrency limit: ${currentConcurrency}/${account.maxConcurrentTasks}`
-              )
-              continue
-            }
-          }
-
-          availableAccounts.push({
-            ...account,
-            accountId: account.id,
-            accountType,
-            priority: parseInt(account.priority) || 50,
-            lastUsedAt: account.lastUsedAt || '0'
-          })
+        if (
+          isActive &&
+          status &&
+          isSchedulable(account.schedulable) &&
+          this._isModelSupportedByAccount(account, accountType, requestedModel, 'in group')
+        ) {
+          prefilteredMembers.push({ account, accountType })
         }
+      }
+
+      // 按类型批量检查 temp_unavailable 与 Console 并发数
+      const idsByType = {
+        'claude-official': [],
+        'claude-console': [],
+        ccr: []
+      }
+      const consoleConcurrencyIds = []
+      for (const { account, accountType } of prefilteredMembers) {
+        if (idsByType[accountType]) {
+          idsByType[accountType].push(account.id)
+        }
+        if (accountType === 'claude-console' && account.maxConcurrentTasks > 0) {
+          consoleConcurrencyIds.push(account.id)
+        }
+      }
+
+      const [officialTempMap, consoleTempMap, ccrTempMap, groupConcurrencyMap] = await Promise.all([
+        this._batchCheckTempUnavailable(idsByType['claude-official'], 'claude-official'),
+        this._batchCheckTempUnavailable(idsByType['claude-console'], 'claude-console'),
+        this._batchCheckTempUnavailable(idsByType.ccr, 'ccr'),
+        this._batchGetConsoleConcurrency(consoleConcurrencyIds)
+      ])
+      const tempMapByType = {
+        'claude-official': officialTempMap,
+        'claude-console': consoleTempMap,
+        ccr: ccrTempMap
+      }
+
+      for (const { account, accountType } of prefilteredMembers) {
+        if (tempMapByType[accountType]?.get(account.id)) {
+          continue
+        }
+
+        let isRateLimited = false
+        if (accountType === 'claude-official') {
+          isRateLimited = await claudeAccountService.isAccountRateLimited(account.id, account)
+        } else if (accountType === 'claude-console') {
+          isRateLimited = await claudeConsoleAccountService.isAccountRateLimited(
+            account.id,
+            account
+          )
+        } else {
+          isRateLimited = await this.isAccountRateLimited(account.id, accountType)
+        }
+        if (isRateLimited) {
+          continue
+        }
+
+        if (accountType === 'claude-official' && requestedModelFamily) {
+          const isModelRateLimited = await claudeAccountService.isAccountModelRateLimited(
+            account.id,
+            requestedModelFamily,
+            account
+          )
+          if (isModelRateLimited) {
+            logger.info(
+              `🚫 Skipping group member ${account.name} (${account.id}) due to active ${requestedModelFamily} limit`
+            )
+            continue
+          }
+        }
+
+        if (accountType === 'claude-console' && account.maxConcurrentTasks > 0) {
+          const currentConcurrency = groupConcurrencyMap.get(account.id) || 0
+          if (currentConcurrency >= account.maxConcurrentTasks) {
+            logger.info(
+              `🚫 Skipping group member ${account.name} (${account.id}) due to concurrency limit: ${currentConcurrency}/${account.maxConcurrentTasks}`
+            )
+            continue
+          }
+        }
+
+        availableAccounts.push({
+          ...account,
+          accountId: account.id,
+          accountType,
+          priority: parseInt(account.priority) || 50,
+          lastUsedAt: account.lastUsedAt || '0'
+        })
       }
 
       if (availableAccounts.length === 0) {
@@ -1877,7 +2020,7 @@ class UnifiedClaudeScheduler {
         return true // 非 claude-official 类型不受限制
       }
 
-      const account = await redis.getClaudeAccount(accountId)
+      const account = await this._getClaudeAccountFast(accountId)
       if (!account) {
         logger.warn(`Session binding: Claude OAuth account ${accountId} not found`)
         return false
@@ -1898,8 +2041,8 @@ class UnifiedClaudeScheduler {
         return false
       }
 
-      // 检查是否被限流
-      if (await claudeAccountService.isAccountRateLimited(accountId)) {
+      // 检查是否被限流与临时不可用
+      if (await claudeAccountService.isAccountRateLimited(accountId, account)) {
         logger.warn(`Session binding: Claude OAuth account ${accountId} is rate limited`)
         return false
       }

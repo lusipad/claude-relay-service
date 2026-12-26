@@ -1,6 +1,7 @@
 const Redis = require('ioredis')
 const config = require('../../config/config')
 const logger = require('../utils/logger')
+const hotPathCache = require('../utils/hotPathCache')
 
 // 时区辅助函数
 // 注意：这个函数的目的是获取某个时间点在目标时区的"本地"表示
@@ -137,6 +138,55 @@ const WAIT_TIME_TTL_SECONDS = 86400 // 等待时间样本保留 1 天（滚动�
 const WAIT_TIME_SAMPLES_PER_KEY = 500 // 每个 API Key 保留的等待时间样本数
 const WAIT_TIME_SAMPLES_GLOBAL = 2000 // 全局保留的等待时间样本数
 const QUEUE_TTL_BUFFER_SECONDS = 30 // 排队计数器TTL缓冲时间
+
+// 并发计数 Lua：先清理过期租约再计数（getConcurrency / batchGetConcurrency 共用）
+const CONCURRENCY_COUNT_LUA = `
+        local key = KEYS[1]
+        local now = tonumber(ARGV[1])
+
+        redis.call('ZREMRANGEBYSCORE', key, '-inf', now)
+        return redis.call('ZCARD', key)
+      `
+
+// 🚀 API Key 热路径缓存：hash -> 原始 Hash 数据（短 TTL + singleflight，写入时即时失效）
+// HOT_CACHE_APIKEY_TTL_MS=0 可关闭
+const apiKeyLookupCache = hotPathCache.createCache('apikey:lookup', {
+  ttlMs: 3000,
+  ttlEnv: 'HOT_CACHE_APIKEY_TTL_MS',
+  maxEntries: 20000
+})
+const apiKeyCostCache = hotPathCache.createCache('apikey:cost', {
+  ttlMs: 3000,
+  ttlEnv: 'HOT_CACHE_APIKEY_TTL_MS',
+  maxEntries: 20000
+})
+// keyId -> Set<hashedKey>，用于按 keyId 失效
+const apiKeyIdToHashes = new Map()
+// keyId -> Set<costCacheKey>，用于费用更新时即时失效
+const apiKeyIdToCostKeys = new Map()
+
+// 🚀 Claude 官方账户原始 Hash 热路径缓存（供调度器/状态检查复用，写入时即时失效）
+const claudeAccountRawCache = hotPathCache.createCache('claude:account:raw', {
+  ttlMs: 2000,
+  ttlEnv: 'HOT_CACHE_ACCOUNT_TTL_MS',
+  maxEntries: 5000
+})
+const claudeAllAccountsCache = hotPathCache.createCache('claude:accounts:all', {
+  ttlMs: 2000,
+  ttlEnv: 'HOT_CACHE_ACCOUNT_TTL_MS',
+  maxEntries: 8
+})
+const accountDailyCostCache = hotPathCache.createCache('account:dailyCost', {
+  ttlMs: 2000,
+  ttlEnv: 'HOT_CACHE_ACCOUNT_TTL_MS',
+  maxEntries: 5000
+})
+
+// lastUsedAt 写入节流（每个 Key 默认每 15 秒最多写一次）
+const apiKeyLastUsedThrottle = hotPathCache.createThrottle('apikey:lastUsedAt', {
+  intervalMs: 15000,
+  intervalEnv: 'HOT_CACHE_LAST_USED_INTERVAL_MS'
+})
 
 class RedisClient {
   constructor() {
@@ -494,14 +544,195 @@ class RedisClient {
     const key = `apikey:${keyId}`
     const client = this.getClientSafe()
 
+    // 写入前后都失效热路径缓存，避免并发加载回填旧数据
+    this.invalidateApiKeyCache(keyId)
+
     // 维护哈希映射表（用于快速查找）
     // hashedKey参数是实际的哈希值，用于建立映射
+    // 🚀 单次 pipeline 发送（hset 映射 + hset 数据 + expire），命令与顺序保持不变
+    const pipeline = client.pipeline()
     if (hashedKey) {
-      await client.hset('apikey:hash_map', hashedKey, keyId)
+      pipeline.hset('apikey:hash_map', hashedKey, keyId)
+    }
+    pipeline.hset(key, keyData)
+    pipeline.expire(key, 86400 * 365) // 1年过期
+    const results = await pipeline.exec()
+    for (const [err] of results || []) {
+      if (err) {
+        this.invalidateApiKeyCache(keyId)
+        throw err
+      }
     }
 
-    await client.hset(key, keyData)
-    await client.expire(key, 86400 * 365) // 1年过期
+    this.invalidateApiKeyCache(keyId)
+  }
+
+  // 🚀 仅更新 lastUsedAt（替代「hgetall + 整个 Hash 回写」），并按 Key 节流
+  // @returns {Promise<boolean>} 是否实际写入
+  async touchApiKeyLastUsedAt(keyId, lastUsedAt = new Date().toISOString(), options = {}) {
+    if (!keyId) {
+      return false
+    }
+    if (!options.force && !apiKeyLastUsedThrottle.tryAcquire(keyId)) {
+      return false
+    }
+    const key = `apikey:${keyId}`
+    try {
+      const pipeline = this.client.pipeline()
+      pipeline.hset(key, 'lastUsedAt', lastUsedAt)
+      pipeline.expire(key, 86400 * 365) // 与 setApiKey 一致：刷新 1 年过期
+      await pipeline.exec()
+      return true
+    } catch (error) {
+      apiKeyLastUsedThrottle.release(keyId)
+      throw error
+    }
+  }
+
+  // 🚀 记录 keyId -> hashedKey 映射（供 apiKeyService 解析缓存在按 keyId 失效时联动清理）
+  registerApiKeyHashMapping(keyId, hashedKey) {
+    if (!keyId || !hashedKey) {
+      return
+    }
+    if (apiKeyIdToHashes.size > 50000) {
+      apiKeyIdToHashes.clear()
+    }
+    let hashes = apiKeyIdToHashes.get(keyId)
+    if (!hashes) {
+      hashes = new Set()
+      apiKeyIdToHashes.set(keyId, hashes)
+    }
+    hashes.add(hashedKey)
+  }
+
+  // 🚀 失效 API Key 费用快照缓存
+  invalidateApiKeyCostCache(keyId = null) {
+    if (keyId === null || keyId === undefined) {
+      apiKeyCostCache.clear()
+      apiKeyIdToCostKeys.clear()
+      return
+    }
+    const costKeys = apiKeyIdToCostKeys.get(keyId)
+    if (costKeys) {
+      for (const ck of costKeys) {
+        apiKeyCostCache.delete(ck)
+      }
+      apiKeyIdToCostKeys.delete(keyId)
+    }
+  }
+
+  // 🚀 失效 API Key 热路径缓存（不传 keyId 时清空全部，同时联动清理 parsed 与 cost 缓存）
+  invalidateApiKeyCache(keyId = null, hashedKey = null) {
+    const parsedCache = hotPathCache.getCache('apikey:parsed')
+    if (hashedKey) {
+      apiKeyLookupCache.delete(hashedKey)
+      parsedCache?.delete(hashedKey)
+    }
+    if (keyId === null || keyId === undefined) {
+      if (!hashedKey) {
+        apiKeyLookupCache.clear()
+        parsedCache?.clear()
+        apiKeyIdToHashes.clear()
+        this.invalidateApiKeyCostCache(null)
+      }
+      return
+    }
+    this.invalidateApiKeyCostCache(keyId)
+    const hashes = apiKeyIdToHashes.get(keyId)
+    if (hashes) {
+      for (const hash of hashes) {
+        apiKeyLookupCache.delete(hash)
+        parsedCache?.delete(hash)
+      }
+      apiKeyIdToHashes.delete(keyId)
+    } else if (!hashedKey && parsedCache) {
+      // 未记录反向映射时保守清空 parsedCache，杜绝脏读
+      parsedCache.clear()
+    }
+  }
+
+  // 🚀 带缓存的 findApiKeyByHash：短 TTL（默认 3s）+ singleflight，
+  // 返回浅拷贝（Hash 字段均为字符串），调用方修改不会污染缓存
+  async findApiKeyByHashCached(hashedKey) {
+    if (!apiKeyLookupCache.isActive()) {
+      return this.findApiKeyByHash(hashedKey)
+    }
+    const data = await apiKeyLookupCache.getOrLoad(
+      hashedKey,
+      async () => {
+        const result = await this.findApiKeyByHash(hashedKey)
+        if (result && result.id) {
+          this.registerApiKeyHashMapping(result.id, hashedKey)
+        }
+        return result ? Object.freeze(result) : result
+      },
+      { scope: this.client }
+    )
+    return data ? { ...data } : data
+  }
+
+  getApiKeyCacheStats() {
+    return apiKeyLookupCache.getStats()
+  }
+
+  // 🚀 一次 MGET 获取 API Key 鉴权所需的费用快照（只查询启用了限制的字段）
+  // 等价于 getDailyCost / getCostStats().total / getWeeklyOpusCost 的组合
+  async getApiKeyCostSnapshot(keyId, options = {}) {
+    const { daily = false, total = false, weekly = false, resetDay = 1, resetHour = 0 } = options
+    const fields = []
+    const keys = []
+    if (daily) {
+      fields.push('dailyCost')
+      keys.push(`usage:cost:daily:${keyId}:${getDateStringInTimezone()}`)
+    }
+    if (total) {
+      fields.push('totalCost')
+      keys.push(`usage:cost:total:${keyId}`)
+    }
+    if (weekly) {
+      fields.push('weeklyOpusCost')
+      keys.push(`usage:opus:weekly:${keyId}:${getPeriodString(resetDay, resetHour)}`)
+    }
+    const snapshot = {}
+    if (keys.length === 0) {
+      return snapshot
+    }
+    const values =
+      keys.length === 1 ? [await this.client.get(keys[0])] : await this.client.mget(keys)
+    fields.forEach((field, index) => {
+      snapshot[field] = parseFloat(values[index] || 0) || 0
+    })
+    return snapshot
+  }
+
+  // 🚀 带短 TTL + singleflight 的费用快照查询（incrementDailyCost / incrementWeeklyOpusCost 时即时失效）
+  async getApiKeyCostSnapshotCached(keyId, options = {}) {
+    const { daily = false, total = false, weekly = false, resetDay = 1, resetHour = 0 } = options
+    if (!daily && !total && !weekly) {
+      return {}
+    }
+    if (!apiKeyCostCache.isActive()) {
+      return this.getApiKeyCostSnapshot(keyId, options)
+    }
+    const cacheKey = `${keyId}:${daily ? 1 : 0}${total ? 1 : 0}${weekly ? 1 : 0}:${resetDay}:${resetHour}`
+    const cached = await apiKeyCostCache.getOrLoad(
+      cacheKey,
+      async () => {
+        const snap = await this.getApiKeyCostSnapshot(keyId, options)
+        if (apiKeyIdToCostKeys.size > 50000) {
+          apiKeyIdToCostKeys.clear()
+        }
+        let set = apiKeyIdToCostKeys.get(keyId)
+        if (!set) {
+          set = new Set()
+          apiKeyIdToCostKeys.set(keyId, set)
+        }
+        set.add(cacheKey)
+        return Object.freeze(snap)
+      },
+      { scope: this.client }
+    )
+    return { ...cached }
   }
 
   async getApiKey(keyId) {
@@ -511,15 +742,19 @@ class RedisClient {
 
   async deleteApiKey(keyId) {
     const key = `apikey:${keyId}`
+    this.invalidateApiKeyCache(keyId)
 
     // 获取要删除的API Key哈希值，以便从映射表中移除
     const keyData = await this.client.hgetall(key)
     if (keyData && keyData.apiKey) {
       // keyData.apiKey现在存储的是哈希值，直接从映射表删除
+      this.invalidateApiKeyCache(keyId, keyData.apiKey)
       await this.client.hdel('apikey:hash_map', keyData.apiKey)
     }
 
-    return await this.client.del(key)
+    const result = await this.client.del(key)
+    this.invalidateApiKeyCache(keyId)
+    return result
   }
 
   async getAllApiKeys() {
@@ -1424,156 +1659,156 @@ class RedisClient {
       finalInputTokens + finalOutputTokens + finalCacheCreateTokens + finalCacheReadTokens
     const coreTokens = finalInputTokens + finalOutputTokens
 
-    // 构建统计操作数组
+    // 🚀 使用单次 pipeline 批量发送（原为 ~95 个独立 Promise.all 命令），并在写入前后失效每日费用缓存
+    accountDailyCostCache.delete(accountId)
+    const target = typeof this.client.pipeline === 'function' ? this.client.pipeline() : this.client
     const operations = [
       // 账户总体统计
-      this.client.hincrby(accountKey, 'totalTokens', coreTokens),
-      this.client.hincrby(accountKey, 'totalInputTokens', finalInputTokens),
-      this.client.hincrby(accountKey, 'totalOutputTokens', finalOutputTokens),
-      this.client.hincrby(accountKey, 'totalCacheCreateTokens', finalCacheCreateTokens),
-      this.client.hincrby(accountKey, 'totalCacheReadTokens', finalCacheReadTokens),
-      this.client.hincrby(accountKey, 'totalEphemeral5mTokens', finalEphemeral5mTokens),
-      this.client.hincrby(accountKey, 'totalEphemeral1hTokens', finalEphemeral1hTokens),
-      this.client.hincrby(accountKey, 'totalAllTokens', actualTotalTokens),
-      this.client.hincrby(accountKey, 'totalRequests', 1),
+      target.hincrby(accountKey, 'totalTokens', coreTokens),
+      target.hincrby(accountKey, 'totalInputTokens', finalInputTokens),
+      target.hincrby(accountKey, 'totalOutputTokens', finalOutputTokens),
+      target.hincrby(accountKey, 'totalCacheCreateTokens', finalCacheCreateTokens),
+      target.hincrby(accountKey, 'totalCacheReadTokens', finalCacheReadTokens),
+      target.hincrby(accountKey, 'totalEphemeral5mTokens', finalEphemeral5mTokens),
+      target.hincrby(accountKey, 'totalEphemeral1hTokens', finalEphemeral1hTokens),
+      target.hincrby(accountKey, 'totalAllTokens', actualTotalTokens),
+      target.hincrby(accountKey, 'totalRequests', 1),
 
       // 账户每日统计
-      this.client.hincrby(accountDaily, 'tokens', coreTokens),
-      this.client.hincrby(accountDaily, 'inputTokens', finalInputTokens),
-      this.client.hincrby(accountDaily, 'outputTokens', finalOutputTokens),
-      this.client.hincrby(accountDaily, 'cacheCreateTokens', finalCacheCreateTokens),
-      this.client.hincrby(accountDaily, 'cacheReadTokens', finalCacheReadTokens),
-      this.client.hincrby(accountDaily, 'ephemeral5mTokens', finalEphemeral5mTokens),
-      this.client.hincrby(accountDaily, 'ephemeral1hTokens', finalEphemeral1hTokens),
-      this.client.hincrby(accountDaily, 'allTokens', actualTotalTokens),
-      this.client.hincrby(accountDaily, 'requests', 1),
+      target.hincrby(accountDaily, 'tokens', coreTokens),
+      target.hincrby(accountDaily, 'inputTokens', finalInputTokens),
+      target.hincrby(accountDaily, 'outputTokens', finalOutputTokens),
+      target.hincrby(accountDaily, 'cacheCreateTokens', finalCacheCreateTokens),
+      target.hincrby(accountDaily, 'cacheReadTokens', finalCacheReadTokens),
+      target.hincrby(accountDaily, 'ephemeral5mTokens', finalEphemeral5mTokens),
+      target.hincrby(accountDaily, 'ephemeral1hTokens', finalEphemeral1hTokens),
+      target.hincrby(accountDaily, 'allTokens', actualTotalTokens),
+      target.hincrby(accountDaily, 'requests', 1),
 
       // 账户每月统计
-      this.client.hincrby(accountMonthly, 'tokens', coreTokens),
-      this.client.hincrby(accountMonthly, 'inputTokens', finalInputTokens),
-      this.client.hincrby(accountMonthly, 'outputTokens', finalOutputTokens),
-      this.client.hincrby(accountMonthly, 'cacheCreateTokens', finalCacheCreateTokens),
-      this.client.hincrby(accountMonthly, 'cacheReadTokens', finalCacheReadTokens),
-      this.client.hincrby(accountMonthly, 'ephemeral5mTokens', finalEphemeral5mTokens),
-      this.client.hincrby(accountMonthly, 'ephemeral1hTokens', finalEphemeral1hTokens),
-      this.client.hincrby(accountMonthly, 'allTokens', actualTotalTokens),
-      this.client.hincrby(accountMonthly, 'requests', 1),
+      target.hincrby(accountMonthly, 'tokens', coreTokens),
+      target.hincrby(accountMonthly, 'inputTokens', finalInputTokens),
+      target.hincrby(accountMonthly, 'outputTokens', finalOutputTokens),
+      target.hincrby(accountMonthly, 'cacheCreateTokens', finalCacheCreateTokens),
+      target.hincrby(accountMonthly, 'cacheReadTokens', finalCacheReadTokens),
+      target.hincrby(accountMonthly, 'ephemeral5mTokens', finalEphemeral5mTokens),
+      target.hincrby(accountMonthly, 'ephemeral1hTokens', finalEphemeral1hTokens),
+      target.hincrby(accountMonthly, 'allTokens', actualTotalTokens),
+      target.hincrby(accountMonthly, 'requests', 1),
 
       // 账户每小时统计
-      this.client.hincrby(accountHourly, 'tokens', coreTokens),
-      this.client.hincrby(accountHourly, 'inputTokens', finalInputTokens),
-      this.client.hincrby(accountHourly, 'outputTokens', finalOutputTokens),
-      this.client.hincrby(accountHourly, 'cacheCreateTokens', finalCacheCreateTokens),
-      this.client.hincrby(accountHourly, 'cacheReadTokens', finalCacheReadTokens),
-      this.client.hincrby(accountHourly, 'ephemeral5mTokens', finalEphemeral5mTokens),
-      this.client.hincrby(accountHourly, 'ephemeral1hTokens', finalEphemeral1hTokens),
-      this.client.hincrby(accountHourly, 'allTokens', actualTotalTokens),
-      this.client.hincrby(accountHourly, 'requests', 1),
+      target.hincrby(accountHourly, 'tokens', coreTokens),
+      target.hincrby(accountHourly, 'inputTokens', finalInputTokens),
+      target.hincrby(accountHourly, 'outputTokens', finalOutputTokens),
+      target.hincrby(accountHourly, 'cacheCreateTokens', finalCacheCreateTokens),
+      target.hincrby(accountHourly, 'cacheReadTokens', finalCacheReadTokens),
+      target.hincrby(accountHourly, 'ephemeral5mTokens', finalEphemeral5mTokens),
+      target.hincrby(accountHourly, 'ephemeral1hTokens', finalEphemeral1hTokens),
+      target.hincrby(accountHourly, 'allTokens', actualTotalTokens),
+      target.hincrby(accountHourly, 'requests', 1),
 
       // 添加模型级别的数据到hourly键中，以支持会话窗口的统计
-      this.client.hincrby(accountHourly, `model:${normalizedModel}:inputTokens`, finalInputTokens),
-      this.client.hincrby(
-        accountHourly,
-        `model:${normalizedModel}:outputTokens`,
-        finalOutputTokens
-      ),
-      this.client.hincrby(
+      target.hincrby(accountHourly, `model:${normalizedModel}:inputTokens`, finalInputTokens),
+      target.hincrby(accountHourly, `model:${normalizedModel}:outputTokens`, finalOutputTokens),
+      target.hincrby(
         accountHourly,
         `model:${normalizedModel}:cacheCreateTokens`,
         finalCacheCreateTokens
       ),
-      this.client.hincrby(
+      target.hincrby(
         accountHourly,
         `model:${normalizedModel}:cacheReadTokens`,
         finalCacheReadTokens
       ),
-      this.client.hincrby(
+      target.hincrby(
         accountHourly,
         `model:${normalizedModel}:ephemeral5mTokens`,
         finalEphemeral5mTokens
       ),
-      this.client.hincrby(
+      target.hincrby(
         accountHourly,
         `model:${normalizedModel}:ephemeral1hTokens`,
         finalEphemeral1hTokens
       ),
-      this.client.hincrby(accountHourly, `model:${normalizedModel}:allTokens`, actualTotalTokens),
-      this.client.hincrby(accountHourly, `model:${normalizedModel}:requests`, 1),
+      target.hincrby(accountHourly, `model:${normalizedModel}:allTokens`, actualTotalTokens),
+      target.hincrby(accountHourly, `model:${normalizedModel}:requests`, 1),
 
       // 账户按模型统计 - 每日
-      this.client.hincrby(accountModelDaily, 'inputTokens', finalInputTokens),
-      this.client.hincrby(accountModelDaily, 'outputTokens', finalOutputTokens),
-      this.client.hincrby(accountModelDaily, 'cacheCreateTokens', finalCacheCreateTokens),
-      this.client.hincrby(accountModelDaily, 'cacheReadTokens', finalCacheReadTokens),
-      this.client.hincrby(accountModelDaily, 'ephemeral5mTokens', finalEphemeral5mTokens),
-      this.client.hincrby(accountModelDaily, 'ephemeral1hTokens', finalEphemeral1hTokens),
-      this.client.hincrby(accountModelDaily, 'allTokens', actualTotalTokens),
-      this.client.hincrby(accountModelDaily, 'requests', 1),
+      target.hincrby(accountModelDaily, 'inputTokens', finalInputTokens),
+      target.hincrby(accountModelDaily, 'outputTokens', finalOutputTokens),
+      target.hincrby(accountModelDaily, 'cacheCreateTokens', finalCacheCreateTokens),
+      target.hincrby(accountModelDaily, 'cacheReadTokens', finalCacheReadTokens),
+      target.hincrby(accountModelDaily, 'ephemeral5mTokens', finalEphemeral5mTokens),
+      target.hincrby(accountModelDaily, 'ephemeral1hTokens', finalEphemeral1hTokens),
+      target.hincrby(accountModelDaily, 'allTokens', actualTotalTokens),
+      target.hincrby(accountModelDaily, 'requests', 1),
 
       // 账户按模型统计 - 每月
-      this.client.hincrby(accountModelMonthly, 'inputTokens', finalInputTokens),
-      this.client.hincrby(accountModelMonthly, 'outputTokens', finalOutputTokens),
-      this.client.hincrby(accountModelMonthly, 'cacheCreateTokens', finalCacheCreateTokens),
-      this.client.hincrby(accountModelMonthly, 'cacheReadTokens', finalCacheReadTokens),
-      this.client.hincrby(accountModelMonthly, 'ephemeral5mTokens', finalEphemeral5mTokens),
-      this.client.hincrby(accountModelMonthly, 'ephemeral1hTokens', finalEphemeral1hTokens),
-      this.client.hincrby(accountModelMonthly, 'allTokens', actualTotalTokens),
-      this.client.hincrby(accountModelMonthly, 'requests', 1),
+      target.hincrby(accountModelMonthly, 'inputTokens', finalInputTokens),
+      target.hincrby(accountModelMonthly, 'outputTokens', finalOutputTokens),
+      target.hincrby(accountModelMonthly, 'cacheCreateTokens', finalCacheCreateTokens),
+      target.hincrby(accountModelMonthly, 'cacheReadTokens', finalCacheReadTokens),
+      target.hincrby(accountModelMonthly, 'ephemeral5mTokens', finalEphemeral5mTokens),
+      target.hincrby(accountModelMonthly, 'ephemeral1hTokens', finalEphemeral1hTokens),
+      target.hincrby(accountModelMonthly, 'allTokens', actualTotalTokens),
+      target.hincrby(accountModelMonthly, 'requests', 1),
 
       // 账户按模型统计 - 每小时
-      this.client.hincrby(accountModelHourly, 'inputTokens', finalInputTokens),
-      this.client.hincrby(accountModelHourly, 'outputTokens', finalOutputTokens),
-      this.client.hincrby(accountModelHourly, 'cacheCreateTokens', finalCacheCreateTokens),
-      this.client.hincrby(accountModelHourly, 'cacheReadTokens', finalCacheReadTokens),
-      this.client.hincrby(accountModelHourly, 'ephemeral5mTokens', finalEphemeral5mTokens),
-      this.client.hincrby(accountModelHourly, 'ephemeral1hTokens', finalEphemeral1hTokens),
-      this.client.hincrby(accountModelHourly, 'allTokens', actualTotalTokens),
-      this.client.hincrby(accountModelHourly, 'requests', 1),
+      target.hincrby(accountModelHourly, 'inputTokens', finalInputTokens),
+      target.hincrby(accountModelHourly, 'outputTokens', finalOutputTokens),
+      target.hincrby(accountModelHourly, 'cacheCreateTokens', finalCacheCreateTokens),
+      target.hincrby(accountModelHourly, 'cacheReadTokens', finalCacheReadTokens),
+      target.hincrby(accountModelHourly, 'ephemeral5mTokens', finalEphemeral5mTokens),
+      target.hincrby(accountModelHourly, 'ephemeral1hTokens', finalEphemeral1hTokens),
+      target.hincrby(accountModelHourly, 'allTokens', actualTotalTokens),
+      target.hincrby(accountModelHourly, 'requests', 1),
 
       // 设置过期时间
-      this.client.expire(accountDaily, 86400 * 32), // 32天过期
-      this.client.expire(accountMonthly, 86400 * 365), // 1年过期
-      this.client.expire(accountHourly, 86400 * 7), // 7天过期
-      this.client.expire(accountModelDaily, 86400 * 32), // 32天过期
-      this.client.expire(accountModelMonthly, 86400 * 365), // 1年过期
-      this.client.expire(accountModelHourly, 86400 * 7), // 7天过期
+      target.expire(accountDaily, 86400 * 32), // 32天过期
+      target.expire(accountMonthly, 86400 * 365), // 1年过期
+      target.expire(accountHourly, 86400 * 7), // 7天过期
+      target.expire(accountModelDaily, 86400 * 32), // 32天过期
+      target.expire(accountModelMonthly, 86400 * 365), // 1年过期
+      target.expire(accountModelHourly, 86400 * 7), // 7天过期
 
       // 添加索引
-      this.client.sadd(`account_usage:hourly:index:${currentHour}`, accountId),
-      this.client.sadd(
+      target.sadd(`account_usage:hourly:index:${currentHour}`, accountId),
+      target.sadd(
         `account_usage:model:hourly:index:${currentHour}`,
         `${accountId}:${normalizedModel}`
       ),
-      this.client.expire(`account_usage:hourly:index:${currentHour}`, 86400 * 7),
-      this.client.expire(`account_usage:model:hourly:index:${currentHour}`, 86400 * 7),
+      target.expire(`account_usage:hourly:index:${currentHour}`, 86400 * 7),
+      target.expire(`account_usage:model:hourly:index:${currentHour}`, 86400 * 7),
       // daily 索引
-      this.client.sadd(`account_usage:daily:index:${today}`, accountId),
-      this.client.sadd(
-        `account_usage:model:daily:index:${today}`,
-        `${accountId}:${normalizedModel}`
-      ),
-      this.client.expire(`account_usage:daily:index:${today}`, 86400 * 32),
-      this.client.expire(`account_usage:model:daily:index:${today}`, 86400 * 32),
+      target.sadd(`account_usage:daily:index:${today}`, accountId),
+      target.sadd(`account_usage:model:daily:index:${today}`, `${accountId}:${normalizedModel}`),
+      target.expire(`account_usage:daily:index:${today}`, 86400 * 32),
+      target.expire(`account_usage:model:daily:index:${today}`, 86400 * 32),
       // 清理空标记
-      this.client.del(`account_usage:hourly:index:${currentHour}:empty`),
-      this.client.del(`account_usage:model:hourly:index:${currentHour}:empty`),
-      this.client.del(`account_usage:daily:index:${today}:empty`),
-      this.client.del(`account_usage:model:daily:index:${today}:empty`)
+      target.del(`account_usage:hourly:index:${currentHour}:empty`),
+      target.del(`account_usage:model:hourly:index:${currentHour}:empty`),
+      target.del(`account_usage:daily:index:${today}:empty`),
+      target.del(`account_usage:model:daily:index:${today}:empty`)
     ]
 
     // 如果是 1M 上下文请求，添加额外的统计
     if (isLongContextRequest) {
       operations.push(
-        this.client.hincrby(accountKey, 'totalLongContextInputTokens', finalInputTokens),
-        this.client.hincrby(accountKey, 'totalLongContextOutputTokens', finalOutputTokens),
-        this.client.hincrby(accountKey, 'totalLongContextRequests', 1),
-        this.client.hincrby(accountDaily, 'longContextInputTokens', finalInputTokens),
-        this.client.hincrby(accountDaily, 'longContextOutputTokens', finalOutputTokens),
-        this.client.hincrby(accountDaily, 'longContextRequests', 1)
+        target.hincrby(accountKey, 'totalLongContextInputTokens', finalInputTokens),
+        target.hincrby(accountKey, 'totalLongContextOutputTokens', finalOutputTokens),
+        target.hincrby(accountKey, 'totalLongContextRequests', 1),
+        target.hincrby(accountDaily, 'longContextInputTokens', finalInputTokens),
+        target.hincrby(accountDaily, 'longContextOutputTokens', finalOutputTokens),
+        target.hincrby(accountDaily, 'longContextRequests', 1)
       )
     }
 
-    await Promise.all(operations)
+    if (target !== this.client) {
+      await target.exec()
+    } else {
+      await Promise.all(operations)
+    }
+    accountDailyCostCache.delete(accountId)
   }
 
   /**
@@ -1858,21 +2093,41 @@ class RedisClient {
       `💰 Incrementing cost for ${keyId}, rated: $${amount}, real: $${actualRealAmount}, date: ${today}`
     )
 
-    const results = await Promise.all([
-      this.client.incrbyfloat(dailyKey, amount),
-      this.client.incrbyfloat(monthlyKey, amount),
-      this.client.incrbyfloat(hourlyKey, amount),
-      this.client.incrbyfloat(totalKey, amount), // 倍率后总费用（用于限额）
-      this.client.incrbyfloat(realTotalKey, actualRealAmount), // 真实总费用（用于对账）
-      this.client.incrbyfloat(realDailyKey, actualRealAmount), // 真实每日费用
+    this.invalidateApiKeyCostCache(keyId)
+    let newDailyTotal
+    if (typeof this.client.pipeline === 'function') {
+      const pipeline = this.client.pipeline()
+      pipeline.incrbyfloat(dailyKey, amount)
+      pipeline.incrbyfloat(monthlyKey, amount)
+      pipeline.incrbyfloat(hourlyKey, amount)
+      pipeline.incrbyfloat(totalKey, amount) // 倍率后总费用（用于限额）
+      pipeline.incrbyfloat(realTotalKey, actualRealAmount) // 真实总费用（用于对账）
+      pipeline.incrbyfloat(realDailyKey, actualRealAmount) // 真实每日费用
       // 设置过期时间（注意：totalKey 和 realTotalKey 不设置过期时间，保持永久累计）
-      this.client.expire(dailyKey, 86400 * 30), // 30天
-      this.client.expire(monthlyKey, 86400 * 90), // 90天
-      this.client.expire(hourlyKey, 86400 * 7), // 7天
-      this.client.expire(realDailyKey, 86400 * 30) // 30天
-    ])
+      pipeline.expire(dailyKey, 86400 * 30) // 30天
+      pipeline.expire(monthlyKey, 86400 * 90) // 90天
+      pipeline.expire(hourlyKey, 86400 * 7) // 7天
+      pipeline.expire(realDailyKey, 86400 * 30) // 30天
+      const results = await pipeline.exec()
+      newDailyTotal = results?.[0]?.[1]
+    } else {
+      const results = await Promise.all([
+        this.client.incrbyfloat(dailyKey, amount),
+        this.client.incrbyfloat(monthlyKey, amount),
+        this.client.incrbyfloat(hourlyKey, amount),
+        this.client.incrbyfloat(totalKey, amount),
+        this.client.incrbyfloat(realTotalKey, actualRealAmount),
+        this.client.incrbyfloat(realDailyKey, actualRealAmount),
+        this.client.expire(dailyKey, 86400 * 30),
+        this.client.expire(monthlyKey, 86400 * 90),
+        this.client.expire(hourlyKey, 86400 * 7),
+        this.client.expire(realDailyKey, 86400 * 30)
+      ])
+      newDailyTotal = results[0]
+    }
+    this.invalidateApiKeyCostCache(keyId)
 
-    logger.debug(`💰 Cost incremented successfully, new daily total: $${results[0]}`)
+    logger.debug(`💰 Cost incremented successfully, new daily total: $${newDailyTotal}`)
   }
 
   // 💰 获取费用统计（包含倍率成本和真实成本）
@@ -1932,6 +2187,7 @@ class RedisClient {
     )
 
     // 使用 pipeline 批量执行，提高性能
+    this.invalidateApiKeyCostCache(keyId)
     const pipeline = this.client.pipeline()
     pipeline.incrbyfloat(weeklyKey, amount)
     pipeline.incrbyfloat(totalKey, amount)
@@ -1942,6 +2198,7 @@ class RedisClient {
     pipeline.expire(realWeeklyKey, 14 * 24 * 3600)
 
     const results = await pipeline.exec()
+    this.invalidateApiKeyCostCache(keyId)
     logger.debug(`💰 Opus cost incremented successfully, new weekly total: $${results[0][1]}`)
   }
 
@@ -1950,9 +2207,30 @@ class RedisClient {
     const currentPeriod = periodString || getPeriodString(resetDay, resetHour)
     const weeklyKey = `usage:opus:weekly:${keyId}:${currentPeriod}`
 
-    await this.client.set(weeklyKey, String(amount || 0))
-    // 保留 2 周，足够覆盖"当前周期 + 上周期"查看/回填
-    await this.client.expire(weeklyKey, 14 * 24 * 3600)
+    this.invalidateApiKeyCostCache(keyId)
+    if (typeof this.client.pipeline === 'function') {
+      const pipeline = this.client.pipeline()
+      pipeline.set(weeklyKey, String(amount || 0))
+      // 保留 2 周，足够覆盖"当前周期 + 上周期"查看/回填
+      pipeline.expire(weeklyKey, 14 * 24 * 3600)
+      await pipeline.exec()
+    } else {
+      await this.client.set(weeklyKey, String(amount || 0))
+      await this.client.expire(weeklyKey, 14 * 24 * 3600)
+    }
+    this.invalidateApiKeyCostCache(keyId)
+  }
+
+  // 🚀 带短 TTL + singleflight 的账户每日费用查询（incrementAccountUsage 时即时失效）
+  async getAccountDailyCostCached(accountId) {
+    if (!accountDailyCostCache.isActive()) {
+      return this.getAccountDailyCost(accountId)
+    }
+    return accountDailyCostCache.getOrLoad(
+      `${accountId}:${getDateStringInTimezone()}`,
+      () => this.getAccountDailyCost(accountId),
+      { scope: this.client }
+    )
   }
 
   // 💰 计算账户的每日费用（基于模型使用，使用索引集合替代 KEYS）
@@ -2352,6 +2630,10 @@ class RedisClient {
       this.client.hgetall(accountMonthlyKey)
     ])
 
+    // 🚀 每日费用与账户元数据查询并行进行（原为串行在最后执行）
+    const dailyCostPromise = this.getAccountDailyCost(accountId)
+    dailyCostPromise.catch(() => {})
+
     // 获取账户创建时间来计算平均值 - 支持不同类型的账号
     let accountData = {}
     if (accountType === 'droid') {
@@ -2366,22 +2648,30 @@ class RedisClient {
       // 尝试多个前缀（优先 claude:account:）
       accountData = await this.client.hgetall(`claude:account:${accountId}`)
       if (!accountData.createdAt) {
-        accountData = await this.client.hgetall(`claude_account:${accountId}`)
-      }
-      if (!accountData.createdAt) {
-        accountData = await this.client.hgetall(`openai:account:${accountId}`)
-      }
-      if (!accountData.createdAt) {
-        accountData = await this.client.hgetall(`openai_responses_account:${accountId}`)
-      }
-      if (!accountData.createdAt) {
-        accountData = await this.client.hgetall(`openai_account:${accountId}`)
-      }
-      if (!accountData.createdAt) {
-        accountData = await this.client.hgetall(`droid:account:${accountId}`)
-      }
-      if (!accountData.createdAt) {
-        accountData = await this.client.hgetall(`grok_account:${accountId}`)
+        // 🚀 首选前缀未命中时，用一次 pipeline 取回其余候选前缀（原为最多 6 次串行往返），
+        // 按原优先级取第一个带 createdAt 的结果
+        const fallbackPrefixes = [
+          'claude_account:',
+          'openai:account:',
+          'openai_responses_account:',
+          'openai_account:',
+          'droid:account:',
+          'grok_account:'
+        ]
+        const pipeline = this.client.pipeline()
+        fallbackPrefixes.forEach((prefix) => pipeline.hgetall(`${prefix}${accountId}`))
+        const fallbackResults = (await pipeline.exec()) || []
+        let lastData = accountData
+        for (const [err, data] of fallbackResults) {
+          if (err) {
+            throw err
+          }
+          lastData = data || {}
+          if (lastData.createdAt) {
+            break
+          }
+        }
+        accountData = lastData
       }
     }
     const createdAt = accountData.createdAt ? new Date(accountData.createdAt) : new Date()
@@ -2427,7 +2717,7 @@ class RedisClient {
     const monthlyData = handleAccountData(monthly)
 
     // 获取每日费用（基于模型使用）
-    const dailyCost = await this.getAccountDailyCost(accountId)
+    const dailyCost = await dailyCostPromise
 
     return {
       accountId,
@@ -2492,6 +2782,7 @@ class RedisClient {
   // 🧹 清空所有API Key的使用统计数据（使用 scanKeys + batchDelChunked 优化）
   async resetAllUsageStats() {
     const client = this.getClientSafe()
+    this.invalidateApiKeyCache()
     const stats = {
       deletedKeys: 0,
       deletedDailyKeys: 0,
@@ -2555,16 +2846,53 @@ class RedisClient {
   }
 
   // 🏢 Claude 账户管理
+  invalidateClaudeAccountCache(accountId = null) {
+    claudeAllAccountsCache.clear()
+    const schedCache = hotPathCache.getCache('claude:sched-accounts')
+    schedCache?.clear()
+    if (accountId) {
+      claudeAccountRawCache.delete(accountId)
+    } else {
+      claudeAccountRawCache.clear()
+    }
+  }
+
   async setClaudeAccount(accountId, accountData) {
     const key = `claude:account:${accountId}`
-    await this.client.hset(key, accountData)
-    await this.client.sadd('claude:account:index', accountId)
-    await this.client.del('claude:account:index:empty')
+    this.invalidateClaudeAccountCache(accountId)
+    if (typeof this.client.pipeline === 'function') {
+      const pipeline = this.client.pipeline()
+      pipeline.hset(key, accountData)
+      pipeline.sadd('claude:account:index', accountId)
+      pipeline.del('claude:account:index:empty')
+      await pipeline.exec()
+    } else {
+      await this.client.hset(key, accountData)
+      await this.client.sadd('claude:account:index', accountId)
+      await this.client.del('claude:account:index:empty')
+    }
+    this.invalidateClaudeAccountCache(accountId)
   }
 
   async getClaudeAccount(accountId) {
     const key = `claude:account:${accountId}`
     return await this.client.hgetall(key)
+  }
+
+  // 🚀 短 TTL（默认 2s）+ singleflight 的 Claude 账户读取，写入/删除时即时失效，返回浅拷贝
+  async getClaudeAccountCached(accountId) {
+    if (!claudeAccountRawCache.isActive()) {
+      return this.getClaudeAccount(accountId)
+    }
+    const cached = await claudeAccountRawCache.getOrLoad(
+      accountId,
+      async () => {
+        const data = await this.getClaudeAccount(accountId)
+        return data ? Object.freeze({ ...data }) : data
+      },
+      { scope: this.client }
+    )
+    return cached ? { ...cached } : cached
   }
 
   async getAllClaudeAccounts() {
@@ -2591,10 +2919,38 @@ class RedisClient {
     return accounts
   }
 
+  // 🚀 短 TTL（默认 2s）+ singleflight 的 Claude 全量账户读取，返回浅拷贝数组
+  async getAllClaudeAccountsCached() {
+    if (!claudeAllAccountsCache.isActive()) {
+      return this.getAllClaudeAccounts()
+    }
+    const list = await claudeAllAccountsCache.getOrLoad(
+      'all',
+      async () => {
+        const accounts = await this.getAllClaudeAccounts()
+        return Object.freeze(accounts.map((item) => Object.freeze({ ...item })))
+      },
+      { scope: this.client }
+    )
+    return list.map((item) => ({ ...item }))
+  }
+
   async deleteClaudeAccount(accountId) {
     const key = `claude:account:${accountId}`
-    await this.client.srem('claude:account:index', accountId)
-    return await this.client.del(key)
+    this.invalidateClaudeAccountCache(accountId)
+    let deleted
+    if (typeof this.client.pipeline === 'function') {
+      const pipeline = this.client.pipeline()
+      pipeline.srem('claude:account:index', accountId)
+      pipeline.del(key)
+      const results = await pipeline.exec()
+      deleted = results?.[1]?.[1]
+    } else {
+      await this.client.srem('claude:account:index', accountId)
+      deleted = await this.client.del(key)
+    }
+    this.invalidateClaudeAccountCache(accountId)
+    return deleted
   }
 
   // 🤖 Droid 账户相关操作
@@ -2710,6 +3066,7 @@ class RedisClient {
     if (keyData.id) {
       await this.client.hset('apikey:hash_map', hashedKey, keyData.id)
     }
+    this.invalidateApiKeyCache(keyData.id || null, hashedKey)
   }
 
   async getApiKeyHash(hashedKey) {
@@ -2719,10 +3076,12 @@ class RedisClient {
 
   async deleteApiKeyHash(hashedKey) {
     // 同时清理旧结构和新结构，确保 Key 轮换/删除后旧 Key 失效
+    this.invalidateApiKeyCache(null, hashedKey)
     const oldKey = `apikey_hash:${hashedKey}`
     await this.client.del(oldKey)
     // 从新的 hash_map 中移除（认证使用此结构）
     await this.client.hdel('apikey:hash_map', hashedKey)
+    this.invalidateApiKeyCache(null, hashedKey)
   }
 
   // 🔗 OAuth会话管理
@@ -3476,13 +3835,7 @@ class RedisClient {
       const key = `concurrency:${apiKeyId}`
       const now = Date.now()
 
-      const luaScript = `
-        local key = KEYS[1]
-        local now = tonumber(ARGV[1])
-
-        redis.call('ZREMRANGEBYSCORE', key, '-inf', now)
-        return redis.call('ZCARD', key)
-      `
+      const luaScript = CONCURRENCY_COUNT_LUA
 
       const count = await this.client.eval(luaScript, 1, key, now)
       return parseInt(count || 0)
@@ -3522,6 +3875,83 @@ class RedisClient {
   async getConsoleAccountConcurrency(accountId) {
     const compositeKey = `console_account:${accountId}`
     return await this.getConcurrency(compositeKey)
+  }
+
+  // 🚀 批量获取并发数（单次 pipeline，语义与 getConcurrency 一致：先清理过期租约再 ZCARD）
+  // @param {string[]} concurrencyIds - 与 getConcurrency 参数相同（apiKeyId 或 console_account:xxx）
+  // @returns {Promise<number[]>} 与输入顺序一致的并发数数组（出错的项为 0）
+  async batchGetConcurrency(concurrencyIds) {
+    if (!Array.isArray(concurrencyIds) || concurrencyIds.length === 0) {
+      return []
+    }
+    try {
+      const now = Date.now()
+      const pipeline = this.client.pipeline()
+      for (const id of concurrencyIds) {
+        pipeline.eval(CONCURRENCY_COUNT_LUA, 1, `concurrency:${id}`, now)
+      }
+      const results = await pipeline.exec()
+      return results.map(([err, count]) => (err ? 0 : parseInt(count || 0)))
+    } catch (error) {
+      logger.error('❌ Failed to batch get concurrency:', error)
+      return concurrencyIds.map(() => 0)
+    }
+  }
+
+  // 🚀 批量获取 Console 账户并发数
+  // @returns {Promise<Map<string, number>>}
+  async batchGetConsoleAccountConcurrency(accountIds) {
+    const ids = Array.isArray(accountIds) ? accountIds : []
+    const counts = await this.batchGetConcurrency(ids.map((id) => `console_account:${id}`))
+    const map = new Map()
+    ids.forEach((id, index) => map.set(id, counts[index] || 0))
+    return map
+  }
+
+  // 🚀 批量检查账户临时不可用状态（单次 pipeline TTL）
+  // 语义与 upstreamErrorHelper.isTempUnavailable 一致：
+  //   ttl === -2 → 不存在 → false；ttl === -1 → 无 TTL 的异常键，自动清理 → false；ttl > 0 → true
+  // @returns {Promise<Map<string, boolean>>}
+  async batchIsTempUnavailable(accountIds, accountType) {
+    const ids = Array.isArray(accountIds) ? accountIds : []
+    const result = new Map()
+    if (ids.length === 0) {
+      return result
+    }
+    const keys = ids.map((id) => `temp_unavailable:${accountType}:${id}`)
+    try {
+      const pipeline = this.client.pipeline()
+      keys.forEach((key) => pipeline.ttl(key))
+      const ttlResults = await pipeline.exec()
+      const orphanKeys = []
+      ids.forEach((id, index) => {
+        const [err, ttl] = ttlResults[index]
+        if (err) {
+          result.set(id, false)
+          return
+        }
+        if (ttl === -1) {
+          orphanKeys.push(keys[index])
+          result.set(id, false)
+          return
+        }
+        result.set(id, ttl > 0)
+      })
+      if (orphanKeys.length > 0) {
+        logger.warn(
+          `⚠️ [UpstreamError] Found ${orphanKeys.length} temp_unavailable key(s) without TTL (${accountType}), auto-clearing`
+        )
+        await this.client.del(...orphanKeys)
+      }
+    } catch (error) {
+      logger.error(`❌ Failed to batch check temp unavailable status (${accountType}):`, error)
+      ids.forEach((id) => {
+        if (!result.has(id)) {
+          result.set(id, false)
+        }
+      })
+    }
+    return result
   }
 
   // 🔧 并发管理方法（用于管理员手动清理）

@@ -8,6 +8,20 @@ const requestDetailService = require('./requestDetailService')
 const { isClaudeFamilyModel } = require('../utils/modelHelper')
 const { finalizeRequestDetailMeta } = require('../utils/requestDetailHelper')
 const requestBodyRuleService = require('./requestBodyRuleService')
+const hotPathCache = require('../utils/hotPathCache')
+
+// 🚀 已解析 API Key 元数据缓存（hash -> 解析后的静态配置模板，短 TTL + singleflight）
+// 避免并发请求在 validateApiKey 中重复执行 HGET + HGETALL + 6×JSON.parse
+const apiKeyParsedCache = hotPathCache.createCache('apikey:parsed', {
+  ttlMs: 3000,
+  ttlEnv: 'HOT_CACHE_APIKEY_TTL_MS',
+  maxEntries: 20000
+})
+const serviceKeyIdToHashes = new Map()
+const lastUsedWriteThrottle = hotPathCache.createThrottle('apikey:service:lastUsedAt', {
+  intervalMs: 15000,
+  intervalEnv: 'HOT_CACHE_LAST_USED_INTERVAL_MS'
+})
 
 const ACCOUNT_TYPE_CONFIG = {
   claude: { prefix: 'claude:account:' },
@@ -170,6 +184,189 @@ function parseOpenAIResponsesPayloadRules(rawRules) {
 class ApiKeyService {
   constructor() {
     this.prefix = config.security.apiKeyPrefix
+    this._pendingWrites = new Set()
+  }
+
+  // 🚀 失效已解析的 API Key 缓存（同时联动清理 redis 层的 lookup 与 cost 缓存）
+  invalidateKeyCache(keyId = null, hashedKey = null) {
+    if (hashedKey) {
+      apiKeyParsedCache.delete(hashedKey)
+    }
+    if (keyId === null || keyId === undefined) {
+      if (!hashedKey) {
+        apiKeyParsedCache.clear()
+        serviceKeyIdToHashes.clear()
+      }
+      if (typeof redis.invalidateApiKeyCache === 'function') {
+        redis.invalidateApiKeyCache(null, hashedKey)
+      }
+      return
+    }
+    const hashes = serviceKeyIdToHashes.get(keyId)
+    if (hashes) {
+      for (const h of hashes) {
+        apiKeyParsedCache.delete(h)
+      }
+      serviceKeyIdToHashes.delete(keyId)
+    } else if (!hashedKey) {
+      apiKeyParsedCache.clear()
+    }
+    if (typeof redis.invalidateApiKeyCache === 'function') {
+      redis.invalidateApiKeyCache(keyId, hashedKey)
+    }
+  }
+
+  // 等待后台异步的 lastUsedAt 写入全部落库（供测试或优雅停机调用）
+  async flushPendingWrites() {
+    if (this._pendingWrites.size === 0) {
+      return
+    }
+    await Promise.allSettled(Array.from(this._pendingWrites))
+  }
+
+  // 将原始 Redis Hash 数据解析为不可变静态模板（仅解析一次，返回时做浅拷贝防污染）
+  _buildParsedKeyEntry(keyData) {
+    let restrictedModels = []
+    try {
+      restrictedModels = keyData.restrictedModels ? JSON.parse(keyData.restrictedModels) : []
+    } catch (e) {
+      restrictedModels = []
+    }
+
+    let allowedClients = []
+    try {
+      allowedClients = keyData.allowedClients ? JSON.parse(keyData.allowedClients) : []
+    } catch (e) {
+      allowedClients = []
+    }
+
+    let tags = []
+    try {
+      tags = keyData.tags ? JSON.parse(keyData.tags) : []
+    } catch (e) {
+      tags = []
+    }
+
+    let serviceRates = {}
+    try {
+      serviceRates = keyData.serviceRates ? JSON.parse(keyData.serviceRates) : {}
+    } catch (e) {
+      serviceRates = {}
+    }
+
+    const openaiResponsesPayloadRules = parseOpenAIResponsesPayloadRules(
+      keyData.openaiResponsesPayloadRules
+    )
+    const permissions = normalizePermissions(keyData.permissions)
+    const expiresAtMs = keyData.expiresAt ? Date.parse(keyData.expiresAt) : null
+
+    const template = Object.freeze({
+      id: keyData.id,
+      name: keyData.name,
+      description: keyData.description,
+      createdAt: keyData.createdAt,
+      expiresAt: keyData.expiresAt,
+      claudeAccountId: keyData.claudeAccountId,
+      claudeConsoleAccountId: keyData.claudeConsoleAccountId,
+      geminiAccountId: keyData.geminiAccountId,
+      openaiAccountId: keyData.openaiAccountId,
+      azureOpenaiAccountId: keyData.azureOpenaiAccountId,
+      bedrockAccountId: keyData.bedrockAccountId,
+      droidAccountId: keyData.droidAccountId,
+      grokAccountId: keyData.grokAccountId,
+      permissions: Object.freeze(Array.isArray(permissions) ? [...permissions] : []),
+      tokenLimit: parseInt(keyData.tokenLimit),
+      concurrencyLimit: parseInt(keyData.concurrencyLimit || 0),
+      rateLimitWindow: parseInt(keyData.rateLimitWindow || 0),
+      rateLimitRequests: parseInt(keyData.rateLimitRequests || 0),
+      rateLimitCost: parseFloat(keyData.rateLimitCost || 0),
+      enableModelRestriction: keyData.enableModelRestriction === 'true',
+      restrictedModels: Object.freeze(Array.isArray(restrictedModels) ? [...restrictedModels] : []),
+      enableClientRestriction: keyData.enableClientRestriction === 'true',
+      allowedClients: Object.freeze(Array.isArray(allowedClients) ? [...allowedClients] : []),
+      dailyCostLimit: parseFloat(keyData.dailyCostLimit || 0),
+      totalCostLimit: parseFloat(keyData.totalCostLimit || 0),
+      weeklyOpusCostLimit: parseFloat(keyData.weeklyOpusCostLimit || 0),
+      weeklyResetDay: parseInt(keyData.weeklyResetDay || 1),
+      weeklyResetHour: parseInt(keyData.weeklyResetHour || 0),
+      tags: Object.freeze(Array.isArray(tags) ? [...tags] : []),
+      serviceRates: Object.freeze(
+        serviceRates && typeof serviceRates === 'object' ? { ...serviceRates } : {}
+      ),
+      enableOpenAIResponsesCodexAdaptation: parseBooleanWithDefault(
+        keyData.enableOpenAIResponsesCodexAdaptation,
+        true
+      ),
+      enableOpenAIResponsesPayloadRules: parseBooleanWithDefault(
+        keyData.enableOpenAIResponsesPayloadRules,
+        false
+      ),
+      openaiResponsesPayloadRules: Object.freeze(
+        openaiResponsesPayloadRules.map((r) => Object.freeze({ ...r }))
+      )
+    })
+
+    return Object.freeze({
+      status: 'ok',
+      cacheable: true,
+      userId: keyData.userId || '',
+      expiresAtMs: Number.isNaN(expiresAtMs) ? null : expiresAtMs,
+      template
+    })
+  }
+
+  _materializeValidatedKeyData(template, costData) {
+    return {
+      ...template,
+      permissions: [...template.permissions],
+      restrictedModels: [...template.restrictedModels],
+      allowedClients: [...template.allowedClients],
+      tags: [...template.tags],
+      serviceRates: { ...template.serviceRates },
+      openaiResponsesPayloadRules: template.openaiResponsesPayloadRules.map((r) => ({ ...r })),
+      dailyCost: costData.dailyCost || 0,
+      totalCost: costData.totalCost || 0,
+      weeklyOpusCost: costData.weeklyOpusCost || 0
+    }
+  }
+
+  async _touchLastUsedAt(keyId, keyData) {
+    if (!lastUsedWriteThrottle.tryAcquire(keyId)) {
+      return false
+    }
+    const lastUsedAt = new Date().toISOString()
+    const doWrite = async () => {
+      try {
+        if (typeof redis.touchApiKeyLastUsedAt === 'function') {
+          await redis.touchApiKeyLastUsedAt(keyId, lastUsedAt, { force: true })
+        } else if (typeof redis.setApiKey === 'function' && keyData) {
+          keyData.lastUsedAt = lastUsedAt
+          await redis.setApiKey(keyId, keyData)
+        }
+        try {
+          const apiKeyIndexService = require('./apiKeyIndexService')
+          if (typeof apiKeyIndexService.updateLastUsedAt === 'function') {
+            await apiKeyIndexService.updateLastUsedAt(keyId, lastUsedAt)
+          }
+        } catch (err) {
+          // 索引更新失败不影响主流程
+        }
+      } catch (err) {
+        lastUsedWriteThrottle.release(keyId)
+        logger.warn(`⚠️ Failed to update lastUsedAt for key ${keyId}: ${err.message}`)
+      }
+    }
+
+    if (hotPathCache.isEnabled()) {
+      const pending = doWrite().finally(() => {
+        this._pendingWrites.delete(pending)
+      })
+      this._pendingWrites.add(pending)
+      return true
+    }
+
+    await doWrite()
+    return true
   }
 
   // 🔑 生成新的API Key
@@ -366,10 +563,47 @@ class ApiKeyService {
       // 计算API Key的哈希值
       const hashedKey = this._hashApiKey(apiKey)
 
-      // 通过哈希值直接查找API Key（性能优化）
-      const keyData = await redis.findApiKeyByHash(hashedKey)
+      // 通过哈希值直接查找并解析 API Key（短 TTL + singleflight 合并 Redis 查询与 JSON 解析）
+      const cacheScope = redis.client || redis.findApiKeyByHashCached || redis.findApiKeyByHash
+      let entry = await apiKeyParsedCache.getOrLoad(
+        hashedKey,
+        async () => {
+          const raw =
+            typeof redis.findApiKeyByHashCached === 'function'
+              ? await redis.findApiKeyByHashCached(hashedKey)
+              : await redis.findApiKeyByHash(hashedKey)
+          if (!raw) {
+            return { status: 'not_found', cacheable: false }
+          }
+          if (raw.isActive !== 'true') {
+            return { status: 'disabled', cacheable: false }
+          }
+          if (raw.expirationMode === 'activation' && raw.isActivated !== 'true') {
+            return { status: 'needs_activation', cacheable: false, raw: { ...raw } }
+          }
+          if (raw.id) {
+            if (serviceKeyIdToHashes.size > 50000) {
+              serviceKeyIdToHashes.clear()
+            }
+            let set = serviceKeyIdToHashes.get(raw.id)
+            if (!set) {
+              set = new Set()
+              serviceKeyIdToHashes.set(raw.id, set)
+            }
+            set.add(hashedKey)
+            if (typeof redis.registerApiKeyHashMapping === 'function') {
+              redis.registerApiKeyHashMapping(raw.id, hashedKey)
+            }
+          }
+          return this._buildParsedKeyEntry(raw)
+        },
+        {
+          scope: cacheScope,
+          shouldCache: (val) => Boolean(val && val.cacheable)
+        }
+      )
 
-      if (!keyData) {
+      if (entry.status === 'not_found') {
         // ⚠️ 警告：映射表查找失败，可能是竞态条件或映射表损坏
         logger.warn(
           `⚠️ API key not found in hash map: ${hashedKey.substring(0, 16)}... (possible race condition or corrupted hash map)`
@@ -377,19 +611,17 @@ class ApiKeyService {
         return { valid: false, error: 'API key not found' }
       }
 
-      // 检查是否激活
-      if (keyData.isActive !== 'true') {
+      if (entry.status === 'disabled') {
         return { valid: false, error: 'API key is disabled' }
       }
 
-      // 处理激活逻辑（仅在 activation 模式下）
-      if (keyData.expirationMode === 'activation' && keyData.isActivated !== 'true') {
-        // 首次使用，需要激活
+      // 处理激活逻辑（仅在 activation 模式下首次使用时进入，不走缓存）
+      if (entry.status === 'needs_activation') {
+        const keyData = entry.raw
         const now = new Date()
         const activationPeriod = parseInt(keyData.activationDays || 30) // 默认30
         const activationUnit = keyData.activationUnit || 'days' // 默认天
 
-        // 根据单位计算过期时间
         let milliseconds
         if (activationUnit === 'hours') {
           milliseconds = activationPeriod * 60 * 60 * 1000 // 小时转毫秒
@@ -398,33 +630,34 @@ class ApiKeyService {
         }
 
         const expiresAt = new Date(now.getTime() + milliseconds)
-
-        // 更新激活状态和过期时间
         keyData.isActivated = 'true'
         keyData.activatedAt = now.toISOString()
         keyData.expiresAt = expiresAt.toISOString()
         keyData.lastUsedAt = now.toISOString()
 
-        // 保存到Redis
         await redis.setApiKey(keyData.id, keyData)
+        this.invalidateKeyCache(keyData.id, hashedKey)
 
         logger.success(
           `🔓 API key activated: ${keyData.id} (${
             keyData.name
           }), will expire in ${activationPeriod} ${activationUnit} at ${expiresAt.toISOString()}`
         )
+        entry = this._buildParsedKeyEntry(keyData)
       }
 
-      // 检查是否过期
-      if (keyData.expiresAt && new Date() > new Date(keyData.expiresAt)) {
+      const { template } = entry
+
+      // 实时检查是否过期（即使命中缓存也能毫秒级精确过期）
+      if (entry.expiresAtMs !== null && Date.now() > entry.expiresAtMs) {
         return { valid: false, error: 'API key has expired' }
       }
 
       // 如果API Key属于某个用户，检查用户是否被禁用
-      if (keyData.userId) {
+      if (entry.userId) {
         try {
           const userService = require('./userService')
-          const user = await userService.getUserById(keyData.userId, false)
+          const user = await userService.getUserById(entry.userId, false)
           if (!user || !user.isActive) {
             return { valid: false, error: 'User account is disabled' }
           }
@@ -435,119 +668,50 @@ class ApiKeyService {
       }
 
       // 按需获取费用统计（仅在有限制时查询，减少 Redis 调用）
-      const dailyCostLimit = parseFloat(keyData.dailyCostLimit || 0)
-      const totalCostLimit = parseFloat(keyData.totalCostLimit || 0)
-      const weeklyOpusCostLimit = parseFloat(keyData.weeklyOpusCostLimit || 0)
+      const { dailyCostLimit, totalCostLimit, weeklyOpusCostLimit } = template
 
-      const costQueries = []
-      if (dailyCostLimit > 0) {
-        costQueries.push(redis.getDailyCost(keyData.id).then((v) => ({ dailyCost: v || 0 })))
-      }
-      if (totalCostLimit > 0) {
-        costQueries.push(redis.getCostStats(keyData.id).then((v) => ({ totalCost: v?.total || 0 })))
-      }
-      if (weeklyOpusCostLimit > 0) {
-        const resetDay = parseInt(keyData.weeklyResetDay || 1)
-        const resetHour = parseInt(keyData.weeklyResetHour || 0)
-        costQueries.push(
-          redis
-            .getWeeklyOpusCost(keyData.id, resetDay, resetHour)
-            .then((v) => ({ weeklyOpusCost: v || 0 }))
-        )
-      }
-
-      const costData =
-        costQueries.length > 0 ? Object.assign({}, ...(await Promise.all(costQueries))) : {}
-
-      // 更新最后使用时间（优化：只在实际API调用时更新，而不是验证时）
-      // 注意：lastUsedAt的更新已移至recordUsage方法中
-
-      logger.api(`🔓 API key validated successfully: ${keyData.id}`)
-
-      // 解析限制模型数据
-      let restrictedModels = []
-      try {
-        restrictedModels = keyData.restrictedModels ? JSON.parse(keyData.restrictedModels) : []
-      } catch (e) {
-        restrictedModels = []
-      }
-
-      // 解析允许的客户端
-      let allowedClients = []
-      try {
-        allowedClients = keyData.allowedClients ? JSON.parse(keyData.allowedClients) : []
-      } catch (e) {
-        allowedClients = []
+      let costData = {}
+      if (dailyCostLimit > 0 || totalCostLimit > 0 || weeklyOpusCostLimit > 0) {
+        const snapshotFn =
+          typeof redis.getApiKeyCostSnapshotCached === 'function'
+            ? redis.getApiKeyCostSnapshotCached.bind(redis)
+            : typeof redis.getApiKeyCostSnapshot === 'function'
+              ? redis.getApiKeyCostSnapshot.bind(redis)
+              : null
+        if (snapshotFn) {
+          costData = await snapshotFn(template.id, {
+            daily: dailyCostLimit > 0,
+            total: totalCostLimit > 0,
+            weekly: weeklyOpusCostLimit > 0,
+            resetDay: template.weeklyResetDay,
+            resetHour: template.weeklyResetHour
+          })
+        } else {
+          const costQueries = []
+          if (dailyCostLimit > 0) {
+            costQueries.push(redis.getDailyCost(template.id).then((v) => ({ dailyCost: v || 0 })))
+          }
+          if (totalCostLimit > 0) {
+            costQueries.push(
+              redis.getCostStats(template.id).then((v) => ({ totalCost: v?.total || 0 }))
+            )
+          }
+          if (weeklyOpusCostLimit > 0) {
+            costQueries.push(
+              redis
+                .getWeeklyOpusCost(template.id, template.weeklyResetDay, template.weeklyResetHour)
+                .then((v) => ({ weeklyOpusCost: v || 0 }))
+            )
+          }
+          costData = Object.assign({}, ...(await Promise.all(costQueries)))
+        }
       }
 
-      // 解析标签
-      let tags = []
-      try {
-        tags = keyData.tags ? JSON.parse(keyData.tags) : []
-      } catch (e) {
-        tags = []
-      }
-
-      // 解析 serviceRates
-      let serviceRates = {}
-      try {
-        serviceRates = keyData.serviceRates ? JSON.parse(keyData.serviceRates) : {}
-      } catch (e) {
-        // 解析失败使用默认值
-      }
-
-      const openaiResponsesPayloadRules = parseOpenAIResponsesPayloadRules(
-        keyData.openaiResponsesPayloadRules
-      )
-      const enableOpenAIResponsesCodexAdaptation = parseBooleanWithDefault(
-        keyData.enableOpenAIResponsesCodexAdaptation,
-        true
-      )
-      const enableOpenAIResponsesPayloadRules = parseBooleanWithDefault(
-        keyData.enableOpenAIResponsesPayloadRules,
-        false
-      )
+      logger.api(`🔓 API key validated successfully: ${template.id}`)
 
       return {
         valid: true,
-        keyData: {
-          id: keyData.id,
-          name: keyData.name,
-          description: keyData.description,
-          createdAt: keyData.createdAt,
-          expiresAt: keyData.expiresAt,
-          claudeAccountId: keyData.claudeAccountId,
-          claudeConsoleAccountId: keyData.claudeConsoleAccountId,
-          geminiAccountId: keyData.geminiAccountId,
-          openaiAccountId: keyData.openaiAccountId,
-          azureOpenaiAccountId: keyData.azureOpenaiAccountId,
-          bedrockAccountId: keyData.bedrockAccountId, // 添加 Bedrock 账号ID
-          droidAccountId: keyData.droidAccountId,
-          grokAccountId: keyData.grokAccountId,
-          permissions: normalizePermissions(keyData.permissions),
-          tokenLimit: parseInt(keyData.tokenLimit),
-          concurrencyLimit: parseInt(keyData.concurrencyLimit || 0),
-          rateLimitWindow: parseInt(keyData.rateLimitWindow || 0),
-          rateLimitRequests: parseInt(keyData.rateLimitRequests || 0),
-          rateLimitCost: parseFloat(keyData.rateLimitCost || 0), // 新增：速率限制费用字段
-          enableModelRestriction: keyData.enableModelRestriction === 'true',
-          restrictedModels,
-          enableClientRestriction: keyData.enableClientRestriction === 'true',
-          allowedClients,
-          dailyCostLimit,
-          totalCostLimit,
-          weeklyOpusCostLimit,
-          dailyCost: costData.dailyCost || 0,
-          totalCost: costData.totalCost || 0,
-          weeklyOpusCost: costData.weeklyOpusCost || 0,
-          weeklyResetDay: parseInt(keyData.weeklyResetDay || 1),
-          weeklyResetHour: parseInt(keyData.weeklyResetHour || 0),
-          tags,
-          serviceRates,
-          enableOpenAIResponsesCodexAdaptation,
-          enableOpenAIResponsesPayloadRules,
-          openaiResponsesPayloadRules
-        }
+        keyData: this._materializeValidatedKeyData(template, costData)
       }
     } catch (error) {
       logger.error('❌ API key validation error:', error)
@@ -566,7 +730,11 @@ class ApiKeyService {
       const hashedKey = this._hashApiKey(apiKey)
 
       // 通过哈希值直接查找API Key（性能优化）
-      const keyData = await redis.findApiKeyByHash(hashedKey)
+      // 🚀 热路径：短 TTL（默认 3s）进程内缓存 + singleflight，写入时即时失效；返回浅拷贝
+      const keyData =
+        typeof redis.findApiKeyByHashCached === 'function'
+          ? await redis.findApiKeyByHashCached(hashedKey)
+          : await redis.findApiKeyByHash(hashedKey)
 
       if (!keyData) {
         return { valid: false, error: 'API key not found' }
@@ -1414,6 +1582,7 @@ class ApiKeyService {
       // 传递hashedKey以确保映射表一致性
       // keyData.apiKey 存储的就是 hashedKey（见generateApiKey第123行）
       await redis.setApiKey(keyId, updatedData, keyData.apiKey)
+      this.invalidateKeyCache(keyId, keyData.apiKey)
 
       // 同步更新 API Key 索引
       try {
@@ -1461,6 +1630,7 @@ class ApiKeyService {
       if (keyData.apiKey) {
         await redis.deleteApiKeyHash(keyData.apiKey)
       }
+      this.invalidateKeyCache(keyId, keyData.apiKey)
 
       // 从费用排序索引中移除
       try {
@@ -1537,6 +1707,7 @@ class ApiKeyService {
           isActive: 'true'
         })
       }
+      this.invalidateKeyCache(keyId, keyData.apiKey)
 
       // 重新添加到费用排序索引
       try {
@@ -1616,6 +1787,7 @@ class ApiKeyService {
 
       // 删除API Key本身
       await redis.deleteApiKey(keyId)
+      this.invalidateKeyCache(keyId, keyData.apiKey)
 
       logger.success(`🗑️ Permanently deleted API key: ${keyId}`)
 
@@ -1703,71 +1875,68 @@ class ApiKeyService {
       }
 
       // 计算费用（应用服务倍率）
+      // 🚀 只读取一次 API Key 数据，供倍率计算 / Opus 周费用 / lastUsedAt 共用（原为 3 次 HGETALL + 整个 Hash 回写）
+      const keyData = await redis.getApiKey(keyId)
       const realCost = costInfo.costs.total
       let ratedCost = realCost
       if (realCost > 0) {
         const service = serviceRatesService.getService(accountType, model)
-        ratedCost = await this.calculateRatedCost(keyId, service, realCost)
+        ratedCost = await this.calculateRatedCost(keyId, service, realCost, keyData)
       }
 
+      const keyExists = keyData && Object.keys(keyData).length > 0
+      const writes = []
+
       // 记录API Key级别的使用统计（包含费用）
-      await redis.incrementTokenUsage(
-        keyId,
-        totalTokens,
-        inputTokens,
-        outputTokens,
-        cacheCreateTokens,
-        cacheReadTokens,
-        model,
-        0, // ephemeral5mTokens - 暂时为0，后续处理
-        0, // ephemeral1hTokens - 暂时为0，后续处理
-        isLongContextRequest,
-        realCost,
-        ratedCost
+      writes.push(
+        redis.incrementTokenUsage(
+          keyId,
+          totalTokens,
+          inputTokens,
+          outputTokens,
+          cacheCreateTokens,
+          cacheReadTokens,
+          model,
+          0, // ephemeral5mTokens - 暂时为0，后续处理
+          0, // ephemeral1hTokens - 暂时为0，后续处理
+          isLongContextRequest,
+          realCost,
+          ratedCost
+        )
       )
 
       // 记录费用统计到每日/每月汇总
       if (realCost > 0) {
-        await redis.incrementDailyCost(keyId, ratedCost, realCost)
+        writes.push(redis.incrementDailyCost(keyId, ratedCost, realCost))
         logger.database(
           `💰 Recorded cost for ${keyId}: rated=$${ratedCost.toFixed(6)}, real=$${realCost.toFixed(6)}, model: ${model}`
         )
 
         // 记录 Opus 周费用（如果适用）
-        await this.recordOpusCost(keyId, ratedCost, realCost, model, accountType)
+        writes.push(this.recordOpusCost(keyId, ratedCost, realCost, model, accountType, keyData))
       } else {
         logger.debug(`💰 No cost recorded for ${keyId} - zero cost for model: ${model}`)
       }
 
-      // 获取API Key数据以确定关联的账户
-      const keyData = await redis.getApiKey(keyId)
-      if (keyData && Object.keys(keyData).length > 0) {
-        // 更新最后使用时间
-        const lastUsedAt = new Date().toISOString()
-        keyData.lastUsedAt = lastUsedAt
-        await redis.setApiKey(keyId, keyData)
-
-        // 同步更新 lastUsedAt 索引
-        try {
-          const apiKeyIndexService = require('./apiKeyIndexService')
-          await apiKeyIndexService.updateLastUsedAt(keyId, lastUsedAt)
-        } catch (err) {
-          // 索引更新失败不影响主流程
-        }
+      if (keyExists) {
+        // 更新最后使用时间（节流：同一 Key 默认每 15s 最多写一次，只写 lastUsedAt 字段）
+        writes.push(this._touchLastUsedAt(keyId, keyData))
 
         // 记录账户级别的使用统计（只统计实际处理请求的账户）
         if (accountId) {
-          await redis.incrementAccountUsage(
-            accountId,
-            totalTokens,
-            inputTokens,
-            outputTokens,
-            cacheCreateTokens,
-            cacheReadTokens,
-            0, // ephemeral5mTokens - recordUsage 不含详细缓存数据
-            0, // ephemeral1hTokens - recordUsage 不含详细缓存数据
-            model,
-            isLongContextRequest
+          writes.push(
+            redis.incrementAccountUsage(
+              accountId,
+              totalTokens,
+              inputTokens,
+              outputTokens,
+              cacheCreateTokens,
+              cacheReadTokens,
+              0, // ephemeral5mTokens - recordUsage 不含详细缓存数据
+              0, // ephemeral1hTokens - recordUsage 不含详细缓存数据
+              model,
+              isLongContextRequest
+            )
           )
           logger.database(
             `📊 Recorded account usage: ${accountId} - ${totalTokens} tokens (API Key: ${keyId})`
@@ -1803,7 +1972,11 @@ class ApiKeyService {
         isLongContext: isLongContextRequest
       }
 
-      await redis.addUsageRecord(keyId, usageRecord)
+      writes.push(redis.addUsageRecord(keyId, usageRecord))
+      await Promise.all(writes)
+      if (realCost > 0 && typeof redis.invalidateApiKeyCostCache === 'function') {
+        redis.invalidateApiKeyCostCache(keyId)
+      }
       this._captureRequestDetail(keyId, usageRecord, finalizedRequestMeta).catch((captureError) => {
         logger.warn(`⚠️ Failed to schedule request detail capture: ${captureError.message}`)
       })
@@ -1829,7 +2002,7 @@ class ApiKeyService {
   // 📊 记录 Opus 模型费用（仅限 claude 和 claude-console 账户，支持自定义重置周期）
   // ratedCost: 倍率后的成本（用于限额校验）
   // realCost: 真实成本（用于对账），如果不传则等于 ratedCost
-  async recordOpusCost(keyId, ratedCost, realCost, model, accountType) {
+  async recordOpusCost(keyId, ratedCost, realCost, model, accountType, preloadedKeyData = null) {
     try {
       // 判断是否为 Claude 系列模型（包含 Bedrock 格式等）
       if (!isClaudeFamilyModel(model)) {
@@ -1843,8 +2016,8 @@ class ApiKeyService {
         return // 不是 claude 账户，直接返回
       }
 
-      // 获取 key 的重置配置
-      const keyData = await redis.getApiKey(keyId)
+      // 获取 key 的重置配置（若外层已读取则直接复用，省去一次 HGETALL）
+      const keyData = preloadedKeyData || (await redis.getApiKey(keyId))
       const resetDay = parseInt(keyData?.weeklyResetDay || 1)
       const resetHour = parseInt(keyData?.weeklyResetHour || 0)
 
@@ -1933,44 +2106,59 @@ class ApiKeyService {
       }
 
       // 计算费用（应用服务倍率）- 需要在 incrementTokenUsage 之前计算
+      // 🚀 只读取一次 API Key 数据，供倍率计算 / Opus 周费用 / lastUsedAt / 计费事件共用
+      const keyData = await redis.getApiKey(keyId)
       const realCostWithDetails = costInfo.totalCost || 0
       let ratedCostWithDetails = realCostWithDetails
       if (realCostWithDetails > 0) {
         const service = serviceRatesService.getService(accountType, model)
-        ratedCostWithDetails = await this.calculateRatedCost(keyId, service, realCostWithDetails)
+        ratedCostWithDetails = await this.calculateRatedCost(
+          keyId,
+          service,
+          realCostWithDetails,
+          keyData
+        )
       }
 
+      const keyExists = keyData && Object.keys(keyData).length > 0
+      const writes = []
+
       // 记录API Key级别的使用统计（包含费用）
-      await redis.incrementTokenUsage(
-        keyId,
-        totalTokens,
-        inputTokens,
-        outputTokens,
-        cacheCreateTokens,
-        cacheReadTokens,
-        model,
-        ephemeral5mTokens,
-        ephemeral1hTokens,
-        costInfo.isLongContextRequest || false,
-        realCostWithDetails,
-        ratedCostWithDetails
+      writes.push(
+        redis.incrementTokenUsage(
+          keyId,
+          totalTokens,
+          inputTokens,
+          outputTokens,
+          cacheCreateTokens,
+          cacheReadTokens,
+          model,
+          ephemeral5mTokens,
+          ephemeral1hTokens,
+          costInfo.isLongContextRequest || false,
+          realCostWithDetails,
+          ratedCostWithDetails
+        )
       )
 
       // 记录费用到每日/每月汇总
       if (realCostWithDetails > 0) {
         // 记录倍率成本和真实成本
-        await redis.incrementDailyCost(keyId, ratedCostWithDetails, realCostWithDetails)
+        writes.push(redis.incrementDailyCost(keyId, ratedCostWithDetails, realCostWithDetails))
         logger.database(
           `💰 Recorded cost for ${keyId}: rated=$${ratedCostWithDetails.toFixed(6)}, real=$${realCostWithDetails.toFixed(6)}, model: ${model}`
         )
 
         // 记录 Opus 周费用（如果适用，也应用倍率）
-        await this.recordOpusCost(
-          keyId,
-          ratedCostWithDetails,
-          realCostWithDetails,
-          model,
-          accountType
+        writes.push(
+          this.recordOpusCost(
+            keyId,
+            ratedCostWithDetails,
+            realCostWithDetails,
+            model,
+            accountType,
+            keyData
+          )
         )
 
         // 记录详细的缓存费用（如果有）
@@ -1993,35 +2181,25 @@ class ApiKeyService {
         }
       }
 
-      // 获取API Key数据以确定关联的账户
-      const keyData = await redis.getApiKey(keyId)
-      if (keyData && Object.keys(keyData).length > 0) {
-        // 更新最后使用时间
-        const lastUsedAt = new Date().toISOString()
-        keyData.lastUsedAt = lastUsedAt
-        await redis.setApiKey(keyId, keyData)
-
-        // 同步更新 lastUsedAt 索引
-        try {
-          const apiKeyIndexService = require('./apiKeyIndexService')
-          await apiKeyIndexService.updateLastUsedAt(keyId, lastUsedAt)
-        } catch (err) {
-          // 索引更新失败不影响主流程
-        }
+      if (keyExists) {
+        // 更新最后使用时间（节流：同一 Key 默认每 15s 最多写一次，异步非阻塞）
+        writes.push(this._touchLastUsedAt(keyId, keyData))
 
         // 记录账户级别的使用统计（只统计实际处理请求的账户）
         if (accountId) {
-          await redis.incrementAccountUsage(
-            accountId,
-            totalTokens,
-            inputTokens,
-            outputTokens,
-            cacheCreateTokens,
-            cacheReadTokens,
-            ephemeral5mTokens,
-            ephemeral1hTokens,
-            model,
-            costInfo.isLongContextRequest || false
+          writes.push(
+            redis.incrementAccountUsage(
+              accountId,
+              totalTokens,
+              inputTokens,
+              outputTokens,
+              cacheCreateTokens,
+              cacheReadTokens,
+              ephemeral5mTokens,
+              ephemeral1hTokens,
+              model,
+              costInfo.isLongContextRequest || false
+            )
           )
           logger.database(
             `📊 Recorded account usage: ${accountId} - ${totalTokens} tokens (API Key: ${keyId})`
@@ -2076,7 +2254,11 @@ class ApiKeyService {
         isLongContext: costInfo.isLongContextRequest || false
       }
 
-      await redis.addUsageRecord(keyId, usageRecord)
+      writes.push(redis.addUsageRecord(keyId, usageRecord))
+      await Promise.all(writes)
+      if (realCostWithDetails > 0 && typeof redis.invalidateApiKeyCostCache === 'function') {
+        redis.invalidateApiKeyCostCache(keyId)
+      }
       this._captureRequestDetail(keyId, usageRecord, finalizedRequestMeta).catch((captureError) => {
         logger.warn(`⚠️ Failed to schedule request detail capture: ${captureError.message}`)
       })
@@ -2511,6 +2693,8 @@ class ApiKeyService {
 
       // 保存新数据并建立新的哈希映射
       await redis.setApiKey(keyId, updatedKeyData, newHashedKey)
+      this.invalidateKeyCache(keyId, oldHashedKey)
+      this.invalidateKeyCache(keyId, newHashedKey)
 
       logger.info(`🔄 Regenerated API key: ${existingKey.name} (${keyId})`)
 
@@ -2537,6 +2721,7 @@ class ApiKeyService {
       // 删除key数据和哈希映射
       await redis.deleteApiKey(keyId)
       await redis.deleteApiKeyHash(keyData.apiKey)
+      this.invalidateKeyCache(keyId, keyData.apiKey)
 
       logger.info(`🗑️ Deleted API key: ${keyData.name} (${keyId})`)
       return true
@@ -2725,13 +2910,13 @@ class ApiKeyService {
    * @param {number} realCost - 真实成本（USD）
    * @returns {Promise<number>} 应用倍率后的费用
    */
-  async calculateRatedCost(keyId, service, realCost) {
+  async calculateRatedCost(keyId, service, realCost, preloadedKeyData = null) {
     try {
       // 获取全局倍率
       const globalRate = await serviceRatesService.getServiceRate(service)
 
-      // 获取 Key 倍率
-      const keyData = await redis.getApiKey(keyId)
+      // 获取 Key 倍率（若外层已读取则直接复用，省去一次 HGETALL）
+      const keyData = preloadedKeyData || (await redis.getApiKey(keyId))
       let keyRates = {}
       try {
         keyRates = JSON.parse(keyData?.serviceRates || '{}')
@@ -2766,6 +2951,7 @@ class ApiKeyService {
       const newLimit = currentLimit + amount
 
       await redis.client.hset(`apikey:${keyId}`, 'totalCostLimit', String(newLimit))
+      this.invalidateKeyCache(keyId, keyData.apiKey)
 
       logger.success(`💰 Added $${amount} to key ${keyId}, new limit: $${newLimit}`)
 
@@ -2799,6 +2985,7 @@ class ApiKeyService {
       const newLimit = Math.max(currentLimit - amount, minLimit)
 
       await redis.client.hset(`apikey:${keyId}`, 'totalCostLimit', String(newLimit))
+      this.invalidateKeyCache(keyId, keyData.apiKey)
 
       logger.success(`💸 Deducted $${actualDeducted} from key ${keyId}, new limit: $${newLimit}`)
 
