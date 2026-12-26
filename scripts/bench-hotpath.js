@@ -12,12 +12,15 @@
  *   3. headerFilter request header filtering throughput (ops/sec across Claude & OpenAI header filters)
  *   4. ClientValidators pure protocol/header validation throughput (ops/sec & ns/op across ClaudeCode & CodexCli)
  *   5. pricingService / costCalculator cost calculation throughput (ops/sec across Claude & OpenAI models)
- *   6. Local HTTP SSE relay Keep-Alive vs Non-Keep-Alive throughput & P50/P95 latency (warmup 20, measure 200 @ c=8)
- *   7. Full Hot-Path E2E SSE Relay (Auth + Account Scheduler + Header Filter + Upstream SSE + Usage Recording)
- *      backed by an in-memory command-counting Redis harness (req/s, P50/P95, Redis commands/req & RTTs/req)
+ *   6. dateHelper + logger.safeStringify hot-path formatting & serialization throughput (100,000 ops)
+ *   7. Local HTTP SSE relay Keep-Alive vs Non-Keep-Alive throughput, P50/P95 latency & CPU µs/req
+ *   8. Full Hot-Path E2E SSE Relay (Auth + Account Scheduler + Header Filter + Upstream SSE + Usage Recording)
+ *      with CPU µs/req, Redis commands/req & RTTs/req, and Startup / In-Flight Heap & RSS memory profiling
  */
 
 'use strict'
+
+const STARTUP_BASELINE_MEMORY_RAW = process.memoryUsage()
 
 process.env.NODE_ENV = process.env.BENCH_NODE_ENV || 'production'
 process.env.LOG_LEVEL = 'error'
@@ -65,6 +68,8 @@ for (const method of [
 }
 
 const LRUCache = require('../src/utils/lruCache')
+const { formatDateWithTimezone } = require('../src/utils/dateHelper')
+const performanceOptimizer = require('../src/utils/performanceOptimizer')
 const { IncrementalSSEParser, SSELineSplitter } = require('../src/utils/sseParser')
 const { filterForClaude, filterForOpenAI } = require('../src/utils/headerFilter')
 const ClaudeCodeValidator = require('../src/validators/clients/claudeCodeValidator')
@@ -773,6 +778,72 @@ function round(val, digits = 2) {
   return Math.round(val * factor) / factor
 }
 
+function bytesToMB(bytes) {
+  return round(bytes / (1024 * 1024), 2)
+}
+
+function maybeRunGC() {
+  if (typeof global.gc === 'function') {
+    global.gc()
+    return true
+  }
+  return false
+}
+
+function formatMemoryUsage(mem) {
+  return {
+    rssMB: bytesToMB(mem.rss),
+    heapUsedMB: bytesToMB(mem.heapUsed),
+    heapTotalMB: bytesToMB(mem.heapTotal),
+    externalMB: bytesToMB(mem.external),
+    arrayBuffersMB: bytesToMB(mem.arrayBuffers || 0)
+  }
+}
+
+function measureAppMemoryProfile() {
+  const baseline = formatMemoryUsage(STARTUP_BASELINE_MEMORY_RAW)
+  // Silence any module load console chatter while loading full Express app graph
+  let suppressConsole = true
+  const prevLog = console.log
+  console.log = (...args) => {
+    if (!suppressConsole) {
+      prevLog(...args)
+    }
+  }
+  try {
+    require('../src/app')
+  } finally {
+    suppressConsole = false
+    console.log = prevLog
+  }
+
+  const gcExposed = maybeRunGC()
+  const afterAppLoad = formatMemoryUsage(process.memoryUsage())
+  const streamAgent = performanceOptimizer.getHttpsAgentForStream()
+  const directHttpsAgent = ProxyHelper.getDefaultHttpsAgent()
+
+  return {
+    gcExposed,
+    baseline,
+    afterAppLoad,
+    appLoadDelta: {
+      rssDeltaMB: round(afterAppLoad.rssMB - baseline.rssMB, 2),
+      heapUsedDeltaMB: round(afterAppLoad.heapUsedMB - baseline.heapUsedMB, 2)
+    },
+    socketPools: {
+      streamMaxSockets: streamAgent.maxSockets,
+      streamMaxFreeSockets: streamAgent.maxFreeSockets,
+      streamScheduling: streamAgent.scheduling,
+      streamFreeSocketTimeoutMs: streamAgent.options && streamAgent.options.freeSocketTimeout,
+      directMaxSockets: directHttpsAgent.maxSockets,
+      directMaxFreeSockets: directHttpsAgent.maxFreeSockets,
+      directScheduling: directHttpsAgent.scheduling,
+      directFreeSocketTimeoutMs:
+        directHttpsAgent.options && directHttpsAgent.options.freeSocketTimeout
+    }
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Benchmark 1: LRUCache Throughput (100,000 mixed get/set ops)
 // ---------------------------------------------------------------------------
@@ -1130,6 +1201,74 @@ function benchCostCalculator() {
 }
 
 // ---------------------------------------------------------------------------
+// Benchmark 6: dateHelper + logger.safeStringify Throughput (100,000 ops)
+// ---------------------------------------------------------------------------
+
+function benchDateAndLogger() {
+  const safeStringify =
+    typeof logger.safeStringify === 'function' ? logger.safeStringify : (v) => JSON.stringify(v)
+
+  const sampleEntry = {
+    ts: '',
+    lvl: 'info',
+    msg: '🟢 POST /v1/messages - 200 (14ms)',
+    type: 'request',
+    method: 'POST',
+    url: '/v1/messages',
+    status: 200,
+    duration: 14,
+    requestId: 'req_01J9Z8K4M2N6P8Q0R2S4T6V8',
+    apiKeyId: 'bench-key-001',
+    accountId: 'bench-claude-acc-1',
+    model: 'claude-sonnet-5-6'
+  }
+
+  // Warmup: 10,000 combined calls
+  for (let i = 0; i < 10000; i++) {
+    sampleEntry.ts = formatDateWithTimezone(undefined, false)
+    safeStringify(sampleEntry)
+  }
+
+  const totalOps = 100000
+  let dateChars = 0
+  const dateStart = process.hrtime.bigint()
+  for (let i = 0; i < totalOps; i++) {
+    dateChars += formatDateWithTimezone(undefined, false).length
+  }
+  const dateDurationMs = hrMs(dateStart)
+
+  sampleEntry.ts = formatDateWithTimezone(undefined, false)
+  let jsonChars = 0
+  const strStart = process.hrtime.bigint()
+  for (let i = 0; i < totalOps; i++) {
+    jsonChars += safeStringify(sampleEntry).length
+  }
+  const strDurationMs = hrMs(strStart)
+
+  let combinedChars = 0
+  const combinedStart = process.hrtime.bigint()
+  for (let i = 0; i < totalOps; i++) {
+    sampleEntry.ts = formatDateWithTimezone(undefined, false)
+    combinedChars += safeStringify(sampleEntry).length
+  }
+  const durationMs = hrMs(combinedStart)
+
+  return {
+    name: 'DateHelper + Logger safeStringify (100k log entries)',
+    ops: totalOps,
+    warmupOps: 10000,
+    durationMs: round(durationMs, 2),
+    opsPerSec: Math.round((totalOps / durationMs) * 1000),
+    nsPerOp: round((durationMs * 1e6) / totalOps, 1),
+    dateFormatOpsPerSec: Math.round((totalOps / Math.max(0.001, dateDurationMs)) * 1000),
+    dateFormatNsPerOp: round((dateDurationMs * 1e6) / totalOps, 1),
+    safeStringifyOpsPerSec: Math.round((totalOps / Math.max(0.001, strDurationMs)) * 1000),
+    safeStringifyNsPerOp: round((strDurationMs * 1e6) / totalOps, 1),
+    checksum: dateChars + jsonChars + combinedChars
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Local SSE Upstream + Concurrent Load Runner
 // ---------------------------------------------------------------------------
 
@@ -1162,9 +1301,26 @@ function closeServer(server) {
   })
 }
 
-async function runConcurrentRequests({ url, headers, bodyBuf, clientAgent, count, concurrency }) {
+async function runConcurrentRequests({
+  url,
+  headers,
+  bodyBuf,
+  clientAgent,
+  count,
+  concurrency,
+  trackMemory = false
+}) {
   const latencies = new Array(count)
   let cursor = 0
+  let completed = 0
+  let peakHeapUsedBytes = 0
+  let peakRssBytes = 0
+
+  if (trackMemory) {
+    const initMem = process.memoryUsage()
+    peakHeapUsedBytes = initMem.heapUsed
+    peakRssBytes = initMem.rss
+  }
 
   const sendOne = () =>
     new Promise((resolve, reject) => {
@@ -1207,23 +1363,59 @@ async function runConcurrentRequests({ url, headers, bodyBuf, clientAgent, count
   const workers = Array.from({ length: concurrency }, async () => {
     for (let idx = cursor++; idx < count; idx = cursor++) {
       latencies[idx] = await sendOne()
+      completed++
+      if (trackMemory && completed % 10 === 0) {
+        const sample = process.memoryUsage()
+        if (sample.heapUsed > peakHeapUsedBytes) {
+          peakHeapUsedBytes = sample.heapUsed
+        }
+        if (sample.rss > peakRssBytes) {
+          peakRssBytes = sample.rss
+        }
+      }
     }
   })
 
+  const startCpu = process.cpuUsage()
   const wallStart = process.hrtime.bigint()
   await Promise.all(workers)
   const wallMs = hrMs(wallStart)
+  const cpuDelta = process.cpuUsage(startCpu)
+  const cpuTotalUs = cpuDelta.user + cpuDelta.system
   const sorted = latencies.slice().sort((a, b) => a - b)
 
-  return {
+  if (trackMemory) {
+    const endMem = process.memoryUsage()
+    if (endMem.heapUsed > peakHeapUsedBytes) {
+      peakHeapUsedBytes = endMem.heapUsed
+    }
+    if (endMem.rss > peakRssBytes) {
+      peakRssBytes = endMem.rss
+    }
+  }
+
+  const stats = {
     requests: count,
     concurrency,
     wallMs: round(wallMs, 2),
     reqPerSec: round((count / wallMs) * 1000, 1),
     p50Ms: round(percentile(sorted, 50), 2),
     p95Ms: round(percentile(sorted, 95), 2),
-    p99Ms: round(percentile(sorted, 99), 2)
+    p99Ms: round(percentile(sorted, 99), 2),
+    cpuUserUs: cpuDelta.user,
+    cpuSystemUs: cpuDelta.system,
+    cpuTotalUs,
+    cpuUsPerReq: round(cpuTotalUs / count, 1),
+    cpuUserUsPerReq: round(cpuDelta.user / count, 1),
+    cpuSystemUsPerReq: round(cpuDelta.system / count, 1)
   }
+
+  if (trackMemory) {
+    stats._peakHeapUsedBytes = peakHeapUsedBytes
+    stats._peakRssBytes = peakRssBytes
+  }
+
+  return stats
 }
 
 // ---------------------------------------------------------------------------
@@ -1609,16 +1801,38 @@ async function benchFullHotPathE2E() {
     })
 
     mockClient.resetCounts()
+    maybeRunGC()
+    const memBefore = process.memoryUsage()
 
-    // Measure: 200 requests @ concurrency 8
+    // Measure: 200 requests @ concurrency 8 with in-flight heap & CPU tracking
     const perf = await runConcurrentRequests({
       url: relayUrl,
       headers,
       bodyBuf,
       clientAgent,
       count: 200,
-      concurrency: 8
+      concurrency: 8,
+      trackMemory: true
     })
+
+    const peakHeapUsedBytes = Math.max(memBefore.heapUsed, perf._peakHeapUsedBytes || 0)
+    const peakRssBytes = Math.max(memBefore.rss, perf._peakRssBytes || 0)
+    delete perf._peakHeapUsedBytes
+    delete perf._peakRssBytes
+
+    maybeRunGC()
+    const memAfterGc = process.memoryUsage()
+
+    const e2eMemory = {
+      beforeRssMB: bytesToMB(memBefore.rss),
+      beforeHeapUsedMB: bytesToMB(memBefore.heapUsed),
+      peakRssMB: bytesToMB(peakRssBytes),
+      peakHeapUsedMB: bytesToMB(peakHeapUsedBytes),
+      peakHeapUsedDeltaMB: bytesToMB(Math.max(0, peakHeapUsedBytes - memBefore.heapUsed)),
+      afterGcRssMB: bytesToMB(memAfterGc.rss),
+      afterGcHeapUsedMB: bytesToMB(memAfterGc.heapUsed),
+      retainedHeapUsedDeltaMB: bytesToMB(memAfterGc.heapUsed - memBefore.heapUsed)
+    }
 
     return {
       name: 'Full Hot-Path E2E SSE Relay (Auth + Scheduler + Usage)',
@@ -1628,7 +1842,8 @@ async function benchFullHotPathE2E() {
       redisCommandsPerReq: round(mockClient.stats.commands / perf.requests, 2),
       redisRoundTripsTotal: mockClient.stats.roundTrips,
       redisRoundTripsPerReq: round(mockClient.stats.roundTrips / perf.requests, 2),
-      redisPipelineExecsPerReq: round(mockClient.stats.pipelineExecs / perf.requests, 2)
+      redisPipelineExecsPerReq: round(mockClient.stats.pipelineExecs / perf.requests, 2),
+      memory: e2eMemory
     }
   } finally {
     clientAgent.destroy()
@@ -1648,11 +1863,11 @@ function formatInt(n) {
 }
 
 function renderMarkdownReport(report) {
-  const { meta, microbenchmarks, relayComparison, hotPathE2E } = report
+  const { meta, memoryProfile, microbenchmarks, relayComparison, hotPathE2E } = report
   const lines = []
   lines.push(`# Claude Relay Service — Hot-Path Benchmark Report`)
   lines.push(
-    `- **Node.js**: \`${meta.nodeVersion}\` | **Platform**: \`${meta.platform}/${meta.arch}\` | **Total Suite Time**: \`${meta.suiteDurationMs} ms\``
+    `- **Node.js**: \`${meta.nodeVersion}\` | **Platform**: \`${meta.platform}/${meta.arch}\` | **GC Exposed**: \`${memoryProfile.gcExposed}\` | **Total Suite Time**: \`${meta.suiteDurationMs} ms\``
   )
   lines.push('')
   lines.push('## 1. CPU & Stream Microbenchmarks')
@@ -1673,24 +1888,46 @@ function renderMarkdownReport(report) {
   lines.push(
     `| ${microbenchmarks.costCalculator.name} | ${formatInt(microbenchmarks.costCalculator.ops)} (${formatInt(microbenchmarks.costCalculator.warmupOps)}) | **${formatInt(microbenchmarks.costCalculator.opsPerSec)} ops/s** | ${microbenchmarks.costCalculator.nsPerOp} ns/op |`
   )
+  lines.push(
+    `| ${microbenchmarks.dateAndLogger.name} | ${formatInt(microbenchmarks.dateAndLogger.ops)} (${formatInt(microbenchmarks.dateAndLogger.warmupOps)}) | **${formatInt(microbenchmarks.dateAndLogger.opsPerSec)} ops/s** | **${microbenchmarks.dateAndLogger.nsPerOp} ns/op** (date ${microbenchmarks.dateAndLogger.dateFormatNsPerOp} ns, stringify ${microbenchmarks.dateAndLogger.safeStringifyNsPerOp} ns) |`
+  )
   lines.push('')
   lines.push(
     '## 2. Simulated End-to-End Local HTTP SSE Relay (Warmup 20, Measure 200 @ Concurrency 8)'
   )
   lines.push(
-    '| Scenario | Requests (c=8) | Throughput | P50 Latency | P95 Latency | P99 Latency | Upstream Connections / Redis |'
+    '| Scenario | Requests (c=8) | Throughput | CPU Cost | P50 / P95 / P99 | Upstream Connections / Redis |'
   )
-  lines.push('| --- | ---: | ---: | ---: | ---: | ---: | --- |')
+  lines.push('| --- | ---: | ---: | ---: | ---: | --- |')
   const nka = relayComparison.noKeepAlive
   const ka = relayComparison.keepAlive
   lines.push(
-    `| ${nka.name} | ${nka.requests} (warmup ${nka.warmupRequests}) | **${nka.reqPerSec} req/s** | ${nka.p50Ms} ms | ${nka.p95Ms} ms | ${nka.p99Ms} ms | ${nka.upstreamConnections} TCP sockets |`
+    `| ${nka.name} | ${nka.requests} (warmup ${nka.warmupRequests}) | **${nka.reqPerSec} req/s** | ${nka.cpuUsPerReq} µs/req | ${nka.p50Ms} / ${nka.p95Ms} / ${nka.p99Ms} ms | ${nka.upstreamConnections} TCP sockets |`
   )
   lines.push(
-    `| ${ka.name} | ${ka.requests} (warmup ${ka.warmupRequests}) | **${ka.reqPerSec} req/s** (${relayComparison.speedupRatio}x) | **${ka.p50Ms} ms** | **${ka.p95Ms} ms** | ${ka.p99Ms} ms | **${ka.upstreamConnections} pooled sockets** (${ka.newConnectionsDuringMeasure} new during measure) |`
+    `| ${ka.name} | ${ka.requests} (warmup ${ka.warmupRequests}) | **${ka.reqPerSec} req/s** (${relayComparison.speedupRatio}x) | **${ka.cpuUsPerReq} µs/req** | **${ka.p50Ms}** / **${ka.p95Ms}** / ${ka.p99Ms} ms | **${ka.upstreamConnections} pooled sockets** (${ka.newConnectionsDuringMeasure} new during measure) |`
   )
   lines.push(
-    `| ${hotPathE2E.name} | ${hotPathE2E.requests} (warmup ${hotPathE2E.warmupRequests}) | **${hotPathE2E.reqPerSec} req/s** | **${hotPathE2E.p50Ms} ms** | **${hotPathE2E.p95Ms} ms** | ${hotPathE2E.p99Ms} ms | **${hotPathE2E.redisCommandsPerReq} cmds/req** (${hotPathE2E.redisRoundTripsPerReq} RTTs/req) |`
+    `| ${hotPathE2E.name} | ${hotPathE2E.requests} (warmup ${hotPathE2E.warmupRequests}) | **${hotPathE2E.reqPerSec} req/s** | **${hotPathE2E.cpuUsPerReq} µs/req** | **${hotPathE2E.p50Ms}** / **${hotPathE2E.p95Ms}** / ${hotPathE2E.p99Ms} ms | **${hotPathE2E.redisCommandsPerReq} cmds/req** (${hotPathE2E.redisRoundTripsPerReq} RTTs/req) |`
+  )
+  lines.push('')
+  lines.push('## 3. Startup, Idle & In-Flight Memory Profile')
+  lines.push(
+    '| Phase | RSS (MB) | Heap Used (MB) | Heap Total (MB) | External (MB) | Delta / Pool Config |'
+  )
+  lines.push('| --- | ---: | ---: | ---: | ---: | --- |')
+  const { baseline, afterAppLoad, appLoadDelta, e2eRelay, socketPools } = memoryProfile
+  lines.push(
+    `| Process Baseline (Pre-App) | ${baseline.rssMB} MB | ${baseline.heapUsedMB} MB | ${baseline.heapTotalMB} MB | ${baseline.externalMB} MB | Node startup baseline |`
+  )
+  lines.push(
+    `| After \`require('src/app')\` (Idle) | **${afterAppLoad.rssMB} MB** | **${afterAppLoad.heapUsedMB} MB** | ${afterAppLoad.heapTotalMB} MB | ${afterAppLoad.externalMB} MB | +${appLoadDelta.heapUsedDeltaMB} MB heap (+${appLoadDelta.rssDeltaMB} MB RSS) |`
+  )
+  lines.push(
+    `| E2E 200-Req Burst (Peak -> Post-GC) | **${e2eRelay.peakRssMB} -> ${e2eRelay.afterGcRssMB} MB** | **${e2eRelay.peakHeapUsedMB} -> ${e2eRelay.afterGcHeapUsedMB} MB** | - | - | Peak delta **+${e2eRelay.peakHeapUsedDeltaMB} MB**, Retained **${e2eRelay.retainedHeapUsedDeltaMB >= 0 ? '+' : ''}${e2eRelay.retainedHeapUsedDeltaMB} MB** |`
+  )
+  lines.push(
+    `| Socket Pool Limits (Stream / Direct) | - | - | - | - | \`maxFreeSockets=${socketPools.streamMaxFreeSockets}/${socketPools.directMaxFreeSockets}\`, \`${socketPools.streamScheduling}\`, \`freeTimeout=${socketPools.streamFreeSocketTimeoutMs}ms\` |`
   )
   return lines.join('\n')
 }
@@ -1700,13 +1937,20 @@ async function main() {
   const suiteStart = process.hrtime.bigint()
 
   try {
+    const appMemory = measureAppMemoryProfile()
     const lruCache = benchLRUCache()
     const sseParser = benchSSEParser()
     const headerFilter = benchHeaderFilter()
     const clientValidators = benchClientValidators()
     const costCalculator = benchCostCalculator()
+    const dateAndLogger = benchDateAndLogger()
     const relayComparison = await benchHttpKeepAliveRelay()
     const hotPathE2E = await benchFullHotPathE2E()
+
+    const memoryProfile = {
+      ...appMemory,
+      e2eRelay: hotPathE2E.memory
+    }
 
     const report = {
       meta: {
@@ -1714,14 +1958,17 @@ async function main() {
         nodeVersion: process.version,
         platform: process.platform,
         arch: process.arch,
+        gcExposed: memoryProfile.gcExposed,
         suiteDurationMs: round(hrMs(suiteStart), 1)
       },
+      memoryProfile,
       microbenchmarks: {
         lruCache,
         sseParser,
         headerFilter,
         clientValidators,
-        costCalculator
+        costCalculator,
+        dateAndLogger
       },
       relayComparison,
       hotPathE2E
@@ -1751,11 +1998,13 @@ if (require.main === module) {
 
 module.exports = {
   InMemoryRedisClient,
+  measureAppMemoryProfile,
   benchLRUCache,
   benchSSEParser,
   benchHeaderFilter,
   benchClientValidators,
   benchCostCalculator,
+  benchDateAndLogger,
   benchHttpKeepAliveRelay,
   benchFullHotPathE2E
 }
