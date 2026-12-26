@@ -6,9 +6,16 @@ const logger = require('../../utils/logger')
 const { isSchedulable, sortAccountsByPriority } = require('../../utils/commonHelper')
 const upstreamErrorHelper = require('../../utils/upstreamErrorHelper')
 
+const SUPPORTED_OPENAI_ACCOUNT_TYPES = new Set(['openai', 'openai-responses'])
+
 class UnifiedOpenAIScheduler {
   constructor() {
     this.SESSION_MAPPING_PREFIX = 'unified_openai_session_mapping:'
+    this.SUPPORTED_ACCOUNT_TYPES = SUPPORTED_OPENAI_ACCOUNT_TYPES
+  }
+
+  _isSupportedAccountType(accountType) {
+    return SUPPORTED_OPENAI_ACCOUNT_TYPES.has(accountType)
   }
 
   // 🔧 辅助方法：检查账户是否被限流（兼容字符串和对象格式）
@@ -371,7 +378,7 @@ class UnifiedOpenAIScheduler {
         }
       }
 
-      // 按优先级和最后使用时间排序（与 Claude/Gemini 调度保持一致）
+      // 按优先级和最后使用时间排序
       const sortedAccounts = sortAccountsByPriority(availableAccounts)
 
       // 选择第一个账户
@@ -631,8 +638,11 @@ class UnifiedOpenAIScheduler {
     return [...openaiAvailable, ...responsesAvailable]
   }
 
-  // 🔍 检查账户是否可用
+  // 🔍 检查账户是否可用（仅支持 openai 与 openai-responses）
   async _isAccountAvailable(accountId, accountType) {
+    if (!this._isSupportedAccountType(accountType)) {
+      return false
+    }
     try {
       if (accountType === 'openai') {
         const account = await openaiAccountService.getAccount(accountId)
@@ -788,6 +798,13 @@ class UnifiedOpenAIScheduler {
   // 🚫 标记账户为限流状态
   async markAccountRateLimited(accountId, accountType, sessionHash = null, resetsInSeconds = null) {
     try {
+      if (!this._isSupportedAccountType(accountType)) {
+        logger.warn(
+          `⚠️ Unsupported account type ${accountType} when marking rate limited for account ${accountId}`
+        )
+        return { success: false }
+      }
+
       if (accountType === 'openai') {
         await openaiAccountService.setAccountRateLimited(accountId, true, resetsInSeconds)
       } else if (accountType === 'openai-responses') {
@@ -1102,7 +1119,7 @@ class UnifiedOpenAIScheduler {
         throw error
       }
 
-      // 按优先级和最后使用时间排序（与 Claude/Gemini 调度保持一致）
+      // 按优先级和最后使用时间排序
       const sortedAccounts = sortAccountsByPriority(availableAccounts)
 
       // 选择第一个账户

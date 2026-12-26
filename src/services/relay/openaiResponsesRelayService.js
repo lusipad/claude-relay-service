@@ -1,14 +1,15 @@
 const axios = require('axios')
 const http = require('http')
 const https = require('https')
+const crypto = require('crypto')
 const ProxyHelper = require('../../utils/proxyHelper')
 const logger = require('../../utils/logger')
 const { filterForOpenAI } = require('../../utils/headerFilter')
+const { IncrementalSSEParser } = require('../../utils/sseParser')
 const openaiResponsesAccountService = require('../account/openaiResponsesAccountService')
 const apiKeyService = require('../apiKeyService')
 const unifiedOpenAIScheduler = require('../scheduler/unifiedOpenAIScheduler')
 const config = require('../../../config/config')
-const crypto = require('crypto')
 const LRUCache = require('../../utils/lruCache')
 const upstreamErrorHelper = require('../../utils/upstreamErrorHelper')
 const {
@@ -17,7 +18,7 @@ const {
 } = require('../../utils/requestDetailHelper')
 
 // lastUsedAt 更新节流（每账户 60 秒内最多更新一次，使用 LRU 防止内存泄漏）
-const lastUsedAtThrottle = new LRUCache(1000) // 最多缓存 1000 个账户
+const lastUsedAtThrottle = new LRUCache(1000)
 const LAST_USED_AT_THROTTLE_MS = 60000
 
 // 直连（无代理）上游时复用的持久 keep-alive Agent（baseApi 可能是 http 或 https）
@@ -25,11 +26,31 @@ const KEEP_ALIVE_AGENT_OPTIONS = { keepAlive: true, maxSockets: 256, maxFreeSock
 const keepAliveHttpAgent = new http.Agent(KEEP_ALIVE_AGENT_OPTIONS)
 const keepAliveHttpsAgent = new https.Agent(KEEP_ALIVE_AGENT_OPTIONS)
 
-// 提取会话标识（与 openaiRoutes 保持一致，兼容现代 Codex / Responses 客户端仅传 prompt_cache_key 的场景）
+const HOP_BY_HOP_HEADERS = new Set([
+  'keep-alive',
+  'proxy-authenticate',
+  'proxy-authorization',
+  'te',
+  'trailer',
+  'transfer-encoding'
+])
+
+const PASSTHROUGH_RESPONSE_HEADERS = ['openai-version', 'x-request-id', 'openai-processing-ms']
+
 function extractSessionId(req) {
+  const headers = req.headers || {}
+  let headerSessionId = headers.session_id || headers['x-session-id'] || null
+  if (!headerSessionId) {
+    for (const [key, value] of Object.entries(headers)) {
+      const lower = key.toLowerCase()
+      if (lower === 'session_id' || lower === 'x-session-id') {
+        headerSessionId = Array.isArray(value) ? value[0] : value
+        break
+      }
+    }
+  }
   return (
-    req.headers?.['session_id'] ||
-    req.headers?.['x-session-id'] ||
+    headerSessionId ||
     req.body?.session_id ||
     req.body?.conversation_id ||
     req.body?.prompt_cache_key ||
@@ -37,7 +58,26 @@ function extractSessionId(req) {
   )
 }
 
-// 抽取缓存写入 token，兼容多种字段命名
+function isCompactPath(req) {
+  return (
+    req.path === '/responses/compact' ||
+    req.path === '/v1/responses/compact' ||
+    Boolean(req.originalUrl && req.originalUrl.includes('/responses/compact'))
+  )
+}
+
+function buildTargetUrl(baseApiRaw, req) {
+  const baseApi = (baseApiRaw || '').replace(/\/+$/, '')
+  const compact = isCompactPath(req)
+  let targetPath = req.path || (compact ? '/responses/compact' : '/responses')
+
+  if (baseApi.endsWith('/v1') && targetPath.startsWith('/v1/')) {
+    targetPath = targetPath.slice(3)
+  }
+
+  return `${baseApi}${targetPath}`
+}
+
 function extractCacheCreationTokens(usageData) {
   if (!usageData || typeof usageData !== 'object') {
     return 0
@@ -68,13 +108,12 @@ class OpenAIResponsesRelayService {
     this.defaultTimeout = config.requestTimeout || 600000
   }
 
-  // 节流更新 lastUsedAt
   async _throttledUpdateLastUsedAt(accountId) {
     const now = Date.now()
     const lastUpdate = lastUsedAtThrottle.get(accountId)
 
     if (lastUpdate && now - lastUpdate < LAST_USED_AT_THROTTLE_MS) {
-      return // 跳过更新
+      return
     }
 
     lastUsedAtThrottle.set(accountId, now, LAST_USED_AT_THROTTLE_MS)
@@ -83,26 +122,55 @@ class OpenAIResponsesRelayService {
     })
   }
 
-  // 处理请求转发
+  _buildUpstreamHeaders(incomingHeaders = {}, fullAccount) {
+    const filtered = filterForOpenAI(incomingHeaders)
+    const headers = {}
+    let incomingUserAgent = null
+
+    for (const [key, value] of Object.entries(filtered)) {
+      const lower = key.toLowerCase()
+      if (HOP_BY_HOP_HEADERS.has(lower) || lower === 'content-type') {
+        continue
+      }
+      if (lower === 'user-agent') {
+        incomingUserAgent = value
+        continue
+      }
+      headers[key] = value
+    }
+
+    headers.Authorization = `Bearer ${fullAccount.apiKey}`
+    headers['Content-Type'] = 'application/json'
+
+    if (fullAccount.userAgent) {
+      headers['User-Agent'] = fullAccount.userAgent
+      logger.debug(`📱 Using custom User-Agent: ${fullAccount.userAgent}`)
+    } else if (incomingUserAgent) {
+      headers['User-Agent'] = incomingUserAgent
+      logger.debug(`📱 Forwarding original User-Agent: ${incomingUserAgent}`)
+    }
+
+    return headers
+  }
+
   async handleRequest(req, res, account, apiKeyData) {
     let abortController = null
-    // 获取会话哈希（如果有的话）
     const sessionId = extractSessionId(req)
     const sessionHash = sessionId
       ? crypto.createHash('sha256').update(String(sessionId)).digest('hex')
       : null
 
     try {
-      // 获取完整的账户信息（包含解密的 API Key）
-      const fullAccount = await openaiResponsesAccountService.getAccount(account.id)
+      const fullAccount =
+        account?.apiKey && account?.baseApi
+          ? account
+          : await openaiResponsesAccountService.getAccount(account.id)
       if (!fullAccount) {
         throw new Error('Account not found')
       }
 
-      // 创建 AbortController 用于取消请求
       abortController = new AbortController()
 
-      // 设置客户端断开监听器
       const handleClientDisconnect = () => {
         logger.info('🔌 Client disconnected, aborting OpenAI-Responses request')
         if (abortController && !abortController.signal.aborted) {
@@ -110,67 +178,26 @@ class OpenAIResponsesRelayService {
         }
       }
 
-      // 监听客户端断开事件
       req.once('close', handleClientDisconnect)
       res.once('close', handleClientDisconnect)
 
-      // 构建目标 URL（根据 providerEndpoint 配置决定端点路径）
-      const providerEndpoint = fullAccount.providerEndpoint || 'responses'
-      let targetPath = req.path
-
-      // 根据 providerEndpoint 配置归一化路径
-      // 注意：unified.js 已将 /v1/chat/completions 的请求体转换为 Responses 格式，
-      // 因此这里只需归一化路径即可；反向 responses→completions 需要同时转换请求体，
-      // 目前不支持，所以只保留 responses 和 auto 两种模式
-      if (
-        providerEndpoint === 'responses' &&
-        (targetPath === '/v1/chat/completions' || targetPath === '/chat/completions')
-      ) {
-        const newPath = targetPath.startsWith('/v1') ? '/v1/responses' : '/responses'
-        logger.info(`📝 Normalized path (${req.path}) → ${newPath} (providerEndpoint=responses)`)
-        targetPath = newPath
-      }
-      // providerEndpoint === 'auto' 时保持原始路径不变
-
-      // 防止 baseApi 尾部斜杠或已含 /v1 时路径重复（如 baseApi=http://host/v1/ + targetPath=/v1/responses → /v1/v1/responses）
-      const baseApi = (fullAccount.baseApi || '').replace(/\/+$/, '')
-      if (baseApi.endsWith('/v1') && targetPath.startsWith('/v1/')) {
-        targetPath = targetPath.slice(3) // '/v1/responses' → '/responses'（含 '/v1/responses/compact'）
-      }
-      const targetUrl = `${baseApi}${targetPath}`
+      const targetUrl = buildTargetUrl(fullAccount.baseApi, req)
       logger.info(`🎯 Forwarding to: ${targetUrl}`)
 
-      // 构建请求头 - 使用统一的 headerFilter 移除 CDN headers
-      const headers = {
-        ...filterForOpenAI(req.headers),
-        Authorization: `Bearer ${fullAccount.apiKey}`,
-        'Content-Type': 'application/json'
-      }
+      const headers = this._buildUpstreamHeaders(req.headers, fullAccount)
+      const isStream = Boolean(req.body?.stream)
 
-      // 处理 User-Agent
-      if (fullAccount.userAgent) {
-        // 使用自定义 User-Agent
-        headers['User-Agent'] = fullAccount.userAgent
-        logger.debug(`📱 Using custom User-Agent: ${fullAccount.userAgent}`)
-      } else if (req.headers['user-agent']) {
-        // 透传原始 User-Agent
-        headers['User-Agent'] = req.headers['user-agent']
-        logger.debug(`📱 Forwarding original User-Agent: ${req.headers['user-agent']}`)
-      }
-
-      // 配置请求选项
       const requestOptions = {
-        method: req.method,
+        method: req.method || 'POST',
         url: targetUrl,
         headers,
         data: req.body,
         timeout: this.defaultTimeout,
-        responseType: req.body?.stream ? 'stream' : 'json',
-        validateStatus: () => true, // 允许处理所有状态码
+        responseType: isStream ? 'stream' : 'json',
+        validateStatus: () => true,
         signal: abortController.signal
       }
 
-      // 配置代理（如果有）；无代理时复用模块级持久 keep-alive Agent，避免每个请求重新建连/握手
       const proxyAgent = fullAccount.proxy ? ProxyHelper.createProxyAgent(fullAccount.proxy) : null
       if (proxyAgent) {
         requestOptions.httpAgent = proxyAgent
@@ -184,26 +211,23 @@ class OpenAIResponsesRelayService {
         requestOptions.httpsAgent = keepAliveHttpsAgent
       }
 
-      // 记录请求信息
       logger.info('📤 OpenAI-Responses relay request', {
         accountId: account.id,
         accountName: account.name,
         targetUrl,
-        method: req.method,
-        stream: req.body?.stream || false,
+        method: requestOptions.method,
+        stream: isStream,
         model: req.body?.model || 'unknown',
         userAgent: headers['User-Agent'] || 'not set'
       })
 
-      // 发送请求
       const response = await axios(requestOptions)
 
-      // 处理 429 限流错误
       if (response.status === 429) {
         const { resetsInSeconds, errorData } = await this._handle429Error(
           account,
           response,
-          req.body?.stream,
+          isStream,
           sessionHash
         )
 
@@ -220,7 +244,9 @@ class OpenAIResponsesRelayService {
             .catch(() => {})
         }
 
-        // 返回错误响应（使用处理后的数据，避免循环引用）
+        req.removeListener('close', handleClientDisconnect)
+        res.removeListener('close', handleClientDisconnect)
+
         const errorResponse = errorData || {
           error: {
             message: 'Rate limit exceeded',
@@ -232,25 +258,20 @@ class OpenAIResponsesRelayService {
         return res.status(429).json(errorResponse)
       }
 
-      // 处理其他错误状态码
       if (response.status >= 400) {
-        // 处理流式错误响应
         let errorData = response.data
         if (response.data && typeof response.data.pipe === 'function') {
-          // 流式响应需要先读取内容
           const chunks = []
           await new Promise((resolve) => {
             response.data.on('data', (chunk) => chunks.push(chunk))
             response.data.on('end', resolve)
             response.data.on('error', resolve)
-            setTimeout(resolve, 5000) // 超时保护
+            setTimeout(resolve, 5000)
           })
           const fullResponse = Buffer.concat(chunks).toString()
 
-          // 尝试解析错误响应
           try {
             if (fullResponse.includes('data: ')) {
-              // SSE格式
               const lines = fullResponse.split('\n')
               for (const line of lines) {
                 if (line.startsWith('data: ')) {
@@ -262,11 +283,10 @@ class OpenAIResponsesRelayService {
                 }
               }
             } else {
-              // 普通JSON
               errorData = JSON.parse(fullResponse)
             }
-          } catch (e) {
-            logger.error('Failed to parse error response:', e)
+          } catch (parseErr) {
+            logger.error('Failed to parse error response:', parseErr)
             errorData = { error: { message: fullResponse || 'Unknown error' } }
           }
         }
@@ -281,7 +301,6 @@ class OpenAIResponsesRelayService {
           logger.warn(`🚫 OpenAI Responses账号认证失败（401错误）for account ${account?.id}`)
 
           try {
-            // 仅临时暂停，不永久禁用
             const oaiAutoProtectionDisabled =
               account?.disableAutoProtection === true || account?.disableAutoProtection === 'true'
             if (!oaiAutoProtectionDisabled) {
@@ -317,14 +336,12 @@ class OpenAIResponsesRelayService {
             }
           }
 
-          // 清理监听器
           req.removeListener('close', handleClientDisconnect)
           res.removeListener('close', handleClientDisconnect)
 
           return res.status(401).json(unauthorizedResponse)
         }
 
-        // 处理 5xx 上游错误
         if (response.status >= 500 && account?.id) {
           try {
             const oaiAutoProtectionDisabled =
@@ -347,7 +364,6 @@ class OpenAIResponsesRelayService {
           }
         }
 
-        // 清理监听器
         req.removeListener('close', handleClientDisconnect)
         res.removeListener('close', handleClientDisconnect)
 
@@ -356,11 +372,16 @@ class OpenAIResponsesRelayService {
           .json(upstreamErrorHelper.sanitizeErrorForClient(errorData))
       }
 
-      // 更新最后使用时间（节流）
       await this._throttledUpdateLastUsedAt(account.id)
 
-      // 处理流式响应
-      if (req.body?.stream && response.data && typeof response.data.pipe === 'function') {
+      for (const key of PASSTHROUGH_RESPONSE_HEADERS) {
+        const val = response.headers?.[key]
+        if (val !== undefined) {
+          res.setHeader(key, val)
+        }
+      }
+
+      if (isStream && response.data && typeof response.data.pipe === 'function') {
         return this._handleStreamResponse(
           response,
           res,
@@ -372,15 +393,15 @@ class OpenAIResponsesRelayService {
         )
       }
 
-      // 处理非流式响应
+      req.removeListener('close', handleClientDisconnect)
+      res.removeListener('close', handleClientDisconnect)
+
       return this._handleNormalResponse(response, res, account, apiKeyData, req.body?.model, req)
     } catch (error) {
-      // 清理 AbortController
       if (abortController && !abortController.signal.aborted) {
         abortController.abort()
       }
 
-      // 安全地记录错误，避免循环引用
       const errorInfo = {
         message: error.message,
         code: error.code,
@@ -389,7 +410,6 @@ class OpenAIResponsesRelayService {
       }
       logger.error('OpenAI-Responses relay error:', errorInfo)
 
-      // 检查是否是网络错误
       if (error.code === 'ECONNREFUSED' || error.code === 'ETIMEDOUT') {
         if (account?.id) {
           const oaiAutoProtectionDisabled =
@@ -402,14 +422,11 @@ class OpenAIResponsesRelayService {
         }
       }
 
-      // 如果已经发送了响应头，直接结束
       if (res.headersSent) {
         return res.end()
       }
 
-      // 检查是否是axios错误并包含响应
       if (error.response) {
-        // 处理axios错误响应
         const status = error.response.status || 500
         let errorData = {
           error: {
@@ -419,15 +436,13 @@ class OpenAIResponsesRelayService {
           }
         }
 
-        // 如果响应包含数据，尝试使用它
         if (error.response.data) {
-          // 检查是否是流
           if (typeof error.response.data === 'object' && !error.response.data.pipe) {
             errorData = error.response.data
           } else if (typeof error.response.data === 'string') {
             try {
               errorData = JSON.parse(error.response.data)
-            } catch (e) {
+            } catch (parseErr) {
               errorData.error.message = error.response.data
             }
           }
@@ -439,7 +454,6 @@ class OpenAIResponsesRelayService {
           )
 
           try {
-            // 仅临时暂停，不永久禁用
             const oaiAutoProtectionDisabled =
               account?.disableAutoProtection === true || account?.disableAutoProtection === 'true'
             if (!oaiAutoProtectionDisabled) {
@@ -481,7 +495,6 @@ class OpenAIResponsesRelayService {
         return res.status(status).json(upstreamErrorHelper.sanitizeErrorForClient(errorData))
       }
 
-      // 其他错误
       return res.status(500).json({
         error: {
           message: 'Internal server error',
@@ -492,7 +505,6 @@ class OpenAIResponsesRelayService {
     }
   }
 
-  // 处理流式响应
   async _handleStreamResponse(
     response,
     res,
@@ -502,134 +514,103 @@ class OpenAIResponsesRelayService {
     handleClientDisconnect,
     req
   ) {
-    // 设置 SSE 响应头
+    res.status(response.status)
     res.setHeader('Content-Type', 'text/event-stream')
     res.setHeader('Cache-Control', 'no-cache')
     res.setHeader('Connection', 'keep-alive')
     res.setHeader('X-Accel-Buffering', 'no')
+    if (typeof res.flushHeaders === 'function') {
+      res.flushHeaders()
+    }
 
     let usageData = null
     let actualModel = null
-    let buffer = ''
     let rateLimitDetected = false
     let rateLimitResetsInSeconds = null
     let streamEnded = false
 
-    // 解析 SSE 事件以捕获 usage 数据和 model
-    const parseSSEForUsage = (data) => {
-      const lines = data.split('\n')
+    const sseParser = new IncrementalSSEParser()
 
-      for (const line of lines) {
-        if (line.startsWith('data:')) {
-          try {
-            const jsonStr = line.slice(5).trim()
-            if (jsonStr === '[DONE]') {
-              continue
-            }
+    const processSSEEvent = (eventData) => {
+      if (eventData.type === 'response.completed' && eventData.response) {
+        if (eventData.response.model) {
+          actualModel = eventData.response.model
+          logger.debug(`📊 Captured actual model from response.completed: ${actualModel}`)
+        }
 
-            const eventData = JSON.parse(jsonStr)
+        if (eventData.response.usage) {
+          usageData = eventData.response.usage
+          logger.info('📊 Successfully captured usage data from OpenAI-Responses:', {
+            input_tokens: usageData.input_tokens,
+            output_tokens: usageData.output_tokens,
+            total_tokens: usageData.total_tokens
+          })
+        }
+      }
 
-            // 检查是否是 response.completed 事件（OpenAI-Responses 格式）
-            if (eventData.type === 'response.completed' && eventData.response) {
-              // 从响应中获取真实的 model
-              if (eventData.response.model) {
-                actualModel = eventData.response.model
-                logger.debug(`📊 Captured actual model from response.completed: ${actualModel}`)
-              }
-
-              // 获取 usage 数据 - OpenAI-Responses 格式在 response.usage 下
-              if (eventData.response.usage) {
-                usageData = eventData.response.usage
-                logger.info('📊 Successfully captured usage data from OpenAI-Responses:', {
-                  input_tokens: usageData.input_tokens,
-                  output_tokens: usageData.output_tokens,
-                  total_tokens: usageData.total_tokens
-                })
-              }
-            }
-
-            // 检查是否有限流错误
-            if (eventData.error) {
-              // 检查多种可能的限流错误类型
-              if (
-                eventData.error.type === 'rate_limit_error' ||
-                eventData.error.type === 'usage_limit_reached' ||
-                eventData.error.type === 'rate_limit_exceeded'
-              ) {
-                rateLimitDetected = true
-                if (eventData.error.resets_in_seconds) {
-                  rateLimitResetsInSeconds = eventData.error.resets_in_seconds
-                  logger.warn(
-                    `🚫 Rate limit detected in stream, resets in ${rateLimitResetsInSeconds} seconds (${Math.ceil(rateLimitResetsInSeconds / 60)} minutes)`
-                  )
-                }
-              }
-            }
-          } catch (e) {
-            // 忽略解析错误
+      if (eventData.error) {
+        if (
+          eventData.error.type === 'rate_limit_error' ||
+          eventData.error.type === 'usage_limit_reached' ||
+          eventData.error.type === 'rate_limit_exceeded'
+        ) {
+          rateLimitDetected = true
+          if (eventData.error.resets_in_seconds) {
+            rateLimitResetsInSeconds = eventData.error.resets_in_seconds
+            logger.warn(
+              `🚫 Rate limit detected in stream, resets in ${rateLimitResetsInSeconds} seconds (${Math.ceil(rateLimitResetsInSeconds / 60)} minutes)`
+            )
           }
         }
       }
     }
 
-    // 监听数据流
     response.data.on('data', (chunk) => {
       try {
-        const chunkStr = chunk.toString()
-
-        // 转发数据给客户端
         if (!res.destroyed && !streamEnded) {
           res.write(chunk)
         }
 
-        // 同时解析数据以捕获 usage 信息
-        buffer += chunkStr
-
-        // 处理完整的 SSE 事件
-        if (buffer.includes('\n\n')) {
-          const events = buffer.split('\n\n')
-          buffer = events.pop() || ''
-
-          for (const event of events) {
-            if (event.trim()) {
-              parseSSEForUsage(event)
-            }
+        const events = sseParser.feed(chunk)
+        for (const event of events) {
+          if (event.type === 'data' && event.data) {
+            processSSEEvent(event.data)
           }
         }
-      } catch (error) {
-        logger.error('Error processing stream chunk:', error)
+      } catch (chunkError) {
+        logger.error('Error processing stream chunk:', chunkError)
       }
     })
 
     response.data.on('end', async () => {
       streamEnded = true
 
-      // 处理剩余的 buffer
-      if (buffer.trim()) {
-        parseSSEForUsage(buffer)
+      const remaining = sseParser.getRemaining()
+      if (remaining.trim()) {
+        const events = sseParser.feed('\n\n')
+        for (const event of events) {
+          if (event.type === 'data' && event.data) {
+            processSSEEvent(event.data)
+          }
+        }
       }
 
-      // 记录使用统计
       if (usageData) {
         try {
-          // OpenAI-Responses 使用 input_tokens/output_tokens，标准 OpenAI 使用 prompt_tokens/completion_tokens
           const totalInputTokens = usageData.input_tokens || usageData.prompt_tokens || 0
           const outputTokens = usageData.output_tokens || usageData.completion_tokens || 0
-
-          // 提取缓存相关的 tokens（如果存在）
           const cacheReadTokens = extractOpenAICacheReadTokens(usageData)
           const cacheCreateTokens = extractCacheCreationTokens(usageData)
-          // 计算实际输入token（总输入减去缓存部分）
           const actualInputTokens = Math.max(0, totalInputTokens - cacheReadTokens)
 
           const totalTokens =
             usageData.total_tokens || totalInputTokens + outputTokens + cacheCreateTokens
           const modelToRecord = actualModel || requestedModel || 'gpt-4'
+          const serviceTier = req._serviceTier || req?.body?.service_tier || null
 
-          const serviceTier = req._serviceTier || req.body?.service_tier || null
           await apiKeyService.recordUsage(
             apiKeyData.id,
-            actualInputTokens, // 传递实际输入（不含缓存）
+            actualInputTokens,
             outputTokens,
             cacheCreateTokens,
             cacheReadTokens,
@@ -648,16 +629,13 @@ class OpenAIResponsesRelayService {
             `📊 Recorded usage - Input: ${totalInputTokens}(actual:${actualInputTokens}+cached:${cacheReadTokens}), CacheCreate: ${cacheCreateTokens}, Output: ${outputTokens}, Total: ${totalTokens}, Model: ${modelToRecord}`
           )
 
-          // 更新账户的 token 使用统计
           await openaiResponsesAccountService.updateAccountUsage(account.id, totalTokens)
 
-          // 更新账户使用额度（如果设置了额度限制）
           if (parseFloat(account.dailyQuota) > 0) {
-            // 使用CostCalculator正确计算费用（考虑缓存token的不同价格）
             const CostCalculator = require('../../utils/costCalculator')
             const costInfo = CostCalculator.calculateCost(
               {
-                input_tokens: actualInputTokens, // 实际输入（不含缓存）
+                input_tokens: actualInputTokens,
                 output_tokens: outputTokens,
                 cache_creation_input_tokens: cacheCreateTokens,
                 cache_read_input_tokens: cacheReadTokens
@@ -667,14 +645,12 @@ class OpenAIResponsesRelayService {
             )
             await openaiResponsesAccountService.updateUsageQuota(account.id, costInfo.costs.total)
           }
-        } catch (error) {
-          logger.error('Failed to record usage:', error)
+        } catch (recordError) {
+          logger.error('Failed to record usage:', recordError)
         }
       }
 
-      // 如果在流式响应中检测到限流
       if (rateLimitDetected) {
-        // 使用统一调度器处理限流（与非流式响应保持一致）
         const sessionId = extractSessionId(req)
         const sessionHash = sessionId
           ? crypto.createHash('sha256').update(String(sessionId)).digest('hex')
@@ -692,7 +668,6 @@ class OpenAIResponsesRelayService {
         )
       }
 
-      // 清理监听器
       req.removeListener('close', handleClientDisconnect)
       res.removeListener('close', handleClientDisconnect)
 
@@ -702,16 +677,15 @@ class OpenAIResponsesRelayService {
 
       logger.info('Stream response completed', {
         accountId: account.id,
-        hasUsage: !!usageData,
+        hasUsage: Boolean(usageData),
         actualModel: actualModel || 'unknown'
       })
     })
 
-    response.data.on('error', (error) => {
+    response.data.on('error', (streamError) => {
       streamEnded = true
-      logger.error('Stream error:', error)
+      logger.error('Stream error:', streamError)
 
-      // 清理监听器
       req.removeListener('close', handleClientDisconnect)
       res.removeListener('close', handleClientDisconnect)
 
@@ -722,7 +696,6 @@ class OpenAIResponsesRelayService {
       }
     })
 
-    // 处理客户端断开连接
     const cleanup = () => {
       streamEnded = true
       try {
@@ -737,36 +710,27 @@ class OpenAIResponsesRelayService {
     req.on('aborted', cleanup)
   }
 
-  // 处理非流式响应
   async _handleNormalResponse(response, res, account, apiKeyData, requestedModel, req) {
     const responseData = response.data
-
-    // 提取 usage 数据和实际 model
-    // 支持两种格式：直接的 usage 或嵌套在 response 中的 usage
     const usageData = responseData?.usage || responseData?.response?.usage
     const actualModel =
       responseData?.model || responseData?.response?.model || requestedModel || 'gpt-4'
 
-    // 记录使用统计
     if (usageData) {
       try {
-        // OpenAI-Responses 使用 input_tokens/output_tokens，标准 OpenAI 使用 prompt_tokens/completion_tokens
         const totalInputTokens = usageData.input_tokens || usageData.prompt_tokens || 0
         const outputTokens = usageData.output_tokens || usageData.completion_tokens || 0
-
-        // 提取缓存相关的 tokens（如果存在）
         const cacheReadTokens = extractOpenAICacheReadTokens(usageData)
         const cacheCreateTokens = extractCacheCreationTokens(usageData)
-        // 计算实际输入token（总输入减去缓存部分）
         const actualInputTokens = Math.max(0, totalInputTokens - cacheReadTokens)
 
         const totalTokens =
           usageData.total_tokens || totalInputTokens + outputTokens + cacheCreateTokens
+        const serviceTier = req?._serviceTier || req?.body?.service_tier || null
 
-        const serviceTier = req._serviceTier || null
         await apiKeyService.recordUsage(
           apiKeyData.id,
-          actualInputTokens, // 传递实际输入（不含缓存）
+          actualInputTokens,
           outputTokens,
           cacheCreateTokens,
           cacheReadTokens,
@@ -785,16 +749,13 @@ class OpenAIResponsesRelayService {
           `📊 Recorded non-stream usage - Input: ${totalInputTokens}(actual:${actualInputTokens}+cached:${cacheReadTokens}), CacheCreate: ${cacheCreateTokens}, Output: ${outputTokens}, Total: ${totalTokens}, Model: ${actualModel}`
         )
 
-        // 更新账户的 token 使用统计
         await openaiResponsesAccountService.updateAccountUsage(account.id, totalTokens)
 
-        // 更新账户使用额度（如果设置了额度限制）
         if (parseFloat(account.dailyQuota) > 0) {
-          // 使用CostCalculator正确计算费用（考虑缓存token的不同价格）
           const CostCalculator = require('../../utils/costCalculator')
           const costInfo = CostCalculator.calculateCost(
             {
-              input_tokens: actualInputTokens, // 实际输入（不含缓存）
+              input_tokens: actualInputTokens,
               output_tokens: outputTokens,
               cache_creation_input_tokens: cacheCreateTokens,
               cache_read_input_tokens: cacheReadTokens
@@ -804,43 +765,37 @@ class OpenAIResponsesRelayService {
           )
           await openaiResponsesAccountService.updateUsageQuota(account.id, costInfo.costs.total)
         }
-      } catch (error) {
-        logger.error('Failed to record usage:', error)
+      } catch (recordError) {
+        logger.error('Failed to record usage:', recordError)
       }
     }
 
-    // 返回响应
     res.status(response.status).json(responseData)
 
     logger.info('Normal response completed', {
       accountId: account.id,
       status: response.status,
-      hasUsage: !!usageData,
+      hasUsage: Boolean(usageData),
       model: actualModel
     })
   }
 
-  // 处理 429 限流错误
   async _handle429Error(account, response, isStream = false, sessionHash = null) {
     let resetsInSeconds = null
     let errorData = null
 
     try {
-      // 对于429错误，响应可能是JSON或SSE格式
       if (isStream && response.data && typeof response.data.pipe === 'function') {
-        // 流式响应需要先收集数据
         const chunks = []
         await new Promise((resolve, reject) => {
           response.data.on('data', (chunk) => chunks.push(chunk))
           response.data.on('end', resolve)
           response.data.on('error', reject)
-          // 设置超时防止无限等待
           setTimeout(resolve, 5000)
         })
 
         const fullResponse = Buffer.concat(chunks).toString()
 
-        // 尝试解析SSE格式的错误响应
         if (fullResponse.includes('data: ')) {
           const lines = fullResponse.split('\n')
           for (const line of lines) {
@@ -851,36 +806,32 @@ class OpenAIResponsesRelayService {
                   errorData = JSON.parse(jsonStr)
                   break
                 }
-              } catch (e) {
+              } catch (parseErr) {
                 // 继续尝试下一行
               }
             }
           }
         }
 
-        // 如果SSE解析失败，尝试直接解析为JSON
         if (!errorData) {
           try {
             errorData = JSON.parse(fullResponse)
-          } catch (e) {
-            logger.error('Failed to parse 429 error response:', e)
+          } catch (parseErr) {
+            logger.error('Failed to parse 429 error response:', parseErr)
             logger.debug('Raw response:', fullResponse)
           }
         }
       } else if (response.data && typeof response.data !== 'object') {
-        // 如果response.data是字符串，尝试解析为JSON
         try {
           errorData = JSON.parse(response.data)
-        } catch (e) {
-          logger.error('Failed to parse 429 error response as JSON:', e)
+        } catch (parseErr) {
+          logger.error('Failed to parse 429 error response as JSON:', parseErr)
           errorData = { error: { message: response.data } }
         }
       } else if (response.data && typeof response.data === 'object' && !response.data.pipe) {
-        // 非流式响应，且是对象，直接使用
         errorData = response.data
       }
 
-      // 从响应体中提取重置时间（OpenAI 标准格式）
       if (errorData && errorData.error) {
         if (errorData.error.resets_in_seconds) {
           resetsInSeconds = errorData.error.resets_in_seconds
@@ -888,8 +839,7 @@ class OpenAIResponsesRelayService {
             `🕐 Rate limit will reset in ${resetsInSeconds} seconds (${Math.ceil(resetsInSeconds / 60)} minutes / ${Math.ceil(resetsInSeconds / 3600)} hours)`
           )
         } else if (errorData.error.resets_in) {
-          // 某些 API 可能使用不同的字段名
-          resetsInSeconds = parseInt(errorData.error.resets_in)
+          resetsInSeconds = parseInt(errorData.error.resets_in, 10)
           logger.info(
             `🕐 Rate limit will reset in ${resetsInSeconds} seconds (${Math.ceil(resetsInSeconds / 60)} minutes / ${Math.ceil(resetsInSeconds / 3600)} hours)`
           )
@@ -899,11 +849,10 @@ class OpenAIResponsesRelayService {
       if (!resetsInSeconds) {
         logger.warn('⚠️ Could not extract reset time from 429 response, using default 60 minutes')
       }
-    } catch (e) {
-      logger.error('⚠️ Failed to parse rate limit error:', e)
+    } catch (parseErr) {
+      logger.error('⚠️ Failed to parse rate limit error:', parseErr)
     }
 
-    // 使用统一调度器标记账户为限流状态（与普通OpenAI账号保持一致）
     await unifiedOpenAIScheduler.markAccountRateLimited(
       account.id,
       'openai-responses',
@@ -919,12 +868,9 @@ class OpenAIResponsesRelayService {
       resetInHours: resetsInSeconds ? Math.ceil(resetsInSeconds / 3600) : 1
     })
 
-    // 返回处理后的数据，避免循环引用
     return { resetsInSeconds, errorData }
   }
 
-  // 过滤请求头 - 已迁移到 headerFilter 工具类
-  // 此方法保留用于向后兼容，实际使用 filterForOpenAI()
   _filterRequestHeaders(headers) {
     return filterForOpenAI(headers)
   }
