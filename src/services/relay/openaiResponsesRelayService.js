@@ -1,4 +1,6 @@
 const axios = require('axios')
+const http = require('http')
+const https = require('https')
 const ProxyHelper = require('../../utils/proxyHelper')
 const logger = require('../../utils/logger')
 const { filterForOpenAI } = require('../../utils/headerFilter')
@@ -17,6 +19,23 @@ const {
 // lastUsedAt 更新节流（每账户 60 秒内最多更新一次，使用 LRU 防止内存泄漏）
 const lastUsedAtThrottle = new LRUCache(1000) // 最多缓存 1000 个账户
 const LAST_USED_AT_THROTTLE_MS = 60000
+
+// 直连（无代理）上游时复用的持久 keep-alive Agent（baseApi 可能是 http 或 https）
+const KEEP_ALIVE_AGENT_OPTIONS = { keepAlive: true, maxSockets: 256, maxFreeSockets: 64 }
+const keepAliveHttpAgent = new http.Agent(KEEP_ALIVE_AGENT_OPTIONS)
+const keepAliveHttpsAgent = new https.Agent(KEEP_ALIVE_AGENT_OPTIONS)
+
+// 提取会话标识（与 openaiRoutes 保持一致，兼容现代 Codex / Responses 客户端仅传 prompt_cache_key 的场景）
+function extractSessionId(req) {
+  return (
+    req.headers?.['session_id'] ||
+    req.headers?.['x-session-id'] ||
+    req.body?.session_id ||
+    req.body?.conversation_id ||
+    req.body?.prompt_cache_key ||
+    null
+  )
+}
 
 // 抽取缓存写入 token，兼容多种字段命名
 function extractCacheCreationTokens(usageData) {
@@ -68,9 +87,9 @@ class OpenAIResponsesRelayService {
   async handleRequest(req, res, account, apiKeyData) {
     let abortController = null
     // 获取会话哈希（如果有的话）
-    const sessionId = req.headers['session_id'] || req.body?.session_id
+    const sessionId = extractSessionId(req)
     const sessionHash = sessionId
-      ? crypto.createHash('sha256').update(sessionId).digest('hex')
+      ? crypto.createHash('sha256').update(String(sessionId)).digest('hex')
       : null
 
     try {
@@ -113,10 +132,10 @@ class OpenAIResponsesRelayService {
       }
       // providerEndpoint === 'auto' 时保持原始路径不变
 
-      // 防止 baseApi 已含 /v1 时路径重复（如 baseApi=http://host/v1 + targetPath=/v1/responses → /v1/v1/responses）
-      const baseApi = fullAccount.baseApi || ''
+      // 防止 baseApi 尾部斜杠或已含 /v1 时路径重复（如 baseApi=http://host/v1/ + targetPath=/v1/responses → /v1/v1/responses）
+      const baseApi = (fullAccount.baseApi || '').replace(/\/+$/, '')
       if (baseApi.endsWith('/v1') && targetPath.startsWith('/v1/')) {
-        targetPath = targetPath.slice(3) // '/v1/responses' → '/responses'
+        targetPath = targetPath.slice(3) // '/v1/responses' → '/responses'（含 '/v1/responses/compact'）
       }
       const targetUrl = `${baseApi}${targetPath}`
       logger.info(`🎯 Forwarding to: ${targetUrl}`)
@@ -151,17 +170,18 @@ class OpenAIResponsesRelayService {
         signal: abortController.signal
       }
 
-      // 配置代理（如果有）
-      if (fullAccount.proxy) {
-        const proxyAgent = ProxyHelper.createProxyAgent(fullAccount.proxy)
-        if (proxyAgent) {
-          requestOptions.httpAgent = proxyAgent
-          requestOptions.httpsAgent = proxyAgent
-          requestOptions.proxy = false
-          logger.info(
-            `🌐 Using proxy for OpenAI-Responses: ${ProxyHelper.getProxyDescription(fullAccount.proxy)}`
-          )
-        }
+      // 配置代理（如果有）；无代理时复用模块级持久 keep-alive Agent，避免每个请求重新建连/握手
+      const proxyAgent = fullAccount.proxy ? ProxyHelper.createProxyAgent(fullAccount.proxy) : null
+      if (proxyAgent) {
+        requestOptions.httpAgent = proxyAgent
+        requestOptions.httpsAgent = proxyAgent
+        requestOptions.proxy = false
+        logger.info(
+          `🌐 Using proxy for OpenAI-Responses: ${ProxyHelper.getProxyDescription(fullAccount.proxy)}`
+        )
+      } else {
+        requestOptions.httpAgent = keepAliveHttpAgent
+        requestOptions.httpsAgent = keepAliveHttpsAgent
       }
 
       // 记录请求信息
@@ -606,7 +626,7 @@ class OpenAIResponsesRelayService {
             usageData.total_tokens || totalInputTokens + outputTokens + cacheCreateTokens
           const modelToRecord = actualModel || requestedModel || 'gpt-4'
 
-          const serviceTier = req._serviceTier || null
+          const serviceTier = req._serviceTier || req.body?.service_tier || null
           await apiKeyService.recordUsage(
             apiKeyData.id,
             actualInputTokens, // 传递实际输入（不含缓存）
@@ -655,9 +675,9 @@ class OpenAIResponsesRelayService {
       // 如果在流式响应中检测到限流
       if (rateLimitDetected) {
         // 使用统一调度器处理限流（与非流式响应保持一致）
-        const sessionId = req.headers['session_id'] || req.body?.session_id
+        const sessionId = extractSessionId(req)
         const sessionHash = sessionId
-          ? crypto.createHash('sha256').update(sessionId).digest('hex')
+          ? crypto.createHash('sha256').update(String(sessionId)).digest('hex')
           : null
 
         await unifiedOpenAIScheduler.markAccountRateLimited(
@@ -907,32 +927,6 @@ class OpenAIResponsesRelayService {
   // 此方法保留用于向后兼容，实际使用 filterForOpenAI()
   _filterRequestHeaders(headers) {
     return filterForOpenAI(headers)
-  }
-
-  // 估算费用（简化版本，实际应该根据不同的定价模型）
-  _estimateCost(model, inputTokens, outputTokens) {
-    // 这是一个简化的费用估算，实际应该根据不同的 API 提供商和模型定价
-    const rates = {
-      'gpt-4': { input: 0.03, output: 0.06 }, // per 1K tokens
-      'gpt-4-turbo': { input: 0.01, output: 0.03 },
-      'gpt-3.5-turbo': { input: 0.0005, output: 0.0015 },
-      'claude-3-opus': { input: 0.015, output: 0.075 },
-      'claude-3-sonnet': { input: 0.003, output: 0.015 },
-      'claude-3-haiku': { input: 0.00025, output: 0.00125 }
-    }
-
-    // 查找匹配的模型定价
-    let rate = rates['gpt-3.5-turbo'] // 默认使用 GPT-3.5 的价格
-    for (const [modelKey, modelRate] of Object.entries(rates)) {
-      if (model.toLowerCase().includes(modelKey.toLowerCase())) {
-        rate = modelRate
-        break
-      }
-    }
-
-    const inputCost = (inputTokens / 1000) * rate.input
-    const outputCost = (outputTokens / 1000) * rate.output
-    return inputCost + outputCost
   }
 }
 
