@@ -21,17 +21,10 @@ const {
   getModelProvider,
   getRateLimitModelFamily
 } = require('../src/utils/modelHelper')
-const {
-  normalizeAntigravityModelInput,
-  parseAntigravityThinkingLevelSuffix,
-  supportsAntigravityThinkingLevel,
-  getAntigravityModelAlias,
-  getAntigravityModelMetadata,
-  mapAntigravityUpstreamModel
-} = require('../src/utils/antigravityModel')
-const grokHelper = require('../src/utils/grokHelper')
-const GeminiCliValidator = require('../src/validators/clients/geminiCliValidator')
-const DroidCliValidator = require('../src/validators/clients/droidCliValidator')
+const { CLIENT_IDS } = require('../src/validators/clientDefinitions')
+const ClientValidator = require('../src/validators/clientValidator')
+const ClaudeCodeValidator = require('../src/validators/clients/claudeCodeValidator')
+const CodexCliValidator = require('../src/validators/clients/codexCliValidator')
 const pricingService = require('../src/services/pricingService')
 const CostCalculator = require('../src/utils/costCalculator')
 
@@ -43,9 +36,9 @@ const fallbackPricingPath = path.join(
 )
 const bundledPricingData = JSON.parse(fs.readFileSync(fallbackPricingPath, 'utf8'))
 
-describe('Late-2026 Models Modernization Suite', () => {
+describe('Late-2026 Models & Protocol Validators Suite', () => {
   describe('modelService catalog & indexed lookup', () => {
-    it('supports Claude 5.x, GPT-5.6/5.5/5.4, and Gemini 4 / 3.8 / 3.5 models', () => {
+    it('supports Claude 5.x/4.x and GPT-5.6/5.5/5.4/Codex models while rejecting pruned providers', () => {
       const expectedByProvider = {
         anthropic: [
           'claude-opus-5-6',
@@ -68,16 +61,6 @@ describe('Late-2026 Models Modernization Suite', () => {
           'gpt-5.2',
           'gpt-5.2-codex',
           'codex-mini'
-        ],
-        google: [
-          'gemini-4-carbon',
-          'gemini-4-neon',
-          'gemini-4-hydrogen',
-          'gemini-3.8-flash',
-          'gemini-3.5-flash',
-          'gemini-3.5-flash-lite',
-          'gemini-3.1-pro-preview',
-          'gemini-2.5-pro'
         ]
       }
 
@@ -88,21 +71,20 @@ describe('Late-2026 Models Modernization Suite', () => {
         }
       }
 
+      expect(modelService.isModelSupported('gemini-4-carbon')).toBe(false)
+      expect(modelService.isModelSupported('grok-4.7')).toBe(false)
       expect(modelService.isModelSupported('')).toBe(false)
       expect(modelService.getModelProvider('nonexistent-model')).toBeNull()
     })
   })
 
   describe('modelHelper classification & version parsing', () => {
-    it('accurately identifies Opus 4.5+ and 5.x across Anthropic, Bedrock, Antigravity, and [1m] formats', () => {
+    it('accurately identifies Opus 4.5+ and 5.x across Anthropic and [1m] formats', () => {
       expect(isOpus45OrNewer('claude-opus-5-6')).toBe(true)
       expect(isOpus45OrNewer('claude-opus-5-5')).toBe(true)
       expect(isOpus45OrNewer('claude-opus-5.6')).toBe(true)
       expect(isOpus45OrNewer('claude-opus-4-6')).toBe(true)
       expect(isOpus45OrNewer('claude-opus-4-5-20251101')).toBe(true)
-      expect(isOpus45OrNewer('us.anthropic.claude-opus-5-6-v1:0')).toBe(true)
-      expect(isOpus45OrNewer('us.anthropic.claude-opus-4-6-v1:0')).toBe(true)
-      expect(isOpus45OrNewer('gemini-claude-opus-4-6-thinking')).toBe(true)
       expect(isOpus45OrNewer('claude-opus-5-6[1m]')).toBe(true)
 
       expect(isOpus45OrNewer('claude-opus-4-1-20250805')).toBe(false)
@@ -115,7 +97,6 @@ describe('Late-2026 Models Modernization Suite', () => {
       expect(isClaudeFamilyModel('claude-fable-5-2')).toBe(true)
       expect(isClaudeFamilyModel('fable-5-2')).toBe(true)
       expect(isClaudeFamilyModel('ccr,claude-fable-5-2')).toBe(true)
-      expect(isClaudeFamilyModel('us.anthropic.claude-opus-5-6-v1:0')).toBe(true)
       expect(isClaudeFamilyModel('gpt-5.6')).toBe(false)
       expect(isClaudeFamilyModel('gemini-4-carbon')).toBe(false)
       expect(isClaudeFamilyModel('grok-4.7')).toBe(false)
@@ -124,13 +105,12 @@ describe('Late-2026 Models Modernization Suite', () => {
       expect(getRateLimitModelFamily('claude-sonnet-5-6')).toBe('sonnet')
       expect(getRateLimitModelFamily('claude-haiku-5-5')).toBe('haiku')
       expect(getRateLimitModelFamily('claude-fable-5-2')).toBe('fable')
-      expect(getRateLimitModelFamily('us.anthropic.claude-opus-5-6-v1:0')).toBe('opus')
       expect(getRateLimitModelFamily('gemini-4-carbon')).toBeNull()
       expect(getRateLimitModelFamily('gpt-5.6')).toBeNull()
       expect(getRateLimitModelFamily('grok-4.7')).toBeNull()
     })
 
-    it('parses Claude versions and detects upstream providers accurately', () => {
+    it('parses Claude versions and scopes getModelProvider strictly to anthropic and openai', () => {
       expect(parseClaudeModelVersion('claude-opus-5-6')).toEqual({
         family: 'opus',
         major: 5,
@@ -141,11 +121,6 @@ describe('Late-2026 Models Modernization Suite', () => {
         major: 5,
         minor: 2
       })
-      expect(parseClaudeModelVersion('us.anthropic.claude-sonnet-5-6-v1:0')).toEqual({
-        family: 'sonnet',
-        major: 5,
-        minor: 6
-      })
       expect(parseClaudeModelVersion('claude-3-5-haiku-20241022')).toEqual({
         family: 'haiku',
         major: 3,
@@ -154,127 +129,160 @@ describe('Late-2026 Models Modernization Suite', () => {
 
       expect(getModelProvider('claude-opus-5-6')).toBe('anthropic')
       expect(getModelProvider('claude-fable-5-2')).toBe('anthropic')
-      expect(getModelProvider('gemini-claude-opus-5-6-thinking')).toBe('anthropic')
       expect(getModelProvider('gpt-5.6')).toBe('openai')
       expect(getModelProvider('codex-mini')).toBe('openai')
-      expect(getModelProvider('gemini-4-carbon')).toBe('google')
-      expect(getModelProvider('models/gemini-3.8-flash')).toBe('google')
-      expect(getModelProvider('grok-4.7')).toBe('xai')
-      expect(getModelProvider('xai/grok-4.7')).toBe('xai')
+      expect(getModelProvider('gemini-4-carbon')).toBeNull()
+      expect(getModelProvider('grok-4.7')).toBeNull()
     })
   })
 
-  describe('Antigravity model mappings, metadata, and thinking suffixes', () => {
-    it('maps Claude 5.x, Gemini 4, and thinking-level suffixed models cleanly', () => {
-      expect(normalizeAntigravityModelInput('models/gemini-4-carbon')).toBe('gemini-4-carbon')
-      expect(parseAntigravityThinkingLevelSuffix('gemini-3.1-pro-preview-low')).toEqual({
-        baseModel: 'gemini-3.1-pro-preview',
-        level: 'low'
+  describe('Pure protocol/header client validators (Claude Code & Codex CLI)', () => {
+    it('registers only claude_code and codex_cli in ClientValidator', () => {
+      expect(CLIENT_IDS).toEqual({
+        CLAUDE_CODE: 'claude_code',
+        CODEX_CLI: 'codex_cli'
       })
-      expect(parseAntigravityThinkingLevelSuffix('gemini-4-carbon-xhigh')).toEqual({
-        baseModel: 'gemini-4-carbon',
-        level: 'xhigh'
-      })
-
-      expect(mapAntigravityUpstreamModel('claude-opus-5-6')).toBe('claude-opus-5-6-thinking')
-      expect(mapAntigravityUpstreamModel('gemini-claude-opus-5-6')).toBe('claude-opus-5-6-thinking')
-      expect(mapAntigravityUpstreamModel('gemini-claude-sonnet-5-6')).toBe('claude-sonnet-5-6')
-      expect(mapAntigravityUpstreamModel('gemini-3.1-pro-preview-low')).toBe('gemini-3.1-pro-low')
-      expect(mapAntigravityUpstreamModel('gemini-3.1-pro-preview-xhigh')).toBe(
-        'gemini-3.1-pro-high'
-      )
-
-      expect(getAntigravityModelAlias('claude-opus-5-6-thinking')).toBe(
-        'gemini-claude-opus-5-6-thinking'
-      )
-      expect(getAntigravityModelAlias('claude-fable-5-2')).toBe('gemini-claude-fable-5-2')
-
-      expect(getAntigravityModelMetadata('claude-opus-5-6')).toMatchObject({
-        maxCompletionTokens: 64000,
-        thinking: { min: 1024, max: 200000 }
-      })
-      expect(getAntigravityModelMetadata('claude-fable-5-2')).toMatchObject({
-        maxCompletionTokens: 64000
-      })
-      expect(getAntigravityModelMetadata('gemini-4-carbon')).toMatchObject({
-        name: 'models/gemini-4-carbon',
-        thinking: { min: 128, max: 32768 }
-      })
-      expect(getAntigravityModelMetadata('gemini-3.8-flash')).toMatchObject({
-        name: 'models/gemini-3.8-flash',
-        thinking: { levels: ['minimal', 'low', 'medium', 'high'] }
-      })
-
-      expect(supportsAntigravityThinkingLevel('gemini-4-carbon')).toBe(true)
-      expect(supportsAntigravityThinkingLevel('gemini-3.5-flash')).toBe(true)
-      expect(supportsAntigravityThinkingLevel('gemini-2.5-flash')).toBe(false)
-    })
-  })
-
-  describe('Grok, Gemini CLI, and Droid CLI validators', () => {
-    it('supports dated snapshot suffixes for Grok 4.7/4.6/4.5 reasoning_effort', () => {
-      expect(grokHelper.supportsReasoningEffort('grok-4.7-20261105')).toBe(true)
-      expect(grokHelper.supportsXHighReasoningEffort('grok-4.7-2026-11-05')).toBe(true)
-      expect(grokHelper.supportsXHighReasoningEffort('xai/grok-4.6-0915')).toBe(true)
-      expect(grokHelper.supportsReasoningEffort('grok-4.5-20260801')).toBe(true)
-      expect(grokHelper.supportsXHighReasoningEffort('grok-4.5-20260801')).toBe(false)
-      expect(grokHelper.supportsReasoningEffort('grok-4')).toBe(false)
-
-      expect(
-        grokHelper.normalizeChatCompletionsBody({
-          model: 'grok-4.7-20261105',
-          reasoning_effort: 'x-high'
-        }).reasoning_effort
-      ).toBe('xhigh')
+      expect(ClientValidator.getSupportedClients()).toEqual(['claude_code', 'codex_cli'])
+      expect(ClientValidator.getAvailableClients().map((c) => c.id)).toEqual([
+        'claude_code',
+        'codex_cli'
+      ])
     })
 
-    it('validates @google/gemini-cli 0.7x User-Agent strings including model suffixes and prereleases', () => {
-      const makeReq = (
-        ua,
-        originalUrl = '/gemini/v1beta/models/gemini-4-carbon:generateContent'
-      ) => ({
-        headers: { 'user-agent': ua },
-        originalUrl
-      })
+    it('validates Claude Code via pure protocol headers without system-prompt scanning', () => {
+      expect(
+        ClaudeCodeValidator.validate({
+          path: '/api/v1/messages',
+          headers: {
+            'user-agent': 'claude-cli/2.1.22 (external, cli)',
+            'anthropic-version': '2023-06-01'
+          },
+          body: { model: 'claude-sonnet-5-6', messages: [{ role: 'user', content: 'hi' }] }
+        })
+      ).toBe(true)
 
       expect(
-        GeminiCliValidator.validate(
-          makeReq('GeminiCLI/0.75.2/gemini-3.5-flash (linux; x64) google-api-nodejs-client/10.1.0')
-        )
+        ClaudeCodeValidator.validate({
+          path: '/claude/v1/messages',
+          headers: {
+            'user-agent': 'claude-code/1.0.12',
+            'anthropic-beta': 'claude-code-20250219'
+          },
+          body: {}
+        })
       ).toBe(true)
-      expect(
-        GeminiCliValidator.validate(
-          makeReq('GeminiCLI/0.76.0-nightly.20261201.abc123/gemini-4-carbon (win32; x64)')
-        )
-      ).toBe(true)
-      expect(GeminiCliValidator.validate(makeReq('GeminiCLI/v0.72.0 (darwin; arm64)'))).toBe(true)
 
-      expect(GeminiCliValidator.validate(makeReq('GeminiCLI/.'))).toBe(false)
-      expect(GeminiCliValidator.validate(makeReq('curl/8.7.1'))).toBe(false)
-      expect(GeminiCliValidator.compareVersions('0.76.0-nightly.1', '0.75.2')).toBe(1)
+      expect(
+        ClaudeCodeValidator.validate({
+          path: '/api/v1/messages/count_tokens',
+          headers: {
+            'user-agent': 'node-fetch',
+            'x-app': 'cli-bg'
+          }
+        })
+      ).toBe(true)
+
+      // Rejects /v1/messages when missing both anthropic-version and anthropic-beta
+      expect(
+        ClaudeCodeValidator.validate({
+          path: '/api/v1/messages',
+          headers: {
+            'user-agent': 'claude-cli/2.1.22'
+          }
+        })
+      ).toBe(false)
+
+      // Rejects non-Claude endpoints and generic User-Agents
+      expect(
+        ClaudeCodeValidator.validate({
+          path: '/openai/v1/responses',
+          headers: {
+            'user-agent': 'claude-cli/2.1.22',
+            'anthropic-version': '2023-06-01'
+          }
+        })
+      ).toBe(false)
+      expect(
+        ClaudeCodeValidator.validate({
+          path: '/api/v1/messages',
+          headers: {
+            'user-agent': 'curl/8.7.1',
+            'anthropic-version': '2023-06-01'
+          }
+        })
+      ).toBe(false)
     })
 
-    it('validates Factory Droid CLI stable/prerelease UAs and x-factory-client headers', () => {
+    it('validates Codex CLI/Desktop/SDK via pure protocol headers without prompt or model locks', () => {
       expect(
-        DroidCliValidator.validate({
-          headers: { 'user-agent': 'factory-cli/0.32.1' }
+        CodexCliValidator.validate({
+          path: '/openai/v1/responses',
+          headers: {
+            'user-agent': 'codex_cli_rs/0.144.5 (Windows 11; x86_64)',
+            originator: 'codex_cli_rs',
+            session_id: '0195f7c0-6e8b-7a12-9d3e-123456789abc'
+          },
+          body: { model: 'gpt-5.6', instructions: 'Custom instructions' }
         })
       ).toBe(true)
+
+      // Allows Codex Desktop / web-gateway without originator header
       expect(
-        DroidCliValidator.validate({
-          headers: { 'user-agent': 'factory-cli/1.4.0-beta.2 (darwin; arm64)' }
+        CodexCliValidator.validate({
+          path: '/api/v1/responses/compact',
+          headers: {
+            'user-agent': 'Codex Desktop/web-gateway (macOS; arm64)'
+          },
+          body: { model: 'gpt-5.4-pro' }
         })
       ).toBe(true)
+
+      // Allows @openai/codex SDK without originator
       expect(
-        DroidCliValidator.validate({
-          headers: { 'user-agent': 'axios/1.7.0', 'x-factory-client': ['droid-desktop'] }
+        CodexCliValidator.validate({
+          path: '/v1/responses',
+          headers: {
+            'user-agent': '@openai/codex/0.144.0'
+          }
         })
       ).toBe(true)
+
+      // Rejects incompatible originator, short session_id, wrong path, or generic UA
       expect(
-        DroidCliValidator.validate({
+        CodexCliValidator.validate({
+          path: '/openai/v1/responses',
+          headers: {
+            'user-agent': 'codex_cli_rs/0.144.5',
+            originator: 'codex_vscode'
+          }
+        })
+      ).toBe(false)
+      expect(
+        CodexCliValidator.validate({
+          path: '/openai/v1/responses',
+          headers: {
+            'user-agent': 'codex_cli_rs/0.144.5',
+            originator: 'codex_cli_rs',
+            session_id: 'too-short'
+          }
+        })
+      ).toBe(false)
+      expect(
+        CodexCliValidator.validate({
+          path: '/api/v1/messages',
+          headers: {
+            'user-agent': 'codex_cli_rs/0.144.5',
+            originator: 'codex_cli_rs'
+          }
+        })
+      ).toBe(false)
+      expect(
+        CodexCliValidator.validate({
+          path: '/openai/v1/responses',
           headers: { 'user-agent': 'curl/8.7.1' }
         })
       ).toBe(false)
+      expect(CodexCliValidator.compareVersions('0.145.0-alpha.1', '0.144.5')).toBe(1)
     })
   })
 
@@ -288,13 +296,9 @@ describe('Late-2026 Models Modernization Suite', () => {
     })
 
     it('resolves non-zero, finite pricing for every model in config/models.js', () => {
-      const allCatalogModels = [
-        ...modelsConfig.CLAUDE_MODELS,
-        ...modelsConfig.GEMINI_MODELS,
-        ...modelsConfig.OPENAI_MODELS,
-        ...modelsConfig.GROK_MODELS,
-        ...modelsConfig.BEDROCK_MODELS
-      ].map((entry) => entry.value)
+      const allCatalogModels = [...modelsConfig.CLAUDE_MODELS, ...modelsConfig.OPENAI_MODELS].map(
+        (entry) => entry.value
+      )
 
       const usage = {
         input_tokens: 10000,
@@ -316,7 +320,7 @@ describe('Late-2026 Models Modernization Suite', () => {
       }
     })
 
-    it('applies flat 1M context pricing and Fast Mode 6x correctly to Claude 5.x models', () => {
+    it('applies flat 1M context pricing and Fast Mode 6x to Claude models and 2x priority tier to OpenAI models', () => {
       const usage = {
         input_tokens: 250000,
         output_tokens: 5000,
@@ -333,23 +337,32 @@ describe('Late-2026 Models Modernization Suite', () => {
       expect(opus56.pricing.input).toBeCloseTo(0.00003, 12)
       expect(opus56.pricing.output).toBeCloseTo(0.00015, 12)
 
-      // Gemini 4 Carbon [1m] above 200K still applies tiered 200K+ pricing ($4/$18 per 1M)
-      const gemini4 = pricingService.calculateCost(
+      // Claude Sonnet 4.5 [1m] above 200K also uses flat official pricing ($3/$15 per 1M)
+      const sonnet45 = pricingService.calculateCost(
         { input_tokens: 250000, output_tokens: 2000 },
-        'gemini-4-carbon[1m]'
+        'claude-sonnet-4-5-20250929[1m]'
       )
-      expect(gemini4.hasPricing).toBe(true)
-      expect(gemini4.isLongContextRequest).toBe(true)
-      expect(gemini4.pricing.input).toBeCloseTo(0.000004, 12)
-      expect(gemini4.pricing.output).toBeCloseTo(0.000018, 12)
+      expect(sonnet45.hasPricing).toBe(true)
+      expect(sonnet45.isLongContextRequest).toBe(false)
+      expect(sonnet45.pricing.input).toBeCloseTo(0.000003, 12)
+      expect(sonnet45.pricing.output).toBeCloseTo(0.000015, 12)
+
+      // OpenAI GPT-5.6 priority serviceTier applies 2x pricing ($3.5/$28 vs standard $1.75/$14 per 1M)
+      const gptPriority = CostCalculator.calculateCost(
+        { input_tokens: 1000000, output_tokens: 1000000 },
+        'gpt-5.6',
+        'priority'
+      )
+      expect(gptPriority.costs.input).toBeCloseTo(3.5, 6)
+      expect(gptPriority.costs.output).toBeCloseTo(28, 6)
     })
 
     it('memoizes resolved lookups in a Map and invalidates automatically on pricingData reload', () => {
       const spy = jest.spyOn(pricingService, '_buildExactLookupCandidates')
 
-      const first = pricingService.getModelPricing('us.anthropic.claude-opus-5-6-v1:0')
-      const second = pricingService.getModelPricing('us.anthropic.claude-opus-5-6-v1:0')
-      const third = pricingService.getModelPricing('us.anthropic.claude-opus-5-6-v1:0')
+      const first = pricingService.getModelPricing('claude-opus-5-6')
+      const second = pricingService.getModelPricing('claude-opus-5-6')
+      const third = pricingService.getModelPricing('claude-opus-5-6')
 
       expect(first).toBe(second)
       expect(second).toBe(third)
@@ -395,13 +408,6 @@ describe('Late-2026 Models Modernization Suite', () => {
       )
       expect(gptPro.pricing.input).toBe(21)
       expect(gptPro.pricing.output).toBe(168)
-
-      const grok = CostCalculator.calculateCost(
-        { input_tokens: 1000000, output_tokens: 1000000 },
-        'xai/grok-4.7-latest'
-      )
-      expect(grok.pricing.input).toBe(3)
-      expect(grok.pricing.output).toBe(15)
 
       const unknown = CostCalculator.calculateCost(
         { input_tokens: 1000000, output_tokens: 1000000 },

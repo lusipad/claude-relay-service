@@ -2,14 +2,14 @@ const express = require('express')
 const accountGroupService = require('../../services/accountGroupService')
 const claudeAccountService = require('../../services/account/claudeAccountService')
 const claudeConsoleAccountService = require('../../services/account/claudeConsoleAccountService')
-const geminiAccountService = require('../../services/account/geminiAccountService')
 const openaiAccountService = require('../../services/account/openaiAccountService')
-const droidAccountService = require('../../services/account/droidAccountService')
-const grokAccountService = require('../../services/account/grokAccountService')
+const openaiResponsesAccountService = require('../../services/account/openaiResponsesAccountService')
 const { authenticateAdmin } = require('../../middleware/auth')
 const logger = require('../../utils/logger')
 
 const router = express.Router()
+
+const ALLOWED_PLATFORMS = ['claude', 'openai']
 
 // 👥 账户分组管理
 
@@ -17,6 +17,10 @@ const router = express.Router()
 router.post('/', authenticateAdmin, async (req, res) => {
   try {
     const { name, platform, description } = req.body
+
+    if (platform && !ALLOWED_PLATFORMS.includes(platform)) {
+      return res.status(400).json({ error: '平台类型必须是 claude 或 openai' })
+    }
 
     const group = await accountGroupService.createGroup({
       name,
@@ -98,34 +102,22 @@ router.get('/:groupId/members', authenticateAdmin, async (req, res) => {
 
     const memberIds = await accountGroupService.getGroupMembers(groupId)
 
-    // 获取成员详细信息
+    // 获取成员详细信息（仅 Claude 与 OpenAI 平台）
     const members = []
     for (const memberId of memberIds) {
-      // 根据分组平台优先查找对应账户
       let account = null
-      switch (group.platform) {
-        case 'droid':
-          account = await droidAccountService.getAccount(memberId)
-          break
-        case 'grok':
-          account = await grokAccountService.getAccount(memberId, { includeSecrets: false })
-          break
-        case 'gemini':
-          account = await geminiAccountService.getAccount(memberId)
-          break
-        case 'openai':
-          account = await openaiAccountService.getAccount(memberId)
-          break
-        case 'claude':
-        default:
-          account = await claudeAccountService.getAccount(memberId)
-          if (!account) {
-            account = await claudeConsoleAccountService.getAccount(memberId)
-          }
-          break
+      if (group.platform === 'openai') {
+        account = await openaiAccountService.getAccount(memberId)
+        if (!account) {
+          account = await openaiResponsesAccountService.getAccount(memberId)
+        }
+      } else {
+        account = await claudeAccountService.getAccount(memberId)
+        if (!account) {
+          account = await claudeConsoleAccountService.getAccount(memberId)
+        }
       }
 
-      // 兼容旧数据：若按平台未找到，则继续尝试其他平台
       if (!account) {
         account = await claudeAccountService.getAccount(memberId)
       }
@@ -133,16 +125,10 @@ router.get('/:groupId/members', authenticateAdmin, async (req, res) => {
         account = await claudeConsoleAccountService.getAccount(memberId)
       }
       if (!account) {
-        account = await geminiAccountService.getAccount(memberId)
-      }
-      if (!account) {
         account = await openaiAccountService.getAccount(memberId)
       }
-      if (!account && group.platform !== 'droid') {
-        account = await droidAccountService.getAccount(memberId)
-      }
-      if (!account && group.platform !== 'grok') {
-        account = await grokAccountService.getAccount(memberId, { includeSecrets: false })
+      if (!account) {
+        account = await openaiResponsesAccountService.getAccount(memberId)
       }
 
       if (account) {

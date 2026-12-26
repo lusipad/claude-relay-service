@@ -7,11 +7,10 @@ const serviceRatesService = require('./serviceRatesService')
 const requestDetailService = require('./requestDetailService')
 const { isClaudeFamilyModel } = require('../utils/modelHelper')
 const { finalizeRequestDetailMeta } = require('../utils/requestDetailHelper')
-const requestBodyRuleService = require('./requestBodyRuleService')
 const hotPathCache = require('../utils/hotPathCache')
 
 // 🚀 已解析 API Key 元数据缓存（hash -> 解析后的静态配置模板，短 TTL + singleflight）
-// 避免并发请求在 validateApiKey 中重复执行 HGET + HGETALL + 6×JSON.parse
+// 避免并发请求在 validateApiKey 中重复执行 HGET + HGETALL + JSON.parse
 const apiKeyParsedCache = hotPathCache.createCache('apikey:parsed', {
   ttlMs: 3000,
   ttlEnv: 'HOT_CACHE_APIKEY_TTL_MS',
@@ -27,37 +26,20 @@ const ACCOUNT_TYPE_CONFIG = {
   claude: { prefix: 'claude:account:' },
   'claude-console': { prefix: 'claude_console_account:' },
   openai: { prefix: 'openai:account:' },
-  'openai-responses': { prefix: 'openai_responses_account:' },
-  'azure-openai': { prefix: 'azure_openai:account:' },
-  gemini: { prefix: 'gemini_account:' },
-  'gemini-api': { prefix: 'gemini_api_account:' },
-  droid: { prefix: 'droid:account:' },
-  grok: { prefix: 'grok_account:' }
+  'openai-responses': { prefix: 'openai_responses_account:' }
 }
 
-const ACCOUNT_TYPE_PRIORITY = [
-  'openai',
-  'openai-responses',
-  'azure-openai',
-  'claude',
-  'claude-console',
-  'gemini',
-  'gemini-api',
-  'droid',
-  'grok'
-]
+const ACCOUNT_TYPE_PRIORITY = ['openai', 'openai-responses', 'claude', 'claude-console']
 
 const ACCOUNT_CATEGORY_MAP = {
   claude: 'claude',
   'claude-console': 'claude',
   openai: 'openai',
-  'openai-responses': 'openai',
-  'azure-openai': 'openai',
-  gemini: 'gemini',
-  'gemini-api': 'gemini',
-  droid: 'droid',
-  grok: 'grok'
+  'openai-responses': 'openai'
 }
+
+const VALID_PERMISSIONS = ['all', 'claude', 'openai']
+const VALID_SERVICE_PERMISSIONS = ['claude', 'openai']
 
 /**
  * 规范化权限数据，兼容旧格式（字符串）和新格式（数组）
@@ -69,6 +51,9 @@ function normalizePermissions(permissions) {
     return [] // 空 = 全部服务
   }
   if (Array.isArray(permissions)) {
+    if (permissions.includes('all')) {
+      return []
+    }
     return permissions
   }
   // 尝试解析 JSON 字符串（新格式存储）
@@ -77,7 +62,7 @@ function normalizePermissions(permissions) {
       try {
         const parsed = JSON.parse(permissions)
         if (Array.isArray(parsed)) {
-          return parsed
+          return parsed.includes('all') ? [] : parsed
         }
       } catch (e) {
         // 解析失败，继续处理为普通字符串
@@ -89,10 +74,11 @@ function normalizePermissions(permissions) {
     }
     // 兼容逗号分隔格式（修复历史错误数据，如 "claude,openai"）
     if (permissions.includes(',')) {
-      return permissions
+      const parts = permissions
         .split(',')
         .map((p) => p.trim())
         .filter(Boolean)
+      return parts.includes('all') ? [] : parts
     }
     // 旧单个字符串转为数组
     return [permissions]
@@ -100,10 +86,24 @@ function normalizePermissions(permissions) {
   return []
 }
 
+function validatePermissionsInput(permissions) {
+  if (permissions === undefined || permissions === null || permissions === '') {
+    return
+  }
+  const normalized = normalizePermissions(permissions)
+  for (const perm of normalized) {
+    if (!VALID_SERVICE_PERMISSIONS.includes(perm)) {
+      throw new Error(
+        `Invalid permission "${perm}". Valid permissions are: ${VALID_PERMISSIONS.join(', ')}`
+      )
+    }
+  }
+}
+
 /**
  * 检查是否有访问特定服务的权限
  * @param {string|array} permissions - 权限数据
- * @param {string} service - 服务名称（claude/gemini/openai/droid/grok）
+ * @param {string} service - 服务名称（claude/openai）
  * @returns {boolean} - 是否有权限
  */
 function hasPermission(permissions, service) {
@@ -122,12 +122,6 @@ function normalizeAccountTypeKey(type) {
   if (lower === 'openai_responses' || lower === 'openai-response' || lower === 'openai-responses') {
     return 'openai-responses'
   }
-  if (lower === 'azure_openai' || lower === 'azureopenai' || lower === 'azure-openai') {
-    return 'azure-openai'
-  }
-  if (lower === 'gemini_api' || lower === 'gemini-api') {
-    return 'gemini-api'
-  }
   return lower
 }
 
@@ -138,47 +132,7 @@ function sanitizeAccountIdForType(accountId, accountType) {
   if (accountType === 'openai-responses') {
     return accountId.replace(/^responses:/, '')
   }
-  if (accountType === 'gemini-api') {
-    return accountId.replace(/^api:/, '')
-  }
   return accountId
-}
-
-function parseBooleanWithDefault(value, defaultValue = false) {
-  if (value === undefined || value === null || value === '') {
-    return defaultValue
-  }
-
-  if (typeof value === 'boolean') {
-    return value
-  }
-
-  if (typeof value === 'string') {
-    return value === 'true'
-  }
-
-  return Boolean(value)
-}
-
-function parseOpenAIResponsesPayloadRules(rawRules) {
-  if (rawRules === undefined || rawRules === null || rawRules === '') {
-    return []
-  }
-
-  let parsedRules = rawRules
-  if (typeof rawRules === 'string') {
-    try {
-      parsedRules = JSON.parse(rawRules)
-    } catch (error) {
-      return []
-    }
-  }
-
-  if (!Array.isArray(parsedRules)) {
-    return []
-  }
-
-  return parsedRules.map((rule) => requestBodyRuleService.normalizeRule(rule)).filter(Boolean)
 }
 
 class ApiKeyService {
@@ -254,9 +208,6 @@ class ApiKeyService {
       serviceRates = {}
     }
 
-    const openaiResponsesPayloadRules = parseOpenAIResponsesPayloadRules(
-      keyData.openaiResponsesPayloadRules
-    )
     const permissions = normalizePermissions(keyData.permissions)
     const expiresAtMs = keyData.expiresAt ? Date.parse(keyData.expiresAt) : null
 
@@ -268,12 +219,7 @@ class ApiKeyService {
       expiresAt: keyData.expiresAt,
       claudeAccountId: keyData.claudeAccountId,
       claudeConsoleAccountId: keyData.claudeConsoleAccountId,
-      geminiAccountId: keyData.geminiAccountId,
       openaiAccountId: keyData.openaiAccountId,
-      azureOpenaiAccountId: keyData.azureOpenaiAccountId,
-      bedrockAccountId: keyData.bedrockAccountId,
-      droidAccountId: keyData.droidAccountId,
-      grokAccountId: keyData.grokAccountId,
       permissions: Object.freeze(Array.isArray(permissions) ? [...permissions] : []),
       tokenLimit: parseInt(keyData.tokenLimit),
       concurrencyLimit: parseInt(keyData.concurrencyLimit || 0),
@@ -292,17 +238,6 @@ class ApiKeyService {
       tags: Object.freeze(Array.isArray(tags) ? [...tags] : []),
       serviceRates: Object.freeze(
         serviceRates && typeof serviceRates === 'object' ? { ...serviceRates } : {}
-      ),
-      enableOpenAIResponsesCodexAdaptation: parseBooleanWithDefault(
-        keyData.enableOpenAIResponsesCodexAdaptation,
-        true
-      ),
-      enableOpenAIResponsesPayloadRules: parseBooleanWithDefault(
-        keyData.enableOpenAIResponsesPayloadRules,
-        false
-      ),
-      openaiResponsesPayloadRules: Object.freeze(
-        openaiResponsesPayloadRules.map((r) => Object.freeze({ ...r }))
       )
     })
 
@@ -323,7 +258,6 @@ class ApiKeyService {
       allowedClients: [...template.allowedClients],
       tags: [...template.tags],
       serviceRates: { ...template.serviceRates },
-      openaiResponsesPayloadRules: template.openaiResponsesPayloadRules.map((r) => ({ ...r })),
       dailyCost: costData.dailyCost || 0,
       totalCost: costData.totalCost || 0,
       weeklyOpusCost: costData.weeklyOpusCost || 0
@@ -378,13 +312,8 @@ class ApiKeyService {
       expiresAt = null,
       claudeAccountId = null,
       claudeConsoleAccountId = null,
-      geminiAccountId = null,
       openaiAccountId = null,
-      azureOpenaiAccountId = null,
-      bedrockAccountId = null, // 添加 Bedrock 账号ID支持
-      droidAccountId = null,
-      grokAccountId = null,
-      permissions = [], // 数组格式，空数组表示全部服务，如 ['claude', 'gemini']
+      permissions = [], // 数组格式，空数组表示全部服务，有效值: ['claude', 'openai'] / 'all'
       isActive = true,
       concurrencyLimit = 0,
       rateLimitWindow = null,
@@ -404,26 +333,15 @@ class ApiKeyService {
       icon = '', // 新增：图标（base64编码）
       serviceRates = {}, // API Key 级别服务倍率覆盖
       weeklyResetDay = 1, // 周费用重置日 (1=周一 ... 7=周日)
-      weeklyResetHour = 0, // 周费用重置时 (0-23)
-      enableOpenAIResponsesCodexAdaptation = true,
-      enableOpenAIResponsesPayloadRules = false,
-      openaiResponsesPayloadRules = []
+      weeklyResetHour = 0 // 周费用重置时 (0-23)
     } = options
 
-    const payloadRulesValidation = requestBodyRuleService.validateAndNormalizeRules(
-      openaiResponsesPayloadRules
-    )
-    if (!payloadRulesValidation.valid) {
-      throw new Error(payloadRulesValidation.error)
-    }
+    validatePermissionsInput(permissions)
 
     // 生成简单的API Key (64字符十六进制)
     const apiKey = `${this.prefix}${this._generateSecretKey()}`
     const keyId = uuidv4()
     const hashedKey = this._hashApiKey(apiKey)
-
-    // 处理 permissions
-    const _permissionsValue = permissions
 
     const keyData = {
       id: keyId,
@@ -438,12 +356,7 @@ class ApiKeyService {
       isActive: String(isActive),
       claudeAccountId: claudeAccountId || '',
       claudeConsoleAccountId: claudeConsoleAccountId || '',
-      geminiAccountId: geminiAccountId || '',
       openaiAccountId: openaiAccountId || '',
-      azureOpenaiAccountId: azureOpenaiAccountId || '',
-      bedrockAccountId: bedrockAccountId || '', // 添加 Bedrock 账号ID
-      droidAccountId: droidAccountId || '',
-      grokAccountId: grokAccountId || '',
       permissions: JSON.stringify(normalizePermissions(permissions)),
       enableModelRestriction: String(enableModelRestriction),
       restrictedModels: JSON.stringify(restrictedModels || []),
@@ -467,10 +380,7 @@ class ApiKeyService {
       icon: icon || '', // 新增：图标（base64编码）
       serviceRates: JSON.stringify(serviceRates || {}), // API Key 级别服务倍率
       weeklyResetDay: String(weeklyResetDay || 1), // 周费用重置日 (1-7)
-      weeklyResetHour: String(weeklyResetHour || 0), // 周费用重置时 (0-23)
-      enableOpenAIResponsesCodexAdaptation: String(enableOpenAIResponsesCodexAdaptation !== false),
-      enableOpenAIResponsesPayloadRules: String(enableOpenAIResponsesPayloadRules === true),
-      openaiResponsesPayloadRules: JSON.stringify(payloadRulesValidation.rules)
+      weeklyResetHour: String(weeklyResetHour || 0) // 周费用重置时 (0-23)
     }
 
     // 保存API Key数据并建立哈希映射
@@ -515,12 +425,7 @@ class ApiKeyService {
       isActive: keyData.isActive === 'true',
       claudeAccountId: keyData.claudeAccountId,
       claudeConsoleAccountId: keyData.claudeConsoleAccountId,
-      geminiAccountId: keyData.geminiAccountId,
       openaiAccountId: keyData.openaiAccountId,
-      azureOpenaiAccountId: keyData.azureOpenaiAccountId,
-      bedrockAccountId: keyData.bedrockAccountId, // 添加 Bedrock 账号ID
-      droidAccountId: keyData.droidAccountId,
-      grokAccountId: keyData.grokAccountId,
       permissions: normalizePermissions(keyData.permissions),
       enableModelRestriction: keyData.enableModelRestriction === 'true',
       restrictedModels: JSON.parse(keyData.restrictedModels),
@@ -538,18 +443,7 @@ class ApiKeyService {
       createdAt: keyData.createdAt,
       expiresAt: keyData.expiresAt,
       createdBy: keyData.createdBy,
-      serviceRates: JSON.parse(keyData.serviceRates || '{}'), // API Key 级别服务倍率
-      enableOpenAIResponsesCodexAdaptation: parseBooleanWithDefault(
-        keyData.enableOpenAIResponsesCodexAdaptation,
-        true
-      ),
-      enableOpenAIResponsesPayloadRules: parseBooleanWithDefault(
-        keyData.enableOpenAIResponsesPayloadRules,
-        false
-      ),
-      openaiResponsesPayloadRules: parseOpenAIResponsesPayloadRules(
-        keyData.openaiResponsesPayloadRules
-      )
+      serviceRates: JSON.parse(keyData.serviceRates || '{}') // API Key 级别服务倍率
     }
   }
 
@@ -805,18 +699,6 @@ class ApiKeyService {
         tags = []
       }
 
-      const openaiResponsesPayloadRules = parseOpenAIResponsesPayloadRules(
-        keyData.openaiResponsesPayloadRules
-      )
-      const enableOpenAIResponsesCodexAdaptation = parseBooleanWithDefault(
-        keyData.enableOpenAIResponsesCodexAdaptation,
-        true
-      )
-      const enableOpenAIResponsesPayloadRules = parseBooleanWithDefault(
-        keyData.enableOpenAIResponsesPayloadRules,
-        false
-      )
-
       return {
         valid: true,
         keyData: {
@@ -833,12 +715,7 @@ class ApiKeyService {
           activatedAt: keyData.activatedAt || null,
           claudeAccountId: keyData.claudeAccountId,
           claudeConsoleAccountId: keyData.claudeConsoleAccountId,
-          geminiAccountId: keyData.geminiAccountId,
           openaiAccountId: keyData.openaiAccountId,
-          azureOpenaiAccountId: keyData.azureOpenaiAccountId,
-          bedrockAccountId: keyData.bedrockAccountId,
-          droidAccountId: keyData.droidAccountId,
-          grokAccountId: keyData.grokAccountId,
           permissions: normalizePermissions(keyData.permissions),
           tokenLimit: parseInt(keyData.tokenLimit),
           concurrencyLimit: parseInt(keyData.concurrencyLimit || 0),
@@ -861,10 +738,7 @@ class ApiKeyService {
               parseInt(keyData.weeklyResetHour || 0)
             )) || 0,
           tags,
-          usage,
-          enableOpenAIResponsesCodexAdaptation,
-          enableOpenAIResponsesPayloadRules,
-          openaiResponsesPayloadRules
+          usage
         }
       }
     } catch (error) {
@@ -1063,14 +937,6 @@ class ApiKeyService {
         key.isActive = key.isActive === 'true'
         key.enableModelRestriction = key.enableModelRestriction === 'true'
         key.enableClientRestriction = key.enableClientRestriction === 'true'
-        key.enableOpenAIResponsesCodexAdaptation = parseBooleanWithDefault(
-          key.enableOpenAIResponsesCodexAdaptation,
-          true
-        )
-        key.enableOpenAIResponsesPayloadRules = parseBooleanWithDefault(
-          key.enableOpenAIResponsesPayloadRules,
-          false
-        )
         key.permissions = normalizePermissions(key.permissions)
         key.dailyCostLimit = parseFloat(key.dailyCostLimit || 0)
         key.totalCostLimit = parseFloat(key.totalCostLimit || 0)
@@ -1151,13 +1017,6 @@ class ApiKeyService {
           key.tags = key.tags ? JSON.parse(key.tags) : []
         } catch (e) {
           key.tags = []
-        }
-        key.openaiResponsesPayloadRules = parseOpenAIResponsesPayloadRules(
-          key.openaiResponsesPayloadRules
-        )
-        // 不暴露已弃用字段
-        if (Object.prototype.hasOwnProperty.call(key, 'ccrAccountId')) {
-          delete key.ccrAccountId
         }
 
         let lastUsageRecord = null
@@ -1327,14 +1186,6 @@ class ApiKeyService {
           key.enableModelRestriction === 'true' || key.enableModelRestriction === true
         key.enableClientRestriction =
           key.enableClientRestriction === 'true' || key.enableClientRestriction === true
-        key.enableOpenAIResponsesCodexAdaptation = parseBooleanWithDefault(
-          key.enableOpenAIResponsesCodexAdaptation,
-          true
-        )
-        key.enableOpenAIResponsesPayloadRules = parseBooleanWithDefault(
-          key.enableOpenAIResponsesPayloadRules,
-          false
-        )
         key.isActivated = key.isActivated === 'true' || key.isActivated === true
         key.permissions = key.permissions || 'all'
         key.activationUnit = key.activationUnit || 'days'
@@ -1413,22 +1264,12 @@ class ApiKeyService {
         } else {
           key.tags = []
         }
-        if (Array.isArray(key.openaiResponsesPayloadRules)) {
-          // 已解析，保持不变
-        } else if (key.openaiResponsesPayloadRules) {
-          key.openaiResponsesPayloadRules = parseOpenAIResponsesPayloadRules(
-            key.openaiResponsesPayloadRules
-          )
-        } else {
-          key.openaiResponsesPayloadRules = []
-        }
 
         // 生成掩码key后再清理敏感字段
         if (key.apiKey) {
           key.maskedKey = `${this.prefix}****${key.apiKey.slice(-4)}`
         }
         delete key.apiKey
-        delete key.ccrAccountId
 
         // 不获取 lastUsage（太慢），设为 null
         key.lastUsage = null
@@ -1460,10 +1301,8 @@ class ApiKeyService {
         pipeline.hmget(
           `apikey:${keyId}`,
           'claudeAccountId',
-          'geminiAccountId',
+          'claudeConsoleAccountId',
           'openaiAccountId',
-          'droidAccountId',
-          'grokAccountId',
           'isDeleted'
         )
       }
@@ -1478,11 +1317,9 @@ class ApiKeyService {
           return {
             id,
             claudeAccountId: fields[0] || null,
-            geminiAccountId: fields[1] || null,
+            claudeConsoleAccountId: fields[1] || null,
             openaiAccountId: fields[2] || null,
-            droidAccountId: fields[3] || null,
-            grokAccountId: fields[4] || null,
-            isDeleted: fields[5] === 'true'
+            isDeleted: fields[3] === 'true'
           }
         })
         .filter((k) => k && !k.isDeleted)
@@ -1500,6 +1337,10 @@ class ApiKeyService {
         throw new Error('API key not found')
       }
 
+      if (updates.permissions !== undefined) {
+        validatePermissionsInput(updates.permissions)
+      }
+
       // 允许更新的字段
       const allowedUpdates = [
         'name',
@@ -1512,12 +1353,7 @@ class ApiKeyService {
         'isActive',
         'claudeAccountId',
         'claudeConsoleAccountId',
-        'geminiAccountId',
         'openaiAccountId',
-        'azureOpenaiAccountId',
-        'bedrockAccountId', // 添加 Bedrock 账号ID
-        'droidAccountId',
-        'grokAccountId',
         'permissions',
         'expiresAt',
         'activationDays', // 新增：激活后有效天数
@@ -1538,10 +1374,7 @@ class ApiKeyService {
         'createdBy', // 新增：创建者（所有者变更）
         'serviceRates', // API Key 级别服务倍率
         'weeklyResetDay', // 周费用重置日 (1-7)
-        'weeklyResetHour', // 周费用重置时 (0-23)
-        'enableOpenAIResponsesCodexAdaptation',
-        'enableOpenAIResponsesPayloadRules',
-        'openaiResponsesPayloadRules'
+        'weeklyResetHour' // 周费用重置时 (0-23)
       ]
       const updatedData = { ...keyData }
 
@@ -1551,8 +1384,7 @@ class ApiKeyService {
             field === 'restrictedModels' ||
             field === 'allowedClients' ||
             field === 'tags' ||
-            field === 'serviceRates' ||
-            field === 'openaiResponsesPayloadRules'
+            field === 'serviceRates'
           ) {
             // 特殊处理数组/对象字段
             updatedData[field] = JSON.stringify(value || (field === 'serviceRates' ? {} : []))
@@ -1562,9 +1394,7 @@ class ApiKeyService {
           } else if (
             field === 'enableModelRestriction' ||
             field === 'enableClientRestriction' ||
-            field === 'isActivated' ||
-            field === 'enableOpenAIResponsesCodexAdaptation' ||
-            field === 'enableOpenAIResponsesPayloadRules'
+            field === 'isActivated'
           ) {
             // 布尔值转字符串
             updatedData[field] = String(value)
@@ -2009,8 +1839,8 @@ class ApiKeyService {
         return
       }
 
-      // 判断是否为 claude-official、claude-console 或 ccr 账户
-      const opusAccountTypes = ['claude-official', 'claude-console', 'ccr']
+      // 判断是否为 claude-official 或 claude-console 账户
+      const opusAccountTypes = ['claude-official', 'claude-console']
       if (!accountType || !opusAccountTypes.includes(accountType)) {
         logger.debug(`⚠️ Skipping Opus cost recording for non-Claude account type: ${accountType}`)
         return // 不是 claude 账户，直接返回
@@ -2420,9 +2250,6 @@ class ApiKeyService {
       if (typeof rawAccountId === 'string' && rawAccountId.startsWith('responses:')) {
         candidateIds.add(rawAccountId.replace(/^responses:/, ''))
       }
-      if (typeof rawAccountId === 'string' && rawAccountId.startsWith('api:')) {
-        candidateIds.add(rawAccountId.replace(/^api:/, ''))
-      }
     }
 
     if (candidateIds.size === 0) {
@@ -2441,18 +2268,16 @@ class ApiKeyService {
 
     if (modelName) {
       const lowerModel = modelName.toLowerCase()
-      if (lowerModel.includes('gpt') || lowerModel.includes('openai')) {
+      if (
+        lowerModel.includes('gpt') ||
+        lowerModel.includes('openai') ||
+        lowerModel.includes('codex')
+      ) {
         pushType('openai')
         pushType('openai-responses')
-        pushType('azure-openai')
-      } else if (lowerModel.includes('gemini')) {
-        pushType('gemini')
-        pushType('gemini-api')
       } else if (lowerModel.includes('claude') || lowerModel.includes('anthropic')) {
         pushType('claude')
         pushType('claude-console')
-      } else if (lowerModel.includes('droid')) {
-        pushType('droid')
       }
     }
 
@@ -2594,8 +2419,6 @@ class ApiKeyService {
           userId: key.userId,
           userUsername: key.userUsername,
           createdBy: key.createdBy,
-          droidAccountId: key.droidAccountId,
-          grokAccountId: key.grokAccountId,
           // Include deletion fields for deleted keys
           isDeleted: key.isDeleted,
           deletedAt: key.deletedAt,
@@ -2640,27 +2463,10 @@ class ApiKeyService {
         permissions: normalizePermissions(keyData.permissions),
         dailyCostLimit: parseFloat(keyData.dailyCostLimit || 0),
         totalCostLimit: parseFloat(keyData.totalCostLimit || 0),
-        // 所有平台账户绑定字段
+        // 原生 Claude & OpenAI 账户绑定字段
         claudeAccountId: keyData.claudeAccountId,
         claudeConsoleAccountId: keyData.claudeConsoleAccountId,
-        geminiAccountId: keyData.geminiAccountId,
-        openaiAccountId: keyData.openaiAccountId,
-        bedrockAccountId: keyData.bedrockAccountId,
-        droidAccountId: keyData.droidAccountId,
-        grokAccountId: keyData.grokAccountId,
-        azureOpenaiAccountId: keyData.azureOpenaiAccountId,
-        ccrAccountId: keyData.ccrAccountId,
-        enableOpenAIResponsesCodexAdaptation: parseBooleanWithDefault(
-          keyData.enableOpenAIResponsesCodexAdaptation,
-          true
-        ),
-        enableOpenAIResponsesPayloadRules: parseBooleanWithDefault(
-          keyData.enableOpenAIResponsesPayloadRules,
-          false
-        ),
-        openaiResponsesPayloadRules: parseOpenAIResponsesPayloadRules(
-          keyData.openaiResponsesPayloadRules
-        )
+        openaiAccountId: keyData.openaiAccountId
       }
     } catch (error) {
       logger.error('❌ Failed to get API key by ID:', error)
@@ -2805,15 +2611,8 @@ class ApiKeyService {
       const fieldMap = {
         claude: 'claudeAccountId',
         'claude-console': 'claudeConsoleAccountId',
-        gemini: 'geminiAccountId',
-        'gemini-api': 'geminiAccountId', // 特殊处理，带 api: 前缀
         openai: 'openaiAccountId',
-        'openai-responses': 'openaiAccountId', // 特殊处理，带 responses: 前缀
-        azure_openai: 'azureOpenaiAccountId',
-        bedrock: 'bedrockAccountId',
-        droid: 'droidAccountId',
-        grok: 'grokAccountId',
-        ccr: null // CCR 账号没有对应的 API Key 字段
+        'openai-responses': 'openaiAccountId' // 特殊处理，带 responses: 前缀
       }
 
       const field = fieldMap[accountType]
@@ -2830,9 +2629,6 @@ class ApiKeyService {
       if (accountType === 'openai-responses') {
         // OpenAI-Responses 特殊处理：查找 openaiAccountId 字段中带 responses: 前缀的
         boundKeys = allKeys.filter((key) => key.openaiAccountId === `responses:${accountId}`)
-      } else if (accountType === 'gemini-api') {
-        // Gemini-API 特殊处理：查找 geminiAccountId 字段中带 api: 前缀的
-        boundKeys = allKeys.filter((key) => key.geminiAccountId === `api:${accountId}`)
       } else {
         // 其他账号类型正常匹配
         boundKeys = allKeys.filter((key) => key[field] === accountId)
@@ -2843,8 +2639,6 @@ class ApiKeyService {
         const updates = {}
         if (accountType === 'openai-responses') {
           updates.openaiAccountId = null
-        } else if (accountType === 'gemini-api') {
-          updates.geminiAccountId = null
         } else if (accountType === 'claude-console') {
           updates.claudeConsoleAccountId = null
         } else {
@@ -3061,5 +2855,6 @@ apiKeyService.recordUsageMetrics = apiKeyService.recordUsage.bind(apiKeyService)
 // 导出权限辅助函数供路由使用
 apiKeyService.hasPermission = hasPermission
 apiKeyService.normalizePermissions = normalizePermissions
+apiKeyService.VALID_PERMISSIONS = VALID_PERMISSIONS
 
 module.exports = apiKeyService

@@ -295,10 +295,10 @@ function parseClaudeModelVersion(modelName) {
 }
 
 /**
- * 推断模型所属的上游厂商（会先去除 vendor 前缀）。
+ * 推断模型所属的上游厂商（会先去除历史 vendor 前缀）。
  *
  * @param {string} modelName
- * @returns {'anthropic'|'openai'|'google'|'xai'|null}
+ * @returns {'anthropic'|'openai'|null}
  */
 function getModelProvider(modelName) {
   if (!modelName || typeof modelName !== 'string') {
@@ -310,15 +310,8 @@ function getModelProvider(modelName) {
     return null
   }
 
-  // Antigravity 的 gemini-claude-* 实际是 Claude 模型，因此先判断 Claude
   if (isClaudeFamilyModel(m)) {
     return 'anthropic'
-  }
-  if (/(^|[/.])(grok-|grok$)/.test(m) || m.startsWith('xai/') || m.startsWith('x-ai/')) {
-    return 'xai'
-  }
-  if (/(^|[/.])gemini-/.test(m) || m.startsWith('models/gemini')) {
-    return 'google'
   }
   if (/(^|[/.])(gpt-|chatgpt-|codex-|o[1-9](-|$))/.test(m)) {
     return 'openai'

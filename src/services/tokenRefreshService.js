@@ -73,7 +73,7 @@ class TokenRefreshService {
   /**
    * 获取刷新锁
    * @param {string} accountId - 账户ID
-   * @param {string} platform - 平台类型 (claude/gemini)
+   * @param {string} platform - 平台类型 (claude/openai)
    * @returns {Promise<boolean>} 是否成功获取锁
    */
   async acquireRefreshLock(accountId, platform = 'claude') {
@@ -84,7 +84,7 @@ class TokenRefreshService {
   /**
    * 释放刷新锁
    * @param {string} accountId - 账户ID
-   * @param {string} platform - 平台类型 (claude/gemini)
+   * @param {string} platform - 平台类型 (claude/openai)
    */
   async releaseRefreshLock(accountId, platform = 'claude') {
     const lockKey = `token_refresh_lock:${platform}:${accountId}`
@@ -94,7 +94,7 @@ class TokenRefreshService {
   /**
    * 检查刷新锁状态
    * @param {string} accountId - 账户ID
-   * @param {string} platform - 平台类型 (claude/gemini)
+   * @param {string} platform - 平台类型 (claude/openai)
    * @returns {Promise<boolean>} 锁是否存在
    */
   async isRefreshLocked(accountId, platform = 'claude') {
@@ -112,7 +112,7 @@ class TokenRefreshService {
   /**
    * 获取锁的剩余TTL
    * @param {string} accountId - 账户ID
-   * @param {string} platform - 平台类型 (claude/gemini)
+   * @param {string} platform - 平台类型 (claude/openai)
    * @returns {Promise<number>} 剩余秒数，-1表示锁不存在
    */
   async getLockTTL(accountId, platform = 'claude') {

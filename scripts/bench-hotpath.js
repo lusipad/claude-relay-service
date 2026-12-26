@@ -10,8 +10,8 @@
  *   1. LRUCache throughput (100,000 mixed get/set ops with hits, updates & evictions)
  *   2. SSEParser / stream chunk parsing throughput (MB/s & chunks/sec across fragmented Claude & OpenAI SSE)
  *   3. headerFilter request header filtering throughput (ops/sec across Claude & OpenAI header filters)
- *   4. contents.js Claude Code prompt similarity validation latency (ops/sec & ms/op on 12KB system prompt)
- *   5. pricingService / costCalculator cost calculation throughput (ops/sec across Claude/OpenAI/Gemini models)
+ *   4. ClientValidators pure protocol/header validation throughput (ops/sec & ns/op across ClaudeCode & CodexCli)
+ *   5. pricingService / costCalculator cost calculation throughput (ops/sec across Claude & OpenAI models)
  *   6. Local HTTP SSE relay Keep-Alive vs Non-Keep-Alive throughput & P50/P95 latency (warmup 20, measure 200 @ c=8)
  *   7. Full Hot-Path E2E SSE Relay (Auth + Account Scheduler + Header Filter + Upstream SSE + Usage Recording)
  *      backed by an in-memory command-counting Redis harness (req/s, P50/P95, Redis commands/req & RTTs/req)
@@ -67,7 +67,8 @@ for (const method of [
 const LRUCache = require('../src/utils/lruCache')
 const { IncrementalSSEParser, SSELineSplitter } = require('../src/utils/sseParser')
 const { filterForClaude, filterForOpenAI } = require('../src/utils/headerFilter')
-const contents = require('../src/utils/contents')
+const ClaudeCodeValidator = require('../src/validators/clients/claudeCodeValidator')
+const CodexCliValidator = require('../src/validators/clients/codexCliValidator')
 const pricingService = require('../src/services/pricingService')
 const CostCalculator = require('../src/utils/costCalculator')
 const ProxyHelper = require('../src/utils/proxyHelper')
@@ -974,56 +975,56 @@ function benchHeaderFilter() {
 }
 
 // ---------------------------------------------------------------------------
-// Benchmark 4: contents.js Claude Code Prompt Similarity Validation (12KB prompt)
+// Benchmark 4: ClientValidators Pure Protocol & Header Validation
 // ---------------------------------------------------------------------------
 
-function benchClaudePromptSimilarity() {
-  const templates = Object.values(contents.promptMap || {})
-  const seedTemplate =
-    templates.find((t) => typeof t === 'string' && t.length > 1500) ||
-    "You are Claude Code, Anthropic's official CLI for Claude."
-  const baseText = seedTemplate.replace(/\{\{PLACEHOLDER\}\}/g, 'workspace/project')
-  const targetBytes = 12 * 1024
-  const dynamicSuffix =
-    '\n\n# Environment & Project Context\n' +
-    'Working directory: /workspace/claude-relay-service\n' +
-    'Platform: win32\n'
-  const paddingBlock = 'Tool definition & repository guideline line for benchmark workload.\n'
-  let prompt12KB = baseText + dynamicSuffix
-  while (Buffer.byteLength(prompt12KB, 'utf8') < targetBytes) {
-    prompt12KB += paddingBlock
+function benchClientValidators() {
+  const claudeReq = {
+    path: '/api/v1/messages',
+    originalUrl: '/api/v1/messages',
+    headers: {
+      'user-agent': 'claude-cli/2.1.22 (external, cli)',
+      'x-app': 'cli',
+      'anthropic-version': '2023-06-01',
+      'anthropic-beta': 'claude-code-20250219,oauth-2025-04-20'
+    },
+    body: { model: 'claude-sonnet-5-6', stream: true }
   }
-  prompt12KB = prompt12KB.slice(0, targetBytes)
-  const promptBytes = Buffer.byteLength(prompt12KB, 'utf8')
-
-  // Warmup: 10 validations
-  for (let i = 0; i < 10; i++) {
-    contents.bestSimilarityByTemplates(prompt12KB)
+  const codexReq = {
+    path: '/openai/v1/responses',
+    originalUrl: '/openai/v1/responses',
+    headers: {
+      'user-agent': 'codex_cli_rs/0.144.5 (Windows 11; x86_64)',
+      originator: 'codex_cli_rs',
+      session_id: '0195f7c0-6e8b-7a12-9d3e-123456789abc'
+    },
+    body: { model: 'gpt-5.3-codex', stream: true }
   }
 
-  // Alternate between a repeated hot prompt and slightly varied session prompts
-  const promptVariants = Array.from(
-    { length: 8 },
-    (_, i) => `${prompt12KB.slice(0, -16)}session-${1000 + i}`
-  )
+  for (let i = 0; i < 5000; i++) {
+    ClaudeCodeValidator.validate(claudeReq)
+    CodexCliValidator.validate(codexReq)
+  }
 
-  const totalOps = 160
-  let bestScore = 0
+  const pairs = 50000
+  const totalOps = pairs * 2
+  let validCount = 0
   const start = process.hrtime.bigint()
-  for (let i = 0; i < totalOps; i++) {
-    ;({ bestScore } = contents.bestSimilarityByTemplates(promptVariants[i & 7]))
+  for (let i = 0; i < pairs; i++) {
+    if (ClaudeCodeValidator.validate(claudeReq) && CodexCliValidator.validate(codexReq)) {
+      validCount += 2
+    }
   }
   const durationMs = hrMs(start)
 
   return {
-    name: 'Claude Prompt Similarity (12KB system prompt)',
+    name: 'ClientValidators Protocol Check (ClaudeCode + CodexCli)',
     ops: totalOps,
-    warmupOps: 10,
-    promptBytes,
+    warmupOps: 10000,
     durationMs: round(durationMs, 2),
-    opsPerSec: round((totalOps / durationMs) * 1000, 1),
-    msPerOp: round(durationMs / totalOps, 4),
-    bestScore: round(bestScore, 4)
+    opsPerSec: Math.round((totalOps / durationMs) * 1000),
+    nsPerOp: round((durationMs * 1e6) / totalOps, 1),
+    validCount
   }
 }
 
@@ -1045,7 +1046,7 @@ function benchCostCalculator() {
 
   const workloads = [
     {
-      model: 'claude-sonnet-4-5-20250929',
+      model: 'claude-sonnet-5-6',
       usage: {
         input_tokens: 4200,
         output_tokens: 850,
@@ -1055,7 +1056,7 @@ function benchCostCalculator() {
       }
     },
     {
-      model: 'claude-opus-4-1-20250805',
+      model: 'claude-opus-5-6',
       usage: {
         input_tokens: 2800,
         output_tokens: 1200,
@@ -1064,7 +1065,16 @@ function benchCostCalculator() {
       }
     },
     {
-      model: 'gpt-5',
+      model: 'claude-haiku-5-5',
+      usage: {
+        input_tokens: 2000,
+        output_tokens: 450,
+        cache_creation_input_tokens: 0,
+        cache_read_input_tokens: 1500
+      }
+    },
+    {
+      model: 'gpt-5.6',
       usage: {
         input_tokens: 5000,
         output_tokens: 900,
@@ -1073,7 +1083,7 @@ function benchCostCalculator() {
       }
     },
     {
-      model: 'gpt-4o',
+      model: 'gpt-5.4-pro',
       usage: {
         input_tokens: 3100,
         output_tokens: 600,
@@ -1082,21 +1092,12 @@ function benchCostCalculator() {
       }
     },
     {
-      model: 'gemini-2.5-pro',
+      model: 'gpt-5.3-codex',
       usage: {
         input_tokens: 6400,
         output_tokens: 1100,
         cache_creation_input_tokens: 0,
         cache_read_input_tokens: 4000
-      }
-    },
-    {
-      model: 'gemini-2.5-flash',
-      usage: {
-        input_tokens: 2000,
-        output_tokens: 450,
-        cache_creation_input_tokens: 0,
-        cache_read_input_tokens: 0
       }
     }
   ]
@@ -1118,7 +1119,7 @@ function benchCostCalculator() {
   const durationMs = hrMs(start)
 
   return {
-    name: 'CostCalculator (Claude / OpenAI / Gemini)',
+    name: 'CostCalculator (Claude / OpenAI)',
     ops: totalOps,
     warmupOps: 6000,
     durationMs: round(durationMs, 2),
@@ -1436,7 +1437,7 @@ async function seedHotPathRedis(mockClient, rawApiKey) {
     dailyCostLimit: '500',
     totalCostLimit: '5000',
     weeklyOpusCostLimit: '1000',
-    permissions: '["claude","openai","gemini"]',
+    permissions: '["claude","openai"]',
     enableModelRestriction: 'false',
     restrictedModels: '[]',
     enableClientRestriction: 'false',
@@ -1667,7 +1668,7 @@ function renderMarkdownReport(report) {
     `| ${microbenchmarks.headerFilter.name} | ${formatInt(microbenchmarks.headerFilter.ops)} (${formatInt(microbenchmarks.headerFilter.warmupOps)}) | **${formatInt(microbenchmarks.headerFilter.opsPerSec)} ops/s** | ${microbenchmarks.headerFilter.nsPerOp} ns/op |`
   )
   lines.push(
-    `| ${microbenchmarks.claudePromptSimilarity.name} | ${formatInt(microbenchmarks.claudePromptSimilarity.ops)} (${microbenchmarks.claudePromptSimilarity.warmupOps}) | **${formatInt(microbenchmarks.claudePromptSimilarity.opsPerSec)} ops/s** | **${microbenchmarks.claudePromptSimilarity.msPerOp} ms/op** (${microbenchmarks.claudePromptSimilarity.promptBytes} B, score ${microbenchmarks.claudePromptSimilarity.bestScore}) |`
+    `| ${microbenchmarks.clientValidators.name} | ${formatInt(microbenchmarks.clientValidators.ops)} (${formatInt(microbenchmarks.clientValidators.warmupOps)}) | **${formatInt(microbenchmarks.clientValidators.opsPerSec)} ops/s** | ${microbenchmarks.clientValidators.nsPerOp} ns/op |`
   )
   lines.push(
     `| ${microbenchmarks.costCalculator.name} | ${formatInt(microbenchmarks.costCalculator.ops)} (${formatInt(microbenchmarks.costCalculator.warmupOps)}) | **${formatInt(microbenchmarks.costCalculator.opsPerSec)} ops/s** | ${microbenchmarks.costCalculator.nsPerOp} ns/op |`
@@ -1702,7 +1703,7 @@ async function main() {
     const lruCache = benchLRUCache()
     const sseParser = benchSSEParser()
     const headerFilter = benchHeaderFilter()
-    const claudePromptSimilarity = benchClaudePromptSimilarity()
+    const clientValidators = benchClientValidators()
     const costCalculator = benchCostCalculator()
     const relayComparison = await benchHttpKeepAliveRelay()
     const hotPathE2E = await benchFullHotPathE2E()
@@ -1719,7 +1720,7 @@ async function main() {
         lruCache,
         sseParser,
         headerFilter,
-        claudePromptSimilarity,
+        clientValidators,
         costCalculator
       },
       relayComparison,
@@ -1753,7 +1754,7 @@ module.exports = {
   benchLRUCache,
   benchSSEParser,
   benchHeaderFilter,
-  benchClaudePromptSimilarity,
+  benchClientValidators,
   benchCostCalculator,
   benchHttpKeepAliveRelay,
   benchFullHotPathE2E

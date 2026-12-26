@@ -24,15 +24,7 @@ const TIER_PRICING = {
   gpt5Base: { input: 1.25, output: 10.0, cacheWrite: 1.25, cacheRead: 0.125 },
   gpt5Pro: { input: 21.0, output: 168.0, cacheWrite: 21.0, cacheRead: 2.1 },
   gpt5Mini: { input: 0.25, output: 2.0, cacheWrite: 0.25, cacheRead: 0.025 },
-  gpt5Nano: { input: 0.05, output: 0.4, cacheWrite: 0.05, cacheRead: 0.005 },
-  gemini3Pro: { input: 2.0, output: 12.0, cacheWrite: 0, cacheRead: 0.2 },
-  gemini3Flash: { input: 0.5, output: 3.0, cacheWrite: 0, cacheRead: 0.05 },
-  gemini25Pro: { input: 1.25, output: 10.0, cacheWrite: 0, cacheRead: 0.125 },
-  gemini25Flash: { input: 0.3, output: 2.5, cacheWrite: 0, cacheRead: 0.03 },
-  geminiFlashLite: { input: 0.1, output: 0.4, cacheWrite: 0, cacheRead: 0.01 },
-  grok4: { input: 3.0, output: 15.0, cacheWrite: 0, cacheRead: 0.75 },
-  grokFast: { input: 0.2, output: 1.5, cacheWrite: 0, cacheRead: 0.05 },
-  grok3Mini: { input: 0.3, output: 0.5, cacheWrite: 0, cacheRead: 0.075 }
+  gpt5Nano: { input: 0.05, output: 0.4, cacheWrite: 0.05, cacheRead: 0.005 }
 }
 
 // 静态备用价格配置 (USD per 1M tokens)
@@ -81,28 +73,6 @@ const MODEL_PRICING = {
   'gpt-5-nano': TIER_PRICING.gpt5Nano,
   'codex-mini': TIER_PRICING.gpt5Mini,
 
-  // Google Gemini 4 / 3.x / 2.5
-  'gemini-4-carbon': TIER_PRICING.gemini3Pro,
-  'gemini-4-neon': TIER_PRICING.gemini3Flash,
-  'gemini-4-hydrogen': TIER_PRICING.geminiFlashLite,
-  'gemini-3.8-flash': TIER_PRICING.gemini3Flash,
-  'gemini-3.5-flash': TIER_PRICING.gemini3Flash,
-  'gemini-3.5-flash-lite': TIER_PRICING.geminiFlashLite,
-  'gemini-3.1-pro-preview': TIER_PRICING.gemini3Pro,
-  'gemini-3-pro-preview': TIER_PRICING.gemini3Pro,
-  'gemini-3-flash-preview': TIER_PRICING.gemini3Flash,
-  'gemini-2.5-pro': TIER_PRICING.gemini25Pro,
-  'gemini-2.5-flash': TIER_PRICING.gemini25Flash,
-  'gemini-2.5-flash-lite': TIER_PRICING.geminiFlashLite,
-
-  // xAI Grok 4.x
-  'grok-4.7': TIER_PRICING.grok4,
-  'grok-4.6': TIER_PRICING.grok4,
-  'grok-4.5': TIER_PRICING.grok4,
-  'grok-4.3': TIER_PRICING.grok4,
-  'grok-build-0.1': TIER_PRICING.grokFast,
-  'grok-composer-2.5-fast': TIER_PRICING.grokFast,
-
   // 默认定价（用于完全未知的模型）
   unknown: {
     input: 3.0,
@@ -122,7 +92,7 @@ function normalizeStaticModelCandidate(model) {
   if (normalized.includes('@')) {
     normalized = normalized.split('@')[0]
   }
-  normalized = normalized.replace(/^(?:models|xai|x-ai|grok|openai|anthropic|google)\//i, '')
+  normalized = normalized.replace(/^(?:models|openai|anthropic)\//i, '')
   if (
     normalized.includes('.anthropic.') ||
     normalized.includes('.claude') ||
@@ -132,9 +102,6 @@ function normalizeStaticModelCandidate(model) {
       .replace(/^(?:us|eu|apac|global)\./i, '')
       .replace(/^anthropic\./i, '')
       .replace(/-v\d+:\d+$/i, '')
-  }
-  if (normalized.toLowerCase().startsWith('gemini-claude-')) {
-    normalized = normalized.slice('gemini-'.length)
   }
   normalized = normalized
     .replace(/-(minimal|low|medium|high|xhigh)$/i, '')
@@ -185,44 +152,6 @@ function matchFamilyTierPricing(canonical) {
       return TIER_PRICING.gpt5Modern
     }
     return TIER_PRICING.gpt5Base
-  }
-
-  const geminiMatch = /^gemini-(\d+)(?:\.(\d+))?-([a-z0-9-]+)$/.exec(canonical)
-  if (geminiMatch) {
-    const major = parseInt(geminiMatch[1], 10)
-    const minor = geminiMatch[2] ? parseInt(geminiMatch[2], 10) : 0
-    const variant = geminiMatch[3]
-    if (major >= 3 || (major === 2 && minor >= 5)) {
-      if (
-        /(?:^|-)flash-lite(?:-|$)/.test(variant) ||
-        (major >= 4 && /(?:^|-)(?:hydrogen|lite)(?:-|$)/.test(variant))
-      ) {
-        return TIER_PRICING.geminiFlashLite
-      }
-      if (
-        /(?:^|-)flash(?:-|$)/.test(variant) ||
-        (major >= 4 && /(?:^|-)neon(?:-|$)/.test(variant))
-      ) {
-        return major >= 3 ? TIER_PRICING.gemini3Flash : TIER_PRICING.gemini25Flash
-      }
-      if (/(?:^|-)(?:pro|ultra|carbon)(?:-|$)/.test(variant) || major >= 4) {
-        return major >= 3 ? TIER_PRICING.gemini3Pro : TIER_PRICING.gemini25Pro
-      }
-    }
-  }
-
-  const grokMatch = /^grok-(.+)$/.exec(canonical)
-  if (grokMatch) {
-    const variant = grokMatch[1]
-    if (/^3-mini(?:-|$)/.test(variant)) {
-      return TIER_PRICING.grok3Mini
-    }
-    if (/(?:^|-)(?:fast|composer|build|code|mini)(?:-|$)/.test(variant)) {
-      return TIER_PRICING.grokFast
-    }
-    if (/^[3-9](?:[.-]|$)/.test(variant)) {
-      return TIER_PRICING.grok4
-    }
   }
 
   return null

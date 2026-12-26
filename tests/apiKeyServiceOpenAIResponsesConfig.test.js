@@ -61,7 +61,7 @@ const billingEventPublisher = require('../src/services/billingEventPublisher')
 const CostCalculator = require('../src/utils/costCalculator')
 const apiKeyService = require('../src/services/apiKeyService')
 
-describe('apiKeyService openai responses config', () => {
+describe('apiKeyService native Claude & OpenAI configuration', () => {
   beforeEach(() => {
     jest.clearAllMocks()
     redis.getApiKey.mockResolvedValue({
@@ -80,46 +80,67 @@ describe('apiKeyService openai responses config', () => {
     billingEventPublisher.publishBillingEvent.mockResolvedValue()
   })
 
-  test('generateApiKey stores default toggle values', async () => {
-    redis.setApiKey.mockResolvedValue()
-
-    const result = await apiKeyService.generateApiKey({ name: 'Test Key' })
+  test('generateApiKey stores native Claude/OpenAI bindings and omits removed payload/provider fields', async () => {
+    const result = await apiKeyService.generateApiKey({
+      name: 'Test Key',
+      permissions: ['claude', 'openai'],
+      claudeAccountId: 'claude-acc-1',
+      claudeConsoleAccountId: 'console-acc-1',
+      openaiAccountId: 'responses:oai-acc-1'
+    })
     const [, storedKeyData] = redis.setApiKey.mock.calls[0]
 
-    expect(storedKeyData.enableOpenAIResponsesCodexAdaptation).toBe('true')
-    expect(storedKeyData.enableOpenAIResponsesPayloadRules).toBe('false')
-    expect(storedKeyData.openaiResponsesPayloadRules).toBe('[]')
+    expect(storedKeyData.permissions).toBe('["claude","openai"]')
+    expect(storedKeyData.claudeAccountId).toBe('claude-acc-1')
+    expect(storedKeyData.claudeConsoleAccountId).toBe('console-acc-1')
+    expect(storedKeyData.openaiAccountId).toBe('responses:oai-acc-1')
+    expect(storedKeyData.geminiAccountId).toBeUndefined()
+    expect(storedKeyData.bedrockAccountId).toBeUndefined()
+    expect(storedKeyData.droidAccountId).toBeUndefined()
+    expect(storedKeyData.azureOpenaiAccountId).toBeUndefined()
+    expect(storedKeyData.ccrAccountId).toBeUndefined()
+    expect(storedKeyData.enableOpenAIResponsesCodexAdaptation).toBeUndefined()
+    expect(storedKeyData.enableOpenAIResponsesPayloadRules).toBeUndefined()
+    expect(storedKeyData.openaiResponsesPayloadRules).toBeUndefined()
 
-    expect(result.enableOpenAIResponsesCodexAdaptation).toBe(true)
-    expect(result.enableOpenAIResponsesPayloadRules).toBe(false)
-    expect(result.openaiResponsesPayloadRules).toEqual([])
+    expect(result.permissions).toEqual(['claude', 'openai'])
+    expect(result.openaiAccountId).toBe('responses:oai-acc-1')
+    expect(result.enableOpenAIResponsesCodexAdaptation).toBeUndefined()
+    expect(result.enableOpenAIResponsesPayloadRules).toBeUndefined()
+    expect(result.openaiResponsesPayloadRules).toBeUndefined()
+
+    await expect(
+      apiKeyService.generateApiKey({ name: 'Bad Perms', permissions: ['gemini'] })
+    ).rejects.toThrow(/Invalid permission "gemini"/)
   })
 
-  test('updateApiKey serializes toggle and payload rule fields', async () => {
+  test('updateApiKey updates native bindings and permissions while ignoring obsolete fields', async () => {
     redis.getApiKey.mockResolvedValue({
       id: 'key-1',
       apiKey: 'hashed-key',
       name: 'Old Key',
       isActive: 'true',
+      permissions: '["all"]',
       tags: '[]'
     })
-    redis.setApiKey.mockResolvedValue()
 
     await apiKeyService.updateApiKey('key-1', {
+      permissions: ['openai'],
+      openaiAccountId: 'group:oai-group-1',
       enableOpenAIResponsesCodexAdaptation: false,
       enableOpenAIResponsesPayloadRules: true,
       openaiResponsesPayloadRules: [{ path: 'model', valueType: 'string', value: 'gpt-5' }]
     })
 
     const [, storedKeyData] = redis.setApiKey.mock.calls[0]
-    expect(storedKeyData.enableOpenAIResponsesCodexAdaptation).toBe('false')
-    expect(storedKeyData.enableOpenAIResponsesPayloadRules).toBe('true')
-    expect(storedKeyData.openaiResponsesPayloadRules).toBe(
-      JSON.stringify([{ path: 'model', valueType: 'string', value: 'gpt-5' }])
-    )
+    expect(storedKeyData.permissions).toBe('["openai"]')
+    expect(storedKeyData.openaiAccountId).toBe('group:oai-group-1')
+    expect(storedKeyData.enableOpenAIResponsesCodexAdaptation).toBeUndefined()
+    expect(storedKeyData.enableOpenAIResponsesPayloadRules).toBeUndefined()
+    expect(storedKeyData.openaiResponsesPayloadRules).toBeUndefined()
   })
 
-  test('getApiKeyById returns parsed toggle and rule values', async () => {
+  test('getApiKeyById returns clean native Claude/OpenAI key metadata', async () => {
     redis.getApiKey.mockResolvedValue({
       id: 'key-1',
       name: 'Key',
@@ -132,31 +153,24 @@ describe('apiKeyService openai responses config', () => {
       userId: '',
       userUsername: '',
       createdBy: 'admin',
-      permissions: '[]',
+      permissions: '["claude","openai"]',
       dailyCostLimit: '0',
       totalCostLimit: '0',
-      claudeAccountId: '',
+      claudeAccountId: 'claude-acc-1',
       claudeConsoleAccountId: '',
-      geminiAccountId: '',
-      openaiAccountId: '',
-      bedrockAccountId: '',
-      droidAccountId: '',
-      azureOpenaiAccountId: '',
-      ccrAccountId: '',
-      enableOpenAIResponsesCodexAdaptation: 'false',
-      enableOpenAIResponsesPayloadRules: 'true',
-      openaiResponsesPayloadRules: JSON.stringify([
-        { path: 'model', valueType: 'string', value: 'gpt-5' }
-      ])
+      openaiAccountId: 'oai-acc-1'
     })
 
     const result = await apiKeyService.getApiKeyById('key-1')
 
-    expect(result.enableOpenAIResponsesCodexAdaptation).toBe(false)
-    expect(result.enableOpenAIResponsesPayloadRules).toBe(true)
-    expect(result.openaiResponsesPayloadRules).toEqual([
-      { path: 'model', valueType: 'string', value: 'gpt-5' }
-    ])
+    expect(result.permissions).toEqual(['claude', 'openai'])
+    expect(result.claudeAccountId).toBe('claude-acc-1')
+    expect(result.openaiAccountId).toBe('oai-acc-1')
+    expect(result.geminiAccountId).toBeUndefined()
+    expect(result.bedrockAccountId).toBeUndefined()
+    expect(result.enableOpenAIResponsesCodexAdaptation).toBeUndefined()
+    expect(result.enableOpenAIResponsesPayloadRules).toBeUndefined()
+    expect(result.openaiResponsesPayloadRules).toBeUndefined()
   })
 
   test('recordUsageWithDetails uses CostCalculator unknown fallback for missing model pricing', async () => {

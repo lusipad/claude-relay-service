@@ -16,19 +16,11 @@ const { isWhitespaceOnlyBuffer } = require('./utils/hotPathCache')
 
 // Import routes
 const apiRoutes = require('./routes/api')
-const unifiedRoutes = require('./routes/unified')
 const adminRoutes = require('./routes/admin')
 const webRoutes = require('./routes/web')
 const apiStatsRoutes = require('./routes/apiStats')
-const geminiRoutes = require('./routes/geminiRoutes')
-const openaiGeminiRoutes = require('./routes/openaiGeminiRoutes')
-const standardGeminiRoutes = require('./routes/standardGeminiRoutes')
-const openaiClaudeRoutes = require('./routes/openaiClaudeRoutes')
 const openaiRoutes = require('./routes/openaiRoutes')
-const droidRoutes = require('./routes/droidRoutes')
-const grokRoutes = require('./routes/grokRoutes')
 const userRoutes = require('./routes/userRoutes')
-const azureOpenaiRoutes = require('./routes/azureOpenaiRoutes')
 const webhookRoutes = require('./routes/webhook')
 
 // Import middleware
@@ -339,45 +331,16 @@ class Application {
         logger.warn('⚠️ Admin SPA dist directory not found, skipping /admin-next route')
       }
 
-      // 🛣️ 路由
+      // 🛣️ 原生透传路由（Claude Messages & OpenAI Responses）
       this.app.use('/api', apiRoutes)
-      this.app.use('/api', unifiedRoutes) // 统一智能路由（支持 /v1/chat/completions 等）
       this.app.use('/claude', apiRoutes) // /claude 路由别名，与 /api 功能相同
-      // Anthropic (Claude Code) 路由：按路径强制分流到 Gemini OAuth 账户
-      // - /antigravity/api/v1/messages -> Antigravity OAuth
-      // - /gemini-cli/api/v1/messages -> Gemini CLI OAuth
-      this.app.use(
-        '/antigravity/api',
-        (req, res, next) => {
-          req._anthropicVendor = 'antigravity'
-          next()
-        },
-        apiRoutes
-      )
-      this.app.use(
-        '/gemini-cli/api',
-        (req, res, next) => {
-          req._anthropicVendor = 'gemini-cli'
-          next()
-        },
-        apiRoutes
-      )
+      this.app.use('/openai', openaiRoutes) // OpenAI Responses API（/openai/responses, /openai/v1/responses）
+      this.app.use('/api', openaiRoutes) // 允许 baseURL ".../api/v1" 直连 /api/v1/responses
       this.app.use('/admin', adminRoutes)
       this.app.use('/users', userRoutes)
       // 使用 web 路由（包含 auth 和页面重定向）
       this.app.use('/web', webRoutes)
       this.app.use('/apiStats', apiStatsRoutes)
-      // Gemini 路由：同时支持标准格式和原有格式
-      this.app.use('/gemini', standardGeminiRoutes) // 标准 Gemini API 格式路由
-      this.app.use('/gemini', geminiRoutes) // 保留原有路径以保持向后兼容
-      this.app.use('/openai/gemini', openaiGeminiRoutes)
-      this.app.use('/openai/claude', openaiClaudeRoutes)
-      this.app.use('/openai', unifiedRoutes) // 复用统一智能路由，支持 /openai/v1/chat/completions
-      this.app.use('/openai', openaiRoutes) // Codex API 路由（/openai/responses, /openai/v1/responses）
-      // Droid 路由：支持多种 Factory.ai 端点
-      this.app.use('/droid', droidRoutes) // Droid (Factory.ai) API 转发
-      this.app.use('/grok', grokRoutes) // Grok / xAI API 转发
-      this.app.use('/azure', azureOpenaiRoutes)
       this.app.use('/admin/webhook', webhookRoutes)
 
       // 🏠 根路径重定向到新版管理界面
@@ -466,6 +429,10 @@ class Application {
           res.status(500).json({ error: 'Failed to collect metrics' })
         }
       })
+
+      // 根路径下的原生 /v1/* 端点支持（放在 /health 与 /metrics 之后，避免覆盖应用级健康检查）
+      this.app.use('/', apiRoutes)
+      this.app.use('/', openaiRoutes)
 
       // 🚫 404 处理
       this.app.use('*', (req, res) => {
@@ -656,8 +623,7 @@ class Application {
         {
           name: 'claudeConsole',
           service: require('./services/account/claudeConsoleAccountService')
-        },
-        { name: 'bedrockAccount', service: require('./services/account/bedrockAccountService') }
+        }
       ]
 
       // 注册已加载的服务缓存

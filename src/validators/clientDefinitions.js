@@ -1,10 +1,9 @@
 /**
  * 客户端定义配置
- * 定义所有支持的客户端类型和它们的属性
+ * 定义所有支持的原生客户端类型和它们的属性
  *
  * allowedPathPrefixes: 允许访问的路径前缀白名单
  * - 当启用客户端限制时，只有匹配白名单的路径才允许访问
- * - 防止通过其他兼容端点（如 /v1/chat/completions）绕过客户端限制
  */
 
 const CLIENT_DEFINITIONS = {
@@ -14,7 +13,7 @@ const CLIENT_DEFINITIONS = {
     displayName: 'Claude Code CLI',
     description: 'Claude Code command-line interface',
     icon: '🤖',
-    // Claude Code 仅允许访问 Claude 原生端点，禁止访问 OpenAI 兼容端点
+    // Claude Code 仅允许访问 Claude 原生端点
     allowedPathPrefixes: [
       '/api/v1/messages',
       '/api/v1/models',
@@ -22,11 +21,17 @@ const CLIENT_DEFINITIONS = {
       '/api/v1/usage',
       '/api/v1/key-info',
       '/api/v1/organizations',
+      '/api/event_logging',
+      '/api/health',
       '/claude/v1/messages',
       '/claude/v1/models',
-      '/antigravity/api/',
-      '/gemini-cli/api/',
-      '/api/event_logging',
+      '/claude/v1/me',
+      '/claude/v1/usage',
+      '/claude/v1/key-info',
+      '/claude/v1/organizations',
+      '/claude/event_logging',
+      '/claude/health',
+      '/event_logging',
       '/v1/messages',
       '/v1/models',
       '/v1/me',
@@ -36,43 +41,30 @@ const CLIENT_DEFINITIONS = {
     ]
   },
 
-  GEMINI_CLI: {
-    id: 'gemini_cli',
-    name: 'Gemini CLI',
-    displayName: 'Gemini Command Line Tool',
-    description: 'Google Gemini API command-line interface',
-    icon: '💎',
-    // Gemini CLI 仅允许访问 Gemini 端点
-    allowedPathPrefixes: ['/gemini/']
-  },
-
   CODEX_CLI: {
     id: 'codex_cli',
     name: 'Codex CLI',
     displayName: 'Codex Command Line Tool',
-    description: 'Cursor/Codex command-line interface',
+    description: 'OpenAI Codex CLI / Desktop / IDE clients',
     icon: '🔷',
-    // Codex CLI 仅允许访问 OpenAI Responses 和 Azure 端点
-    allowedPathPrefixes: ['/openai/responses', '/openai/v1/responses', '/azure/']
-  },
-
-  DROID_CLI: {
-    id: 'droid_cli',
-    name: 'Droid CLI',
-    displayName: 'Factory Droid CLI',
-    description: 'Factory Droid platform command-line interface',
-    icon: '🤖',
-    // Droid CLI 仅允许访问 Droid 端点
-    allowedPathPrefixes: ['/droid/']
+    // Codex CLI 仅允许访问 OpenAI 原生 Responses 端点
+    allowedPathPrefixes: [
+      '/openai/responses',
+      '/openai/v1/responses',
+      '/openai/usage',
+      '/openai/key-info',
+      '/api/responses',
+      '/api/v1/responses',
+      '/v1/responses',
+      '/responses'
+    ]
   }
 }
 
 // 导出客户端ID枚举
 const CLIENT_IDS = {
   CLAUDE_CODE: 'claude_code',
-  GEMINI_CLI: 'gemini_cli',
-  CODEX_CLI: 'codex_cli',
-  DROID_CLI: 'droid_cli'
+  CODEX_CLI: 'codex_cli'
 }
 
 // 获取所有客户端定义
@@ -107,7 +99,7 @@ function isPathAllowedForClient(clientId, path) {
     return true
   }
 
-  const normalizedPath = (path || '').toLowerCase()
+  const normalizedPath = (path || '').split('?')[0].toLowerCase()
   return definition.allowedPathPrefixes.some((prefix) =>
     normalizedPath.startsWith(prefix.toLowerCase())
   )

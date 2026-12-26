@@ -11,16 +11,12 @@ const {
   isPathAllowedForClient
 } = require('./clientDefinitions')
 const ClaudeCodeValidator = require('./clients/claudeCodeValidator')
-const GeminiCliValidator = require('./clients/geminiCliValidator')
 const CodexCliValidator = require('./clients/codexCliValidator')
-const DroidCliValidator = require('./clients/droidCliValidator')
 
 // 客户端ID到验证器的映射表
 const VALIDATOR_MAP = {
   [CLIENT_IDS.CLAUDE_CODE]: ClaudeCodeValidator,
-  [CLIENT_IDS.GEMINI_CLI]: GeminiCliValidator,
-  [CLIENT_IDS.CODEX_CLI]: CodexCliValidator,
-  [CLIENT_IDS.DROID_CLI]: DroidCliValidator
+  [CLIENT_IDS.CODEX_CLI]: CodexCliValidator
 }
 
 /**
@@ -73,23 +69,21 @@ class ClientValidator {
 
   /**
    * 验证请求是否来自允许的客户端列表中的任一客户端
-   * 包含路径白名单检查，防止通过其他兼容端点绕过客户端限制
+   * 包含路径白名单检查，防止通过其他端点绕过客户端限制
    * @param {Array<string>} allowedClients - 允许的客户端ID列表
    * @param {Object} req - Express请求对象
    * @returns {Object} 验证结果对象
    */
   static validateRequest(allowedClients, req) {
-    const userAgent = req.headers['user-agent'] || ''
+    const userAgent = req.headers?.['user-agent'] || ''
     const clientIP = req.ip || req.connection?.remoteAddress || 'unknown'
     const requestPath = req.originalUrl || req.path || ''
 
-    // 记录验证开始
     logger.api(`🔍 Starting client validation for User-Agent: "${userAgent}"`)
     logger.api(`   Allowed clients: ${allowedClients.join(', ')}`)
     logger.api(`   Request path: ${requestPath}`)
     logger.api(`   Request from IP: ${clientIP}`)
 
-    // 遍历所有允许的客户端进行验证
     for (const clientId of allowedClients) {
       const validator = this.getValidator(clientId)
 
@@ -108,7 +102,6 @@ class ClientValidator {
 
       try {
         if (validator.validate(req)) {
-          // 验证成功
           logger.api(`✅ Client validated: ${validator.getName()} (${clientId})`)
           logger.api(`   Matched User-Agent: "${userAgent}"`)
           logger.api(`   Allowed path: "${requestPath}"`)
@@ -126,7 +119,6 @@ class ClientValidator {
       }
     }
 
-    // 没有匹配的客户端
     logger.api(
       `❌ No matching client found for User-Agent: "${userAgent}" and path: "${requestPath}"`
     )
@@ -142,7 +134,7 @@ class ClientValidator {
   /**
    * 获取客户端信息
    * @param {string} clientId - 客户端ID
-   * @returns {Object} 客户端信息
+   * @returns {Object|null} 客户端信息
    */
   static getClientInfo(clientId) {
     const validator = this.getValidator(clientId)
@@ -158,7 +150,6 @@ class ClientValidator {
    * @returns {Array<Object>} 客户端信息数组
    */
   static getAvailableClients() {
-    // 直接从 CLIENT_DEFINITIONS 返回所有客户端信息
     return getAllClientDefinitions()
   }
 }
