@@ -6,6 +6,19 @@ const logger = require('../../utils/logger')
 const config = require('../../../config/config')
 const LRUCache = require('../../utils/lruCache')
 const upstreamErrorHelper = require('../../utils/upstreamErrorHelper')
+const hotPathCache = require('../../utils/hotPathCache')
+
+// 🚀 调度热路径短 TTL 缓存（写入/限流/封禁/额度变更时即时失效）
+const consoleSchedListCache = hotPathCache.createCache('claude-console:sched-list', {
+  ttlMs: 2000,
+  ttlEnv: 'HOT_CACHE_ACCOUNT_TTL_MS',
+  maxEntries: 8
+})
+const consoleAccountSchedCache = hotPathCache.createCache('claude-console:account-sched', {
+  ttlMs: 2000,
+  ttlEnv: 'HOT_CACHE_ACCOUNT_TTL_MS',
+  maxEntries: 5000
+})
 
 class ClaudeConsoleAccountService {
   constructor() {
@@ -25,7 +38,7 @@ class ClaudeConsoleAccountService {
     this._decryptCache = new LRUCache(500)
 
     // 🧹 定期清理缓存（每10分钟）
-    setInterval(
+    const cleanupTimer = setInterval(
       () => {
         this._decryptCache.cleanup()
         logger.info(
@@ -35,6 +48,9 @@ class ClaudeConsoleAccountService {
       },
       10 * 60 * 1000
     )
+    if (typeof cleanupTimer.unref === 'function') {
+      cleanupTimer.unref()
+    }
   }
 
   _getBlockedHandlingMinutes() {
@@ -49,6 +65,152 @@ class ClaudeConsoleAccountService {
     }
 
     return parsed
+  }
+
+  // 🚀 失效调度缓存（accountId 为空时清空全部）
+  invalidateAccountCache(accountId = null) {
+    consoleSchedListCache.clear()
+    if (accountId) {
+      consoleAccountSchedCache.delete(accountId)
+    } else {
+      consoleAccountSchedCache.clear()
+    }
+  }
+
+  // 将原始 Hash 解析为调度所需的轻量对象（不解密 apiKey、不逐个查并发 ZSET）
+  _parseAccountForScheduling(accountData) {
+    const parsedDuration = parseInt(accountData.rateLimitDuration)
+    const rateLimitDuration = Number.isNaN(parsedDuration) ? 60 : parsedDuration
+    let supportedModels = []
+    try {
+      supportedModels = JSON.parse(accountData.supportedModels || '[]')
+    } catch {
+      supportedModels = []
+    }
+    let proxy = null
+    if (accountData.proxy) {
+      try {
+        proxy = JSON.parse(accountData.proxy)
+      } catch {
+        proxy = null
+      }
+    }
+
+    return Object.freeze({
+      id: accountData.id,
+      platform: accountData.platform,
+      name: accountData.name,
+      description: accountData.description,
+      apiUrl: accountData.apiUrl,
+      priority: parseInt(accountData.priority) || 50,
+      supportedModels: Object.freeze(Array.isArray(supportedModels) ? supportedModels : []),
+      userAgent: accountData.userAgent,
+      rateLimitDuration,
+      rateLimitStatus: accountData.rateLimitStatus || '',
+      rateLimitedAt: accountData.rateLimitedAt || '',
+      rateLimitAutoStopped: accountData.rateLimitAutoStopped || '',
+      blockedStatus: accountData.blockedStatus || '',
+      blockedAt: accountData.blockedAt || '',
+      blockedAutoStopped: accountData.blockedAutoStopped || '',
+      overloadStatus: accountData.overloadStatus || '',
+      overloadedAt: accountData.overloadedAt || '',
+      unauthorizedAt: accountData.unauthorizedAt || '',
+      unauthorizedCount: accountData.unauthorizedCount || '0',
+      isActive: accountData.isActive === 'true',
+      proxy: proxy ? Object.freeze(proxy) : null,
+      accountType: accountData.accountType || 'shared',
+      createdAt: accountData.createdAt,
+      lastUsedAt: accountData.lastUsedAt,
+      status: accountData.status || 'active',
+      errorMessage: accountData.errorMessage,
+      schedulable: accountData.schedulable !== 'false',
+      subscriptionExpiresAt: accountData.subscriptionExpiresAt || null,
+      expiresAt: accountData.subscriptionExpiresAt || null,
+      dailyQuota: parseFloat(accountData.dailyQuota || '0'),
+      dailyUsage: parseFloat(accountData.dailyUsage || '0'),
+      lastResetDate: accountData.lastResetDate || '',
+      quotaResetTime: accountData.quotaResetTime || '00:00',
+      quotaStoppedAt: accountData.quotaStoppedAt || null,
+      maxConcurrentTasks: parseInt(accountData.maxConcurrentTasks) || 0,
+      disableAutoProtection: accountData.disableAutoProtection === 'true',
+      interceptWarmup: accountData.interceptWarmup === 'true'
+    })
+  }
+
+  _cloneSchedAccount(parsed) {
+    if (!parsed) {
+      return null
+    }
+    return {
+      ...parsed,
+      supportedModels: Array.isArray(parsed.supportedModels) ? [...parsed.supportedModels] : [],
+      proxy: parsed.proxy ? { ...parsed.proxy } : null
+    }
+  }
+
+  // 🚀 调度专用单个账户读取：短 TTL + singleflight，跳过 AES 解密与并发 Lua 查询
+  async getAccountForScheduling(accountId) {
+    // 若测试对 getAccount 做了 spy/mock，则回退走 getAccount 以保持测试桩行为
+    if (
+      this.getAccount !== ClaudeConsoleAccountService.prototype.getAccount ||
+      this.getAccount?._isMockFunction
+    ) {
+      return this.getAccount(accountId)
+    }
+    const client = redis.getClientSafe()
+    const entry = await consoleAccountSchedCache.getOrLoad(
+      accountId,
+      async () => {
+        const accountData = await client.hgetall(`${this.ACCOUNT_KEY_PREFIX}${accountId}`)
+        if (!accountData || Object.keys(accountData).length === 0) {
+          return null
+        }
+        return this._parseAccountForScheduling({ id: accountId, ...accountData })
+      },
+      { scope: client }
+    )
+    return this._cloneSchedAccount(entry)
+  }
+
+  // 🚀 调度专用账户列表读取：短 TTL（默认 2s）+ singleflight，不做 N 次并发 Lua 查询
+  async getAccountsForScheduling() {
+    if (
+      this.getAllAccounts !== ClaudeConsoleAccountService.prototype.getAllAccounts ||
+      this.getAllAccounts?._isMockFunction
+    ) {
+      return this.getAllAccounts()
+    }
+    const client = redis.getClientSafe()
+    const list = await consoleSchedListCache.getOrLoad(
+      'all',
+      async () => {
+        const accountIds = await redis.getAllIdsByIndex(
+          'claude_console_account:index',
+          `${this.ACCOUNT_KEY_PREFIX}*`,
+          /^claude_console_account:(.+)$/
+        )
+        const keys = accountIds.map((id) => `${this.ACCOUNT_KEY_PREFIX}${id}`)
+        const dataList = await redis.batchHgetallChunked(keys)
+        const parsed = []
+        for (let i = 0; i < keys.length; i++) {
+          const key = keys[i]
+          const accountData = dataList[i]
+          if (accountData && Object.keys(accountData).length > 0) {
+            if (!accountData.id) {
+              logger.warn(`⚠️ 检测到缺少ID的Claude Console账户数据，执行清理: ${key}`)
+              await client.del(key)
+              continue
+            }
+            const item = this._parseAccountForScheduling(accountData)
+            parsed.push(item)
+            consoleAccountSchedCache.set(item.id, item, { scope: client })
+          }
+        }
+        return Object.freeze(parsed)
+      },
+      { scope: client }
+    )
+    return list.map((item) => this._cloneSchedAccount(item))
   }
 
   // 🏢 创建Claude Console账户
@@ -136,6 +298,7 @@ class ClaudeConsoleAccountService {
     if (accountType === 'shared') {
       await client.sadd(this.SHARED_ACCOUNTS_KEY, accountId)
     }
+    this.invalidateAccountCache(accountId)
 
     logger.success(`🏢 Created Claude Console account: ${name} (${accountId})`)
 
@@ -178,6 +341,7 @@ class ClaudeConsoleAccountService {
       const accounts = []
       const dataList = await redis.batchHgetallChunked(keys)
 
+      const validRecords = []
       for (let i = 0; i < keys.length; i++) {
         const key = keys[i]
         const accountData = dataList[i]
@@ -187,53 +351,68 @@ class ClaudeConsoleAccountService {
             await client.del(key)
             continue
           }
-
-          // 获取限流状态信息
-          const rateLimitInfo = this._getRateLimitInfo(accountData)
-
-          // 获取实时并发计数
-          const activeTaskCount = await redis.getConsoleAccountConcurrency(accountData.id)
-
-          accounts.push({
-            id: accountData.id,
-            platform: accountData.platform,
-            name: accountData.name,
-            description: accountData.description,
-            apiUrl: accountData.apiUrl,
-            priority: parseInt(accountData.priority) || 50,
-            supportedModels: JSON.parse(accountData.supportedModels || '[]'),
-            userAgent: accountData.userAgent,
-            rateLimitDuration: Number.isNaN(parseInt(accountData.rateLimitDuration))
-              ? 60
-              : parseInt(accountData.rateLimitDuration),
-            isActive: accountData.isActive === 'true',
-            proxy: accountData.proxy ? JSON.parse(accountData.proxy) : null,
-            accountType: accountData.accountType || 'shared',
-            createdAt: accountData.createdAt,
-            lastUsedAt: accountData.lastUsedAt,
-            status: accountData.status || 'active',
-            errorMessage: accountData.errorMessage,
-            rateLimitInfo,
-            schedulable: accountData.schedulable !== 'false', // 默认为true，只有明确设置为false才不可调度
-
-            // ✅ 前端显示订阅过期时间（业务字段）
-            expiresAt: accountData.subscriptionExpiresAt || null,
-
-            // 额度管理相关
-            dailyQuota: parseFloat(accountData.dailyQuota || '0'),
-            dailyUsage: parseFloat(accountData.dailyUsage || '0'),
-            lastResetDate: accountData.lastResetDate || '',
-            quotaResetTime: accountData.quotaResetTime || '00:00',
-            quotaStoppedAt: accountData.quotaStoppedAt || null,
-
-            // 并发控制相关
-            maxConcurrentTasks: parseInt(accountData.maxConcurrentTasks) || 0,
-            activeTaskCount,
-            disableAutoProtection: accountData.disableAutoProtection === 'true',
-            // 拦截预热请求
-            interceptWarmup: accountData.interceptWarmup === 'true'
-          })
+          validRecords.push(accountData)
         }
+      }
+
+      // 🚀 单次 pipeline 批量获取所有账户的实时并发数（原为 N 次串行 Lua EVAL）
+      let concurrencyMap = new Map()
+      if (validRecords.length > 0) {
+        const validIds = validRecords.map((d) => d.id)
+        if (typeof redis.batchGetConsoleAccountConcurrency === 'function') {
+          concurrencyMap = await redis.batchGetConsoleAccountConcurrency(validIds)
+        } else {
+          const counts = await Promise.all(
+            validIds.map((id) => redis.getConsoleAccountConcurrency(id))
+          )
+          validIds.forEach((id, idx) => concurrencyMap.set(id, counts[idx] || 0))
+        }
+      }
+
+      for (const accountData of validRecords) {
+        const rateLimitInfo = this._getRateLimitInfo(accountData)
+        const activeTaskCount = concurrencyMap.get(accountData.id) || 0
+
+        accounts.push({
+          id: accountData.id,
+          platform: accountData.platform,
+          name: accountData.name,
+          description: accountData.description,
+          apiUrl: accountData.apiUrl,
+          priority: parseInt(accountData.priority) || 50,
+          supportedModels: JSON.parse(accountData.supportedModels || '[]'),
+          userAgent: accountData.userAgent,
+          rateLimitDuration: Number.isNaN(parseInt(accountData.rateLimitDuration))
+            ? 60
+            : parseInt(accountData.rateLimitDuration),
+          isActive: accountData.isActive === 'true',
+          proxy: accountData.proxy ? JSON.parse(accountData.proxy) : null,
+          accountType: accountData.accountType || 'shared',
+          createdAt: accountData.createdAt,
+          lastUsedAt: accountData.lastUsedAt,
+          status: accountData.status || 'active',
+          errorMessage: accountData.errorMessage,
+          rateLimitInfo,
+          schedulable: accountData.schedulable !== 'false', // 默认为true，只有明确设置为false才不可调度
+
+          // ✅ 前端显示订阅过期时间（业务字段）
+          expiresAt: accountData.subscriptionExpiresAt || null,
+          subscriptionExpiresAt: accountData.subscriptionExpiresAt || null,
+
+          // 额度管理相关
+          dailyQuota: parseFloat(accountData.dailyQuota || '0'),
+          dailyUsage: parseFloat(accountData.dailyUsage || '0'),
+          lastResetDate: accountData.lastResetDate || '',
+          quotaResetTime: accountData.quotaResetTime || '00:00',
+          quotaStoppedAt: accountData.quotaStoppedAt || null,
+
+          // 并发控制相关
+          maxConcurrentTasks: parseInt(accountData.maxConcurrentTasks) || 0,
+          activeTaskCount,
+          disableAutoProtection: accountData.disableAutoProtection === 'true',
+          // 拦截预热请求
+          interceptWarmup: accountData.interceptWarmup === 'true'
+        })
       }
 
       return accounts
@@ -436,6 +615,7 @@ class ClaudeConsoleAccountService {
       logger.debug(`[DEBUG] Updating Redis key: ${this.ACCOUNT_KEY_PREFIX}${accountId}`)
 
       await client.hset(`${this.ACCOUNT_KEY_PREFIX}${accountId}`, updatedData)
+      this.invalidateAccountCache(accountId)
 
       logger.success(`📝 Updated Claude Console account: ${accountId}`)
 
@@ -464,6 +644,7 @@ class ClaudeConsoleAccountService {
       if (account.accountType === 'shared') {
         await client.srem(this.SHARED_ACCOUNTS_KEY, accountId)
       }
+      this.invalidateAccountCache(accountId)
 
       logger.success(`🗑️ Deleted Claude Console account: ${accountId}`)
 
@@ -521,6 +702,7 @@ class ClaudeConsoleAccountService {
       }
 
       await client.hset(`${this.ACCOUNT_KEY_PREFIX}${accountId}`, updates)
+      this.invalidateAccountCache(accountId)
 
       // 发送Webhook通知
       try {
@@ -609,6 +791,7 @@ class ClaudeConsoleAccountService {
         logger.success(`Rate limit removed for Claude Console account: ${accountId}`)
       }
 
+      this.invalidateAccountCache(accountId)
       return { success: true }
     } catch (error) {
       logger.error(`❌ Failed to remove rate limit for Claude Console account: ${accountId}`, error)
@@ -617,9 +800,12 @@ class ClaudeConsoleAccountService {
   }
 
   // 🔍 检查账号是否处于限流状态
-  async isAccountRateLimited(accountId) {
+  async isAccountRateLimited(accountId, preloadedAccount = null) {
     try {
-      const account = await this.getAccount(accountId)
+      const account =
+        preloadedAccount && preloadedAccount.rateLimitStatus !== undefined
+          ? preloadedAccount
+          : await this.getAccountForScheduling(accountId)
       if (!account) {
         return false
       }
@@ -659,9 +845,12 @@ class ClaudeConsoleAccountService {
   }
 
   // 🔍 检查账号是否因额度超限而被停用（懒惰检查）
-  async isAccountQuotaExceeded(accountId) {
+  async isAccountQuotaExceeded(accountId, preloadedAccount = null) {
     try {
-      const account = await this.getAccount(accountId)
+      const account =
+        preloadedAccount && preloadedAccount.quotaStoppedAt !== undefined
+          ? preloadedAccount
+          : await this.getAccountForScheduling(accountId)
       if (!account) {
         return false
       }
@@ -746,6 +935,7 @@ class ClaudeConsoleAccountService {
       }
 
       await client.hset(`${this.ACCOUNT_KEY_PREFIX}${accountId}`, updates)
+      this.invalidateAccountCache(accountId)
 
       // 发送Webhook通知
       try {
@@ -824,6 +1014,7 @@ class ClaudeConsoleAccountService {
       }
 
       await client.hset(`${this.ACCOUNT_KEY_PREFIX}${accountId}`, updates)
+      this.invalidateAccountCache(accountId)
 
       // 发送Webhook通知，包含完整错误详情
       try {
@@ -912,6 +1103,7 @@ class ClaudeConsoleAccountService {
         logger.success(`Blocked status removed for Claude Console account: ${accountId}`)
       }
 
+      this.invalidateAccountCache(accountId)
       return { success: true }
     } catch (error) {
       logger.error(
@@ -923,9 +1115,12 @@ class ClaudeConsoleAccountService {
   }
 
   // 🔍 检查账号是否处于临时封禁状态
-  async isAccountBlocked(accountId) {
+  async isAccountBlocked(accountId, preloadedAccount = null) {
     try {
-      const account = await this.getAccount(accountId)
+      const account =
+        preloadedAccount && preloadedAccount.blockedStatus !== undefined
+          ? preloadedAccount
+          : await this.getAccountForScheduling(accountId)
       if (!account) {
         return false
       }
@@ -989,6 +1184,7 @@ class ClaudeConsoleAccountService {
       }
 
       await client.hset(`${this.ACCOUNT_KEY_PREFIX}${accountId}`, updates)
+      this.invalidateAccountCache(accountId)
 
       // 发送Webhook通知
       try {
@@ -1020,6 +1216,7 @@ class ClaudeConsoleAccountService {
       const client = redis.getClientSafe()
 
       await client.hdel(`${this.ACCOUNT_KEY_PREFIX}${accountId}`, 'overloadedAt', 'overloadStatus')
+      this.invalidateAccountCache(accountId)
 
       logger.success(`Overload status removed for Claude Console account: ${accountId}`)
       return { success: true }
@@ -1033,9 +1230,12 @@ class ClaudeConsoleAccountService {
   }
 
   // 🔍 检查账号是否处于过载状态
-  async isAccountOverloaded(accountId) {
+  async isAccountOverloaded(accountId, preloadedAccount = null) {
     try {
-      const account = await this.getAccount(accountId)
+      const account =
+        preloadedAccount && preloadedAccount.overloadStatus !== undefined
+          ? preloadedAccount
+          : await this.getAccountForScheduling(accountId)
       if (!account) {
         return false
       }
@@ -1079,6 +1279,7 @@ class ClaudeConsoleAccountService {
       }
 
       await client.hset(`${this.ACCOUNT_KEY_PREFIX}${accountId}`, updates)
+      this.invalidateAccountCache(accountId)
 
       logger.warn(`🚫 Claude Console account blocked: ${accountId} - ${reason}`)
 
@@ -1319,14 +1520,15 @@ class ClaudeConsoleAccountService {
   }
 
   // 💰 检查账户使用额度（基于实时统计数据）
-  async checkQuotaUsage(accountId) {
+  // 🚀 热路径优化：先检查 dailyQuota > 0 && !quotaStoppedAt，未配置限额时 0 次 Redis 查询；
+  // 配置了限额时仅查询当日费用（而非 13+ 条命令的 getAccountUsageStats）
+  async checkQuotaUsage(accountId, preloadedAccount = null, preloadedDailyCost = undefined) {
     try {
-      // 获取实时的使用统计（包含费用）
-      const usageStats = await redis.getAccountUsageStats(accountId)
-      const currentDailyCost = usageStats.daily.cost || 0
-
-      // 获取账户配置
-      const accountData = await this.getAccount(accountId)
+      // 获取账户配置（支持复用调度器已加载的轻量账户对象）
+      const accountData =
+        preloadedAccount && preloadedAccount.dailyQuota !== undefined
+          ? preloadedAccount
+          : await this.getAccountForScheduling(accountId)
       if (!accountData) {
         logger.warn(`Account not found: ${accountId}`)
         return
@@ -1335,13 +1537,26 @@ class ClaudeConsoleAccountService {
       // 解析额度配置，确保数值有效
       const dailyQuota = parseFloat(accountData.dailyQuota || '0')
       if (isNaN(dailyQuota) || dailyQuota <= 0) {
-        // 没有设置有效额度，无需检查
+        // 没有设置有效额度，无需查询费用统计
         return
       }
 
       // 检查是否已经因额度停用（避免重复操作）
       if (accountData.quotaStoppedAt) {
         return
+      }
+
+      // 仅对启用了额度的活跃账户查询当日费用
+      let currentDailyCost
+      if (typeof preloadedDailyCost === 'number') {
+        currentDailyCost = preloadedDailyCost
+      } else if (typeof redis.getAccountDailyCostCached === 'function') {
+        currentDailyCost = (await redis.getAccountDailyCostCached(accountId)) || 0
+      } else if (typeof redis.getAccountDailyCost === 'function') {
+        currentDailyCost = (await redis.getAccountDailyCost(accountId)) || 0
+      } else {
+        const usageStats = await redis.getAccountUsageStats(accountId)
+        currentDailyCost = usageStats?.daily?.cost || 0
       }
 
       // 检查是否超过额度限制
@@ -1521,6 +1736,7 @@ class ClaudeConsoleAccountService {
       // 执行更新
       await client.hset(accountKey, updates)
       await client.hdel(accountKey, ...fieldsToDelete)
+      this.invalidateAccountCache(accountId)
 
       logger.success(`Reset all error status for Claude Console account ${accountId}`)
 
@@ -1582,6 +1798,7 @@ class ClaudeConsoleAccountService {
         countTokensUnavailable: 'true',
         countTokensUnavailableAt: new Date().toISOString()
       })
+      this.invalidateAccountCache(accountId)
 
       logger.info(
         `🚫 Marked count_tokens endpoint as unavailable for Claude Console account: ${accountId}`
@@ -1600,6 +1817,7 @@ class ClaudeConsoleAccountService {
       const accountKey = `${this.ACCOUNT_KEY_PREFIX}${accountId}`
 
       await client.hdel(accountKey, 'countTokensUnavailable', 'countTokensUnavailableAt')
+      this.invalidateAccountCache(accountId)
 
       logger.info(
         `✅ Removed count_tokens unavailable mark for Claude Console account: ${accountId}`

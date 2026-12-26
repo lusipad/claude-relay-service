@@ -19,6 +19,42 @@ const { updateRateLimitCounters } = require('../utils/rateLimitHelper')
 const pricingService = require('../services/pricingService')
 const { getEffectiveModel } = require('../utils/modelHelper')
 const { createRequestDetailMeta } = require('../utils/requestDetailHelper')
+const { CLAUDE_MODELS } = require('../../config/models')
+
+const DEFAULT_CLAUDE_MODEL = 'claude-sonnet-4-5-20250929'
+
+// 现代 Claude 5 系列标准模型标识（配合 config/models.js 中的 CLAUDE_MODELS 一并在 /v1/models 暴露）
+const MODERN_CLAUDE_5_MODEL_IDS = [
+  'claude-fable-5',
+  'claude-opus-5',
+  'claude-sonnet-5',
+  'claude-haiku-5'
+]
+
+/**
+ * 归一化发往 Claude 调度器与上游的模型名：
+ * - 缺省/空白时回退到 DEFAULT_CLAUDE_MODEL（替代旧版 undefined 或退役的 claude-3-5-sonnet）
+ * - 剥离 OpenRouter 风格的 `anthropic/` 厂商前缀，保留 `ccr,` 前缀与 Bedrock `us.anthropic.claude-*` 格式
+ */
+function normalizeClaudeModelId(model) {
+  if (typeof model !== 'string' || !model.trim()) {
+    return DEFAULT_CLAUDE_MODEL
+  }
+  return model.trim().replace(/^anthropic\//i, '')
+}
+
+function buildSupportedClaudeModelList() {
+  const configuredIds = Array.isArray(CLAUDE_MODELS) ? CLAUDE_MODELS.map((item) => item.value) : []
+  const uniqueIds = Array.from(new Set([...MODERN_CLAUDE_5_MODEL_IDS, ...configuredIds])).filter(
+    Boolean
+  )
+  return uniqueIds.map((id) => ({
+    id,
+    object: 'model',
+    created: 1736726400,
+    owned_by: 'anthropic'
+  }))
+}
 
 // 🔧 辅助函数：检查 API Key 权限
 function checkPermissions(apiKeyData, requiredPermission = 'claude') {
@@ -70,21 +106,8 @@ router.get('/v1/models', authenticateApiKey, async (req, res) => {
       })
     }
 
-    // Claude 模型列表 - 只返回 opus-4 和 sonnet-4
-    let models = [
-      {
-        id: 'claude-opus-4-20250514',
-        object: 'model',
-        created: 1736726400, // 2025-01-13
-        owned_by: 'anthropic'
-      },
-      {
-        id: 'claude-sonnet-4-20250514',
-        object: 'model',
-        created: 1736726400, // 2025-01-13
-        owned_by: 'anthropic'
-      }
-    ]
+    // Claude 模型列表（包含 Claude 5 fable/opus/sonnet/haiku 与 config/models.js 中的现代 Claude 模型）
+    let models = buildSupportedClaudeModelList()
 
     // 如果启用了模型限制，视为黑名单：过滤掉受限模型
     if (apiKeyData.enableModelRestriction && apiKeyData.restrictedModels?.length > 0) {
@@ -125,9 +148,14 @@ router.get('/v1/models/:model', authenticateApiKey, async (req, res) => {
       })
     }
 
-    // 模型限制（黑名单）：命中则直接拒绝
+    const normalizedModelId = normalizeClaudeModelId(modelId)
+
+    // 模型限制（黑名单）：命中原始 ID 或去前缀后的标准 ID 均直接拒绝
     if (apiKeyData.enableModelRestriction && apiKeyData.restrictedModels?.length > 0) {
-      if (apiKeyData.restrictedModels.includes(modelId)) {
+      if (
+        apiKeyData.restrictedModels.includes(modelId) ||
+        apiKeyData.restrictedModels.includes(normalizedModelId)
+      ) {
         return res.status(404).json({
           error: {
             message: `Model '${modelId}' not found`,
@@ -138,8 +166,9 @@ router.get('/v1/models/:model', authenticateApiKey, async (req, res) => {
       }
     }
 
-    // 从 model_pricing.json 获取模型信息
-    const modelData = pricingService.getModelPricing(modelId)
+    // 从 model_pricing.json 获取模型信息（优先按原 ID 查，未命中再按去前缀后的 ID 查）
+    const modelData =
+      pricingService.getModelPricing(modelId) || pricingService.getModelPricing(normalizedModelId)
 
     // 构建标准 OpenAI 格式的模型响应
     let modelInfo
@@ -207,16 +236,28 @@ async function handleChatCompletion(req, res, apiKeyData) {
       maxTokens: req.body.max_tokens
     })
 
+    // 归一化请求模型（缺省回退现代默认模型，剥离可选的 anthropic/ 前缀），同时保留客户端原始模型名用于回显
+    const rawRequestedModel =
+      typeof req.body.model === 'string' && req.body.model.trim() ? req.body.model.trim() : null
+    const normalizedRequestedModel = normalizeClaudeModelId(rawRequestedModel)
+    const responseModelName = rawRequestedModel || normalizedRequestedModel
+
     // 转换 OpenAI 请求为 Claude 格式
-    const claudeRequest = openaiToClaude.convertRequest(req.body)
+    const claudeRequest = openaiToClaude.convertRequest({
+      ...req.body,
+      model: normalizedRequestedModel
+    })
 
     // 模型限制（黑名单）：命中受限模型则拒绝
     if (apiKeyData.enableModelRestriction && apiKeyData.restrictedModels?.length > 0) {
-      const effectiveModel = getEffectiveModel(claudeRequest.model || '')
-      if (apiKeyData.restrictedModels.includes(effectiveModel)) {
+      const effectiveModel = normalizeClaudeModelId(getEffectiveModel(claudeRequest.model || ''))
+      if (
+        apiKeyData.restrictedModels.includes(effectiveModel) ||
+        (rawRequestedModel && apiKeyData.restrictedModels.includes(rawRequestedModel))
+      ) {
         return res.status(403).json({
           error: {
-            message: `Model ${req.body.model} is not allowed for this API key`,
+            message: `Model ${responseModelName} is not allowed for this API key`,
             type: 'invalid_request_error',
             code: 'model_not_allowed'
           }
@@ -351,7 +392,7 @@ async function handleChatCompletion(req, res, apiKeyData) {
       // 创建流转换器
       const sessionId = `chatcmpl-${Math.random().toString(36).substring(2, 15)}${Math.random().toString(36).substring(2, 15)}`
       const streamTransformer = (chunk) =>
-        openaiToClaude.convertStreamChunk(chunk, req.body.model, sessionId)
+        openaiToClaude.convertStreamChunk(chunk, responseModelName, sessionId)
 
       // 根据账户类型选择转发服务
       if (accountType === 'claude-console') {
@@ -435,7 +476,7 @@ async function handleChatCompletion(req, res, apiKeyData) {
       }
 
       // 转换为 OpenAI 格式
-      const openaiResponse = openaiToClaude.convertResponse(claudeData, req.body.model)
+      const openaiResponse = openaiToClaude.convertResponse(claudeData, responseModelName)
 
       // 记录使用统计
       if (claudeData.usage) {
@@ -604,3 +645,6 @@ router.post('/v1/completions', authenticateApiKey, async (req, res) => {
 
 module.exports = router
 module.exports.handleChatCompletion = handleChatCompletion
+module.exports.normalizeClaudeModelId = normalizeClaudeModelId
+module.exports.buildSupportedClaudeModelList = buildSupportedClaudeModelList
+module.exports.DEFAULT_CLAUDE_MODEL = DEFAULT_CLAUDE_MODEL

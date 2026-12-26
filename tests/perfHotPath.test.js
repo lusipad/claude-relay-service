@@ -1,0 +1,970 @@
+jest.mock('../src/utils/logger', () => ({
+  debug: jest.fn(),
+  info: jest.fn(),
+  warn: jest.fn(),
+  error: jest.fn(),
+  success: jest.fn(),
+  api: jest.fn(),
+  security: jest.fn(),
+  database: jest.fn(),
+  isLevelEnabled: jest.fn(() => false)
+}))
+
+jest.mock('../src/utils/webhookNotifier', () => ({
+  sendAccountAnomalyNotification: jest.fn().mockResolvedValue()
+}))
+
+jest.mock('../src/services/requestDetailService', () => ({
+  captureRequestDetail: jest.fn().mockResolvedValue({ captured: false })
+}))
+
+const hotPathCache = require('../src/utils/hotPathCache')
+
+/**
+ * 构建带精确命令与网络往返计数的内存假 Redis 客户端（支持 string / hash / set / list / ttl / eval / pipeline / multi）
+ */
+function createInstrumentedRedisClient() {
+  const kv = new Map()
+  const hashes = new Map()
+  const sets = new Map()
+  const lists = new Map()
+  const zsets = new Map()
+  const ttls = new Map()
+
+  const stats = {
+    totalCommands: 0,
+    roundTrips: 0,
+    pipelineExecs: 0,
+    byCommand: {}
+  }
+
+  const recordCmd = (name, isDirect = true) => {
+    stats.totalCommands++
+    stats.byCommand[name] = (stats.byCommand[name] || 0) + 1
+    if (isDirect) {
+      stats.roundTrips++
+    }
+  }
+
+  const resetStats = () => {
+    stats.totalCommands = 0
+    stats.roundTrips = 0
+    stats.pipelineExecs = 0
+    stats.byCommand = {}
+  }
+
+  const rawOps = {
+    get: (key) => (kv.has(key) ? kv.get(key) : null),
+    mget: (keys) => {
+      const list = Array.isArray(keys) ? keys : [keys]
+      return list.map((k) => (kv.has(k) ? kv.get(k) : null))
+    },
+    set: (key, value, ...args) => {
+      kv.set(key, String(value))
+      for (let i = 0; i < args.length; i++) {
+        const flag = String(args[i]).toUpperCase()
+        if (flag === 'PX' && args[i + 1] !== undefined) {
+          ttls.set(key, Math.ceil(Number(args[i + 1]) / 1000))
+          i++
+        } else if (flag === 'EX' && args[i + 1] !== undefined) {
+          ttls.set(key, Number(args[i + 1]))
+          i++
+        }
+      }
+      return 'OK'
+    },
+    setex: (key, seconds, value) => {
+      kv.set(key, String(value))
+      ttls.set(key, Number(seconds))
+      return 'OK'
+    },
+    incr: (key) => {
+      const next = (parseInt(kv.get(key) || '0', 10) || 0) + 1
+      kv.set(key, String(next))
+      return next
+    },
+    incrbyfloat: (key, amount) => {
+      const next = (parseFloat(kv.get(key) || '0') || 0) + Number(amount)
+      const str = String(next)
+      kv.set(key, str)
+      return str
+    },
+    del: (...keys) => {
+      let removed = 0
+      for (const key of keys) {
+        if (
+          kv.delete(key) ||
+          hashes.delete(key) ||
+          sets.delete(key) ||
+          lists.delete(key) ||
+          zsets.delete(key)
+        ) {
+          removed++
+        }
+        ttls.delete(key)
+      }
+      return removed
+    },
+    exists: (key) =>
+      kv.has(key) || hashes.has(key) || sets.has(key) || lists.has(key) || zsets.has(key) ? 1 : 0,
+    expire: (key, seconds) => {
+      if (!rawOps.exists(key)) {
+        return 0
+      }
+      ttls.set(key, Number(seconds))
+      return 1
+    },
+    ttl: (key) => {
+      if (!rawOps.exists(key) && !ttls.has(key)) {
+        return -2
+      }
+      return ttls.has(key) ? ttls.get(key) : -1
+    },
+    hset: (key, ...args) => {
+      const prev = hashes.get(key) || {}
+      const next = { ...prev }
+      let added = 0
+      if (args.length === 1 && args[0] && typeof args[0] === 'object') {
+        for (const [f, v] of Object.entries(args[0])) {
+          next[f] = v === null || v === undefined ? '' : String(v)
+          added++
+        }
+      } else {
+        for (let i = 0; i < args.length; i += 2) {
+          const f = args[i]
+          const v = args[i + 1]
+          if (f !== undefined) {
+            next[f] = v === null || v === undefined ? '' : String(v)
+            added++
+          }
+        }
+      }
+      hashes.set(key, next)
+      return added
+    },
+    hget: (key, field) => {
+      const h = hashes.get(key)
+      return h && Object.prototype.hasOwnProperty.call(h, field) ? h[field] : null
+    },
+    hmget: (key, ...fields) => {
+      const flat = fields.length === 1 && Array.isArray(fields[0]) ? fields[0] : fields
+      const h = hashes.get(key) || {}
+      return flat.map((f) => (Object.prototype.hasOwnProperty.call(h, f) ? h[f] : null))
+    },
+    hgetall: (key) => {
+      const h = hashes.get(key)
+      return h ? { ...h } : {}
+    },
+    hdel: (key, ...fields) => {
+      const h = hashes.get(key)
+      if (!h) {
+        return 0
+      }
+      let removed = 0
+      for (const f of fields) {
+        if (Object.prototype.hasOwnProperty.call(h, f)) {
+          delete h[f]
+          removed++
+        }
+      }
+      return removed
+    },
+    hincrby: (key, field, increment) => {
+      const h = hashes.get(key) || {}
+      const next = (parseInt(h[field] || '0', 10) || 0) + Number(increment)
+      h[field] = String(next)
+      hashes.set(key, h)
+      return next
+    },
+    sadd: (key, ...members) => {
+      let s = sets.get(key)
+      if (!s) {
+        s = new Set()
+        sets.set(key, s)
+      }
+      let added = 0
+      for (const m of members) {
+        const str = String(m)
+        if (!s.has(str)) {
+          s.add(str)
+          added++
+        }
+      }
+      return added
+    },
+    srem: (key, ...members) => {
+      const s = sets.get(key)
+      if (!s) {
+        return 0
+      }
+      let removed = 0
+      for (const m of members) {
+        if (s.delete(String(m))) {
+          removed++
+        }
+      }
+      return removed
+    },
+    smembers: (key) => {
+      const s = sets.get(key)
+      return s ? Array.from(s) : []
+    },
+    lpush: (key, ...values) => {
+      const list = lists.get(key) || []
+      for (const v of values) {
+        list.unshift(String(v))
+      }
+      lists.set(key, list)
+      return list.length
+    },
+    ltrim: (key, start, stop) => {
+      const list = lists.get(key) || []
+      lists.set(key, list.slice(start, stop + 1))
+      return 'OK'
+    },
+    lrange: (key, start, stop) => {
+      const list = lists.get(key) || []
+      return list.slice(start, stop + 1)
+    },
+    zadd: (key, score, member) => {
+      const z = zsets.get(key) || new Map()
+      z.set(String(member), Number(score))
+      zsets.set(key, z)
+      return 1
+    },
+    eval: (_script, _numKeys, key, nowArg) => {
+      // 模拟 CONCURRENCY_COUNT_LUA：清理 <= now 的过期成员并返回 ZCARD
+      const z = zsets.get(key)
+      if (!z) {
+        return 0
+      }
+      const now = Number(nowArg)
+      for (const [member, score] of z.entries()) {
+        if (score <= now) {
+          z.delete(member)
+        }
+      }
+      return z.size
+    },
+    scan: (_cursor, _matchLit, pattern) => {
+      const regex = new RegExp(`^${String(pattern).replace(/\*/g, '.*')}$`)
+      const allKeys = new Set([
+        ...kv.keys(),
+        ...hashes.keys(),
+        ...sets.keys(),
+        ...lists.keys(),
+        ...zsets.keys()
+      ])
+      const matched = Array.from(allKeys).filter((k) => regex.test(k))
+      return ['0', matched]
+    }
+  }
+
+  const makeBatch = () => {
+    const queued = []
+    const batch = {
+      exec: async () => {
+        stats.pipelineExecs++
+        stats.roundTrips++
+        return queued.map(([cmdName, args]) => {
+          recordCmd(cmdName, false)
+          return [null, rawOps[cmdName](...args)]
+        })
+      }
+    }
+    for (const cmdName of Object.keys(rawOps)) {
+      batch[cmdName] = (...args) => {
+        queued.push([cmdName, args])
+        return batch
+      }
+    }
+    return batch
+  }
+
+  const client = {
+    pipeline: jest.fn(() => makeBatch()),
+    multi: jest.fn(() => makeBatch()),
+    _stores: { kv, hashes, sets, lists, zsets, ttls },
+    _stats: stats,
+    _resetStats: resetStats
+  }
+
+  for (const cmdName of Object.keys(rawOps)) {
+    client[cmdName] = jest.fn(async (...args) => {
+      recordCmd(cmdName, true)
+      return rawOps[cmdName](...args)
+    })
+  }
+
+  return client
+}
+
+describe('Core Hot-Path Performance & Correctness Suite', () => {
+  afterEach(() => {
+    hotPathCache.setEnabled(null)
+    hotPathCache.invalidateAll()
+    jest.restoreAllMocks()
+  })
+
+  describe('1. Express JSON verify & HotPathCache primitives (src/utils/hotPathCache.js)', () => {
+    it('isWhitespaceOnlyBuffer matches String.trim() semantics with O(1) zero-string scan on JSON payloads', () => {
+      const { isWhitespaceOnlyBuffer } = hotPathCache
+      const samples = [
+        Buffer.alloc(0),
+        Buffer.from('   \t\r\n  '),
+        Buffer.from('\uFEFF   \n\t '), // UTF-8 BOM + ASCII whitespace
+        Buffer.from('\u00A0\u00A0 '), // NBSP + space
+        Buffer.from('{"model":"claude-sonnet-4-5","messages":[{"role":"user","content":"hi"}]}'),
+        Buffer.from('   \n  [{"ok":true}]'),
+        Buffer.from('   x   '),
+        Buffer.from('   中文   ')
+      ]
+
+      for (const buf of samples) {
+        const legacy = buf.toString('utf8').trim() === ''
+        expect(isWhitespaceOnlyBuffer(buf, 'utf8')).toBe(legacy)
+      }
+
+      // 4 MiB JSON 请求体：首字节即 '{'，应 O(1) 返回且 0 次调用 Buffer.toString（零字符串分配、无并行负载抖动）
+      const largePayload = Buffer.alloc(4 * 1024 * 1024, 0x61)
+      largePayload[0] = 0x7b // '{'
+      largePayload[largePayload.length - 1] = 0x7d // '}'
+      const toStringSpy = jest.spyOn(largePayload, 'toString')
+
+      for (let i = 0; i < 1000; i++) {
+        if (isWhitespaceOnlyBuffer(largePayload, 'utf8') !== false) {
+          throw new Error('Expected non-whitespace result')
+        }
+      }
+      expect(toStringSpy).not.toHaveBeenCalled()
+    })
+
+    it('coalesces concurrent loads (singleflight), prevents stale writeback on mid-flight invalidation, and scopes entries', async () => {
+      hotPathCache.setEnabled(true)
+      const cache = new hotPathCache.HotPathCache('unit:test', { ttlMs: 2000, maxEntries: 3 })
+
+      let loaderCalls = 0
+      const scopeA = { id: 'client-a' }
+      const results = await Promise.all(
+        Array.from({ length: 24 }, () =>
+          cache.getOrLoad(
+            'k1',
+            async () => {
+              loaderCalls++
+              await new Promise((r) => setTimeout(r, 10))
+              return { count: loaderCalls }
+            },
+            { scope: scopeA }
+          )
+        )
+      )
+
+      expect(loaderCalls).toBe(1)
+      expect(cache.getStats().coalesced).toBe(23)
+      expect(results.every((r) => r.count === 1)).toBe(true)
+
+      // scope 切换自动视为未命中
+      const scopeB = { id: 'client-b' }
+      await cache.getOrLoad(
+        'k1',
+        async () => {
+          loaderCalls++
+          return { count: loaderCalls }
+        },
+        { scope: scopeB }
+      )
+      expect(loaderCalls).toBe(2)
+
+      // 加载途中发生 delete(key) 失效时，旧加载结果绝不能回填缓存
+      let releaseSlowLoad
+      const slowPromise = cache.getOrLoad(
+        'race-key',
+        () =>
+          new Promise((resolve) => {
+            releaseSlowLoad = () => resolve('stale-value')
+          }),
+        { scope: scopeB }
+      )
+      cache.delete('race-key')
+      releaseSlowLoad()
+      expect(await slowPromise).toBe('stale-value')
+      expect(cache.get('race-key', scopeB)).toBeUndefined()
+
+      // maxEntries 淘汰最旧条目
+      cache.set('a', 1)
+      cache.set('b', 2)
+      cache.set('c', 3)
+      cache.set('d', 4)
+      expect(cache.get('a')).toBeUndefined()
+      expect(cache.get('d')).toBe(4)
+    })
+  })
+
+  describe('2. API Key Auth, Cost Snapshot, Rate-Limit Pipelining & Usage Debouncing', () => {
+    let client
+    let redis
+    let apiKeyService
+    let authMiddleware
+
+    beforeEach(() => {
+      jest.resetModules()
+      client = createInstrumentedRedisClient()
+      redis = require('../src/models/redis')
+      redis.client = client
+      redis.isConnected = true
+
+      const localHotCache = require('../src/utils/hotPathCache')
+      localHotCache.setEnabled(true)
+      localHotCache.invalidateAll()
+
+      apiKeyService = require('../src/services/apiKeyService')
+      authMiddleware = require('../src/middleware/auth')
+    })
+
+    afterEach(async () => {
+      if (apiKeyService && typeof apiKeyService.flushPendingWrites === 'function') {
+        await apiKeyService.flushPendingWrites()
+      }
+      const localHotCache = require('../src/utils/hotPathCache')
+      localHotCache.setEnabled(null)
+      localHotCache.invalidateAll()
+    })
+
+    it('coalesces 16 concurrent validateApiKey calls to 1 lookup + 1 MGET, isolates mutations, and invalidates immediately on key/cost updates', async () => {
+      const created = await apiKeyService.generateApiKey({
+        name: 'Perf-Hot-Key',
+        dailyCostLimit: 50,
+        totalCostLimit: 500,
+        weeklyOpusCostLimit: 200,
+        enableModelRestriction: true,
+        restrictedModels: ['claude-3-opus'],
+        enableClientRestriction: true,
+        allowedClients: ['claude_code'],
+        enableOpenAIResponsesPayloadRules: true,
+        openaiResponsesPayloadRules: [{ path: 'service_tier', valueType: 'string', value: 'auto' }]
+      })
+
+      await redis.incrementDailyCost(created.id, 12.5, 10.0)
+      await redis.incrementWeeklyOpusCost(created.id, 20.0, 16.0, 1, 0)
+
+      const localHotCache = require('../src/utils/hotPathCache')
+      localHotCache.invalidateAll()
+      client._resetStats()
+
+      // 16 并发鉴权：旧版需 16 × (2 + 8) = 160 条 Redis 命令；新版 singleflight 合并后仅需 3 条（HGET + HGETALL + MGET）
+      const validations = await Promise.all(
+        Array.from({ length: 16 }, () => apiKeyService.validateApiKey(created.apiKey))
+      )
+
+      expect(validations.every((v) => v.valid === true)).toBe(true)
+      expect(validations[0].keyData.dailyCost).toBeCloseTo(12.5, 5)
+      expect(validations[0].keyData.totalCost).toBeCloseTo(12.5, 5)
+      expect(validations[0].keyData.weeklyOpusCost).toBeCloseTo(20.0, 5)
+      expect(client._stats.totalCommands).toBe(3)
+
+      // 污染返回对象不得影响后续热缓存命中，且热命中为 0 条 Redis 命令
+      validations[0].keyData.restrictedModels.push('mutated-model')
+      validations[0].keyData.allowedClients.push('mutated-client')
+      client._resetStats()
+
+      const warmHit = await apiKeyService.validateApiKey(created.apiKey)
+      expect(warmHit.valid).toBe(true)
+      expect(warmHit.keyData.restrictedModels).toEqual(['claude-3-opus'])
+      expect(warmHit.keyData.allowedClients).toEqual(['claude_code'])
+      expect(client._stats.totalCommands).toBe(0)
+
+      // 费用更新必须即时失效费用缓存：紧接着的请求立刻感知超额
+      await redis.incrementDailyCost(created.id, 45.0, 45.0)
+      const afterCostJump = await apiKeyService.validateApiKey(created.apiKey)
+      expect(afterCostJump.keyData.dailyCost).toBeCloseTo(57.5, 5)
+
+      // 禁用或删除 API Key 必须即时失效解析缓存
+      await apiKeyService.updateApiKey(created.id, { isActive: false })
+      const afterDisable = await apiKeyService.validateApiKey(created.apiKey)
+      expect(afterDisable).toEqual({ valid: false, error: 'API key is disabled' })
+
+      await apiKeyService.updateApiKey(created.id, { isActive: true, name: 'ReEnabled-Key' })
+      const afterReEnable = await apiKeyService.validateApiKey(created.apiKey)
+      expect(afterReEnable.valid).toBe(true)
+      expect(afterReEnable.keyData.name).toBe('ReEnabled-Key')
+
+      await apiKeyService.deleteApiKey(created.id, 'tester', 'admin')
+      const afterDelete = await apiKeyService.validateApiKey(created.apiKey)
+      expect(afterDelete.valid).toBe(false)
+    })
+
+    it('debounces lastUsedAt writes across rapid usage recordings and pipelines account/cost counters', async () => {
+      const created = await apiKeyService.generateApiKey({ name: 'Usage-Debounce-Key' })
+      client._resetStats()
+
+      for (let i = 0; i < 6; i++) {
+        await apiKeyService.recordUsageWithDetails(
+          created.id,
+          {
+            input_tokens: 100,
+            output_tokens: 50,
+            cache_creation_input_tokens: 0,
+            cache_read_input_tokens: 0
+          },
+          'claude-sonnet-4-5-20250929',
+          'acct-perf-1',
+          'claude-console'
+        )
+      }
+      await apiKeyService.flushPendingWrites()
+
+      // 6 次计费中：lastUsedAt 只触发 1 次轻量 HSET（而非旧版 6 次全量 setApiKey HSET），且所有统计均走 pipeline/multi
+      const hsetCallsOnApiKey = client.hset.mock.calls.filter(
+        ([k]) => k === `apikey:${created.id}`
+      ).length
+      expect(hsetCallsOnApiKey).toBe(0) // 全部经由 pipeline 发送，0 次裸 hset 往返
+      expect(client.hincrby).not.toHaveBeenCalled() // incrementAccountUsage 已全部并入 pipeline
+      expect(client.incrbyfloat).not.toHaveBeenCalled() // incrementDailyCost 已全部并入 pipeline
+
+      const storedKey = await redis.getApiKey(created.id)
+      expect(storedKey.lastUsedAt).toBeTruthy()
+      const accountStats = client._stores.hashes.get('account_usage:acct-perf-1')
+      expect(accountStats.totalRequests).toBe('6')
+      expect(accountStats.totalInputTokens).toBe('600')
+      expect(accountStats.totalOutputTokens).toBe('300')
+    })
+
+    it('pipelines window rate-limit checks in authenticateApiKey (9 sequential RTTs -> 2 RTTs) and avoids body cloning in requestLogger', async () => {
+      const created = await apiKeyService.generateApiKey({
+        name: 'Window-Rate-Key',
+        rateLimitWindow: 5,
+        rateLimitRequests: 2
+      })
+
+      // 预热 key 解析缓存以单独观测窗口限流在 Redis 层的往返次数
+      await apiKeyService.validateApiKey(created.apiKey)
+      client._resetStats()
+
+      const makeReqRes = () => {
+        const req = {
+          method: 'POST',
+          path: '/v1/messages',
+          originalUrl: '/v1/messages',
+          ip: '127.0.0.1',
+          headers: { 'x-api-key': created.apiKey, 'user-agent': 'perf-test/1.0' },
+          body: { model: 'claude-sonnet-4-5', messages: [{ role: 'user', content: 'hello' }] },
+          get(h) {
+            return this.headers[h.toLowerCase()]
+          },
+          once: jest.fn()
+        }
+        const res = {
+          statusCode: 200,
+          headers: {},
+          bodyPayload: null,
+          setHeader(k, v) {
+            this.headers[k.toLowerCase()] = v
+          },
+          set(k, v) {
+            this.headers[k.toLowerCase()] = v
+          },
+          get(k) {
+            return this.headers[k.toLowerCase()]
+          },
+          status(code) {
+            this.statusCode = code
+            return this
+          },
+          json(payload) {
+            this.bodyPayload = payload
+            return this
+          },
+          once: jest.fn(),
+          on: jest.fn()
+        }
+        return { req, res }
+      }
+
+      // 第 1 次请求（初始化新窗口）：仅 2 次 Redis 往返（1 次读取 pipeline + 1 次重置并置 1 pipeline），旧版为 9 次串行往返
+      const turn1 = makeReqRes()
+      let nextCalled1 = false
+      await authMiddleware.authenticateApiKey(turn1.req, turn1.res, () => {
+        nextCalled1 = true
+      })
+      expect(nextCalled1).toBe(true)
+      expect(turn1.req.rateLimitInfo.currentRequests).toBe(1)
+      expect(client._stats.roundTrips).toBe(2)
+
+      // 第 2 次请求（窗口内放行）：1 次读取 pipeline + 1 次 INCR = 2 次往返
+      client._resetStats()
+      const turn2 = makeReqRes()
+      let nextCalled2 = false
+      await authMiddleware.authenticateApiKey(turn2.req, turn2.res, () => {
+        nextCalled2 = true
+      })
+      expect(nextCalled2).toBe(true)
+      expect(turn2.req.rateLimitInfo.currentRequests).toBe(2)
+      expect(client._stats.roundTrips).toBe(2)
+
+      // 第 3 次请求（达到上限 2 -> 429）：仅 1 次读取 pipeline 即可拒绝
+      client._resetStats()
+      const turn3 = makeReqRes()
+      let nextCalled3 = false
+      await authMiddleware.authenticateApiKey(turn3.req, turn3.res, () => {
+        nextCalled3 = true
+      })
+      expect(nextCalled3).toBe(false)
+      expect(turn3.res.statusCode).toBe(429)
+      expect(client._stats.roundTrips).toBe(1)
+
+      // 验证 requestLogger 默认不劫持 res.json 持有响应体
+      const logTurn = makeReqRes()
+      const origJson = logTurn.res.json
+      authMiddleware.requestLogger(logTurn.req, logTurn.res, () => {})
+      expect(logTurn.res.json).toBe(origJson)
+    })
+  })
+
+  describe('3. Claude Pool & Sticky-Session Scheduler (32-account pool Redis command reduction)', () => {
+    let client
+    let redis
+    let claudeAccountService
+    let claudeConsoleAccountService
+    let scheduler
+
+    beforeEach(() => {
+      jest.resetModules()
+      client = createInstrumentedRedisClient()
+
+      jest.doMock('../src/services/account/bedrockAccountService', () => ({
+        getAllAccounts: jest.fn().mockResolvedValue({ success: true, data: [] }),
+        getAccount: jest.fn().mockResolvedValue({ success: false })
+      }))
+      jest.doMock('../src/services/account/ccrAccountService', () => ({
+        getAllAccounts: jest.fn().mockResolvedValue([]),
+        getAccount: jest.fn().mockResolvedValue(null)
+      }))
+
+      redis = require('../src/models/redis')
+      redis.client = client
+      redis.isConnected = true
+
+      const localHotCache = require('../src/utils/hotPathCache')
+      localHotCache.setEnabled(true)
+      localHotCache.invalidateAll()
+
+      claudeAccountService = require('../src/services/account/claudeAccountService')
+      claudeConsoleAccountService = require('../src/services/account/claudeConsoleAccountService')
+      scheduler = require('../src/services/scheduler/unifiedClaudeScheduler')
+    })
+
+    afterEach(() => {
+      const localHotCache = require('../src/utils/hotPathCache')
+      localHotCache.setEnabled(null)
+      localHotCache.invalidateAll()
+    })
+
+    it('schedules across a 32-account Claude Console pool in 3 RTTs on warm cache (vs ~400+ sequential RTTs baseline) and 2 RTTs on sticky sessions, with instant invalidation', async () => {
+      const consoleIds = []
+      for (let i = 0; i < 32; i++) {
+        const created = await claudeConsoleAccountService.createAccount({
+          name: `Console-Pool-${i + 1}`,
+          apiUrl: 'https://api.example.com',
+          apiKey: `sk-console-secret-${i + 1}`,
+          priority: 20 + i,
+          accountType: 'shared',
+          maxConcurrentTasks: i < 4 ? 2 : 0
+        })
+        consoleIds.push(created.id)
+      }
+
+      // 将最高优先级的账号 1 置为 temp_unavailable，账号 2 置为限流，验证过滤与优先级选择完全正确
+      await client.setex(`temp_unavailable:claude-console:${consoleIds[0]}`, 120, '1')
+      await claudeConsoleAccountService.markAccountRateLimited(consoleIds[1])
+
+      // 首次冷启动加载并建立缓存
+      const coldPick = await scheduler.selectAccountForApiKey(
+        { id: 'k-claude', name: 'ClaudeKey' },
+        'sess-cold',
+        'claude-sonnet-4-5-20250929'
+      )
+      expect(coldPick).toEqual({
+        accountId: consoleIds[2],
+        accountType: 'claude-console'
+      })
+
+      // 稳态新会话调度（32 个账号）：0 次 HGETALL，仅需 1 次 claude:index EXISTS + 1 次 TTL pipeline + 1 次并发 pipeline + 1 次 SETEX 映射（<= 5 次往返，对比旧版 ~750+ 命令 / ~400+ 次串行往返）
+      client._resetStats()
+      const warmPick = await scheduler.selectAccountForApiKey(
+        { id: 'k-claude', name: 'ClaudeKey' },
+        'sess-warm',
+        'claude-sonnet-4-5-20250929'
+      )
+      expect(warmPick).toEqual({
+        accountId: consoleIds[2],
+        accountType: 'claude-console'
+      })
+      expect(client._stats.byCommand.hgetall || 0).toBe(0)
+      expect(client._stats.roundTrips).toBeLessThanOrEqual(5)
+      expect(client._stats.totalCommands).toBeLessThan(45)
+
+      // 稳态同会话粘性复用（无并发上限账号）：仅需 1 次 GET 会话映射 + 1 次 TTL 检查 = 2 次往返 / 2 条命令（对比旧版 ~25+ 条命令）
+      const unlimitedAcctId = consoleIds[5]
+      await scheduler._setSessionMapping('sess-sticky-fast', unlimitedAcctId, 'claude-console')
+      client._resetStats()
+      const stickyPick = await scheduler.selectAccountForApiKey(
+        { id: 'k-claude', name: 'ClaudeKey' },
+        'sess-sticky-fast',
+        'claude-sonnet-4-5-20250929'
+      )
+      expect(stickyPick).toEqual({
+        accountId: unlimitedAcctId,
+        accountType: 'claude-console'
+      })
+      expect(client._stats.totalCommands).toBe(2)
+      expect(client._stats.roundTrips).toBe(2)
+
+      // 即时失效验证：将 consoleIds[2] 标记为 unauthorized 后，下一次新会话立刻跳过它选择 consoleIds[3]
+      await claudeConsoleAccountService.markAccountUnauthorized(consoleIds[2])
+      const afterUnauthPick = await scheduler.selectAccountForApiKey(
+        { id: 'k-claude', name: 'ClaudeKey' },
+        'sess-after-unauth',
+        'claude-sonnet-4-5-20250929'
+      )
+      expect(afterUnauthPick).toEqual({
+        accountId: consoleIds[3],
+        accountType: 'claude-console'
+      })
+
+      // 官方 Claude OAuth 账号缓存与模型家族限流即时失效验证
+      await redis.setClaudeAccount('oauth-1', {
+        id: 'oauth-1',
+        name: 'Official-1',
+        isActive: 'true',
+        status: 'active',
+        accountType: 'shared',
+        schedulable: 'true',
+        priority: '5'
+      })
+      const officialPick = await scheduler.selectAccountForApiKey(
+        { id: 'k-claude', name: 'ClaudeKey' },
+        null,
+        'claude-opus-4-6'
+      )
+      expect(officialPick).toEqual({ accountId: 'oauth-1', accountType: 'claude-official' })
+
+      await claudeAccountService.markAccountModelRateLimited(
+        'oauth-1',
+        'opus',
+        Math.floor((Date.now() + 300000) / 1000)
+      )
+      const afterOpusLimitPick = await scheduler.selectAccountForApiKey(
+        { id: 'k-claude', name: 'ClaudeKey' },
+        null,
+        'claude-opus-4-6'
+      )
+      expect(afterOpusLimitPick).toEqual({
+        accountId: consoleIds[3],
+        accountType: 'claude-console'
+      })
+    })
+  })
+
+  describe('4. OpenAI / Codex Account Cache & Batched Scheduler', () => {
+    let client
+    let fakeRedis
+    let openaiAccountServiceMock
+    let openaiResponsesAccountService
+    let accountGroupServiceMock
+    let upstreamErrorHelperMock
+    let scheduler
+
+    beforeEach(() => {
+      jest.resetModules()
+      client = createInstrumentedRedisClient()
+
+      let currentClient = client
+      let currentDate = '2026-12-26'
+
+      fakeRedis = {
+        get client() {
+          return currentClient
+        },
+        getClientSafe: jest.fn(() => currentClient),
+        setClient(next) {
+          currentClient = next
+        },
+        setDateString(nextDate) {
+          currentDate = nextDate
+        },
+        getDateStringInTimezone: jest.fn(() => currentDate),
+        addToIndex: jest.fn(async (indexKey, id) => currentClient.sadd(indexKey, id)),
+        removeFromIndex: jest.fn(async (indexKey, id) => currentClient.srem(indexKey, id)),
+        getAllIdsByIndex: jest.fn(async (indexKey) => currentClient.smembers(indexKey)),
+        batchIsTempUnavailable: jest.fn(async (accountIds, accountType) => {
+          const map = new Map()
+          if (!Array.isArray(accountIds) || accountIds.length === 0) {
+            return map
+          }
+          const pipe = currentClient.pipeline()
+          const keys = accountIds.map((id) => `temp_unavailable:${accountType}:${id}`)
+          keys.forEach((k) => pipe.ttl(k))
+          const res = await pipe.exec()
+          accountIds.forEach((id, idx) => {
+            const [, ttl] = res[idx]
+            map.set(id, ttl > 0)
+          })
+          return map
+        })
+      }
+
+      openaiAccountServiceMock = {
+        getAllAccounts: jest.fn().mockResolvedValue([]),
+        getAccount: jest.fn().mockResolvedValue(null),
+        isTokenExpired: jest.fn(() => false),
+        refreshAccountToken: jest.fn().mockResolvedValue(),
+        setAccountRateLimited: jest.fn().mockResolvedValue(),
+        markAccountUnauthorized: jest.fn().mockResolvedValue(),
+        recordUsage: jest.fn().mockResolvedValue()
+      }
+
+      accountGroupServiceMock = {
+        getGroup: jest.fn(),
+        getGroupMembers: jest.fn()
+      }
+
+      upstreamErrorHelperMock = {
+        isTempUnavailable: jest.fn(async (accountId, accountType) => {
+          const ttl = await fakeRedis.client.ttl(`temp_unavailable:${accountType}:${accountId}`)
+          return ttl > 0
+        }),
+        recordErrorHistory: jest.fn().mockResolvedValue(),
+        clearTempUnavailable: jest.fn().mockResolvedValue()
+      }
+
+      jest.doMock('../src/models/redis', () => fakeRedis)
+      jest.doMock('../src/services/account/openaiAccountService', () => openaiAccountServiceMock)
+      jest.doMock('../src/services/accountGroupService', () => accountGroupServiceMock)
+      jest.doMock('../src/utils/upstreamErrorHelper', () => upstreamErrorHelperMock)
+
+      const localHotPathCache = require('../src/utils/hotPathCache')
+      localHotPathCache.setEnabled(true)
+      localHotPathCache.invalidateAll()
+
+      openaiResponsesAccountService = require('../src/services/account/openaiResponsesAccountService')
+      scheduler = require('../src/services/scheduler/unifiedOpenAIScheduler')
+    })
+
+    afterEach(() => {
+      const localHotPathCache = require('../src/utils/hotPathCache')
+      localHotPathCache.setEnabled(null)
+      localHotPathCache.invalidateAll()
+    })
+
+    it('coalesces concurrent getAllAccounts/getAccount loads, keeps secrets encrypted in cache, and invalidates on writes', async () => {
+      const localHotPathCache = require('../src/utils/hotPathCache')
+      const cache = localHotPathCache.getCache('openai-responses:accounts')
+
+      const created1 = await openaiResponsesAccountService.createAccount({
+        name: 'Resp-1',
+        baseApi: 'https://api.example.com/v1',
+        apiKey: 'sk-plain-secret-1',
+        priority: 20,
+        dailyQuota: 10,
+        proxy: { host: '127.0.0.1', port: 7890 }
+      })
+
+      cache.clear()
+      cache.resetStats()
+      client._resetStats()
+
+      const concurrentLists = await Promise.all(
+        Array.from({ length: 8 }, () => openaiResponsesAccountService.getAllAccounts())
+      )
+      expect(concurrentLists).toHaveLength(8)
+      expect(cache.getStats().loads).toBe(1)
+      expect(cache.getStats().coalesced).toBe(7)
+
+      // 修改返回对象不污染缓存
+      concurrentLists[0][0].schedulable = false
+      concurrentLists[0][0].proxy.port = 9999
+      const warmList = await openaiResponsesAccountService.getAllAccounts()
+      expect(warmList[0].schedulable).toBe(true)
+      expect(warmList[0].proxy.port).toBe(7890)
+
+      // getAccount 缓存中秘钥保持密文形态
+      const acct = await openaiResponsesAccountService.getAccount(created1.id)
+      expect(acct.apiKey).toBe('sk-plain-secret-1')
+      const rawCached = cache.get(`account:${created1.id}`, fakeRedis.getClientSafe())
+      expect(rawCached.apiKey).not.toBe('sk-plain-secret-1')
+
+      // 各类写路径即时失效缓存
+      await openaiResponsesAccountService.markAccountRateLimited(created1.id, 30)
+      expect((await openaiResponsesAccountService.getAllAccounts())[0].schedulable).toBe(false)
+
+      await openaiResponsesAccountService.resetAccountStatus(created1.id)
+      expect((await openaiResponsesAccountService.getAllAccounts())[0].schedulable).toBe(true)
+
+      await openaiResponsesAccountService.toggleSchedulable(created1.id)
+      expect((await openaiResponsesAccountService.getAllAccounts())[0].schedulable).toBe(false)
+    })
+
+    it('batches temp-unavailable checks into ONE call per pool and matches fallback selection exactly', async () => {
+      const openaiAccounts = Array.from({ length: 6 }, (_, i) => ({
+        id: `oa-${i + 1}`,
+        name: `OpenAI-${i + 1}`,
+        isActive: true,
+        status: 'active',
+        accountType: 'shared',
+        schedulable: true,
+        priority: 30 + i,
+        lastUsedAt: `2026-12-26T00:0${i}:00.000Z`,
+        rateLimitStatus: { status: 'normal', isRateLimited: false }
+      }))
+      openaiAccountServiceMock.getAllAccounts.mockResolvedValue(openaiAccounts)
+
+      const respIds = []
+      for (let i = 0; i < 6; i++) {
+        const acc = await openaiResponsesAccountService.createAccount({
+          name: `Resp-${i + 1}`,
+          baseApi: 'https://api.example.com/v1',
+          apiKey: `sk-resp-${i + 1}`,
+          priority: 20 + i
+        })
+        respIds.push(acc.id)
+      }
+
+      await client.setex(`temp_unavailable:openai-responses:${respIds[0]}`, 120, '1')
+      await client.setex('temp_unavailable:openai:oa-1', 120, '1')
+
+      await openaiResponsesAccountService.getAllAccounts()
+      fakeRedis.batchIsTempUnavailable.mockClear()
+      upstreamErrorHelperMock.isTempUnavailable.mockClear()
+
+      const selected = await scheduler.selectAccountForApiKey(
+        { id: 'key-1', name: 'HotKey' },
+        'sess-openai-1',
+        'gpt-5'
+      )
+
+      expect(selected).toEqual({
+        accountId: respIds[1],
+        accountType: 'openai-responses'
+      })
+      expect(fakeRedis.batchIsTempUnavailable).toHaveBeenCalledTimes(2)
+      expect(upstreamErrorHelperMock.isTempUnavailable).not.toHaveBeenCalled()
+      expect(openaiAccountServiceMock.getAccount).not.toHaveBeenCalled()
+
+      // 分组批量调度验证
+      accountGroupServiceMock.getGroup.mockResolvedValue({
+        id: 'grp-1',
+        name: 'OpenAI-Group',
+        platform: 'openai'
+      })
+      accountGroupServiceMock.getGroupMembers.mockResolvedValue([respIds[0], respIds[2]])
+      fakeRedis.batchIsTempUnavailable.mockClear()
+
+      const groupSelected = await scheduler.selectAccountFromGroup('grp-1', null, 'gpt-5')
+      expect(groupSelected).toEqual({
+        accountId: respIds[2],
+        accountType: 'openai-responses'
+      })
+      expect(fakeRedis.batchIsTempUnavailable).toHaveBeenCalledTimes(1)
+    })
+  })
+})

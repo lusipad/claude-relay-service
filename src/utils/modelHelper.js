@@ -10,6 +10,11 @@
 const SUPPORTED_VENDOR_PREFIXES = ['ccr']
 
 /**
+ * Claude 模型家族关键词（含 2026 年新增的 Fable 家族）。
+ */
+const CLAUDE_FAMILY_KEYWORDS = ['opus', 'sonnet', 'haiku', 'fable']
+
+/**
  * Parse vendor-prefixed model string
  * @param {string} modelStr - Model string, potentially with vendor prefix (e.g., "ccr,gemini-2.5-pro")
  * @returns {{vendor: string|null, baseModel: string}} - Parsed vendor and base model
@@ -159,12 +164,15 @@ function isOpus45OrNewer(modelName) {
   const afterOpus = lowerModel.substring(opusIndex + 4)
 
   // Match: -{major}-{minor}-{date} or -{major}-{date} or -{major}
-  // IMPORTANT: Minor version regex is (\d{1,2}) not (\d+)
+  // IMPORTANT: Minor version regex is (\d{1,2})(?!\d) not (\d+)
   // This prevents matching 8-digit dates as minor version
   // Example: opus-4-20250514 → major=4, minor=undefined (not 20250514)
   // Example: opus-4-5-20251101 → major=4, minor=5
+  // The minor may be followed by any non-digit suffix, so Bedrock / Antigravity / 1M
+  // variants are parsed correctly as well:
+  //   opus-4-6-v1:0 / opus-4-5-thinking / opus-4-6[1m] / opus-4-6@20260205 → 4.5+ (true)
   // Future-proof: Supports up to 2-digit minor versions (0-99)
-  const versionMatch = afterOpus.match(/^[- ](\d+)(?:[- ](\d{1,2})(?=[- ]\d{8}|$))?/)
+  const versionMatch = afterOpus.match(/^[- ](\d+)(?:[- ](\d{1,2})(?!\d))?/)
 
   if (versionMatch) {
     const majorVersion = parseInt(versionMatch[1], 10)
@@ -224,11 +232,99 @@ function isClaudeFamilyModel(modelName) {
   }
 
   // 兜底：某些下游链路里 model 字段可能不带 "claude-" 前缀，但仍包含家族关键词。
-  if (m.includes('opus') || m.includes('sonnet') || m.includes('haiku')) {
+  if (CLAUDE_FAMILY_KEYWORDS.some((family) => m.includes(family))) {
     return true
   }
 
   return false
+}
+
+// 新命名：claude-{family}-{major}[-{minor}][-date|-v1:0|-thinking|[1m]|@date]
+// minor 限定 1~2 位且后面不能紧跟数字，避免把 8 位日期误识别为 minor。
+const CLAUDE_NEW_FORMAT_RE = /(opus|sonnet|haiku|fable)[-. ]?(\d+)(?:[-.](\d{1,2})(?!\d))?/
+// 旧命名：claude-{major}[-{minor}]-{family}，例如 claude-3-5-haiku-20241022
+const CLAUDE_OLD_FORMAT_RE = /claude[- ](\d+)(?:[-.](\d{1,2})(?!\d))?[- ](opus|sonnet|haiku|fable)/
+
+/**
+ * 解析 Claude 模型名中的家族与版本号（会先去除 vendor 前缀）。
+ *
+ * 支持：
+ *   - claude-opus-5-6 / claude-sonnet-4-5-20250929 / claude-fable-5-2
+ *   - claude-opus-4.6 / claude-haiku-5-5[1m] / claude-opus-4-6-thinking
+ *   - us.anthropic.claude-opus-5-6-v1:0（Bedrock）/ claude-opus-4-6@20260205（Vertex）
+ *   - claude-3-5-haiku-20241022 / claude-3-opus-20240229（旧命名）
+ *   - opus-latest 等无版本号命名 → major/minor 为 null
+ *
+ * @param {string} modelName
+ * @returns {{family: string, major: number|null, minor: number}|null}
+ */
+function parseClaudeModelVersion(modelName) {
+  if (!modelName || typeof modelName !== 'string') {
+    return null
+  }
+
+  const m = (getEffectiveModel(modelName) || '').toLowerCase()
+  if (!m) {
+    return null
+  }
+
+  const oldMatch = m.match(CLAUDE_OLD_FORMAT_RE)
+  if (oldMatch) {
+    return {
+      family: oldMatch[3],
+      major: parseInt(oldMatch[1], 10),
+      minor: oldMatch[2] ? parseInt(oldMatch[2], 10) : 0
+    }
+  }
+
+  const newMatch = m.match(CLAUDE_NEW_FORMAT_RE)
+  if (newMatch) {
+    return {
+      family: newMatch[1],
+      major: parseInt(newMatch[2], 10),
+      minor: newMatch[3] ? parseInt(newMatch[3], 10) : 0
+    }
+  }
+
+  const family = CLAUDE_FAMILY_KEYWORDS.find((keyword) => m.includes(keyword))
+  if (family) {
+    return { family, major: null, minor: 0 }
+  }
+
+  return null
+}
+
+/**
+ * 推断模型所属的上游厂商（会先去除 vendor 前缀）。
+ *
+ * @param {string} modelName
+ * @returns {'anthropic'|'openai'|'google'|'xai'|null}
+ */
+function getModelProvider(modelName) {
+  if (!modelName || typeof modelName !== 'string') {
+    return null
+  }
+
+  const m = (getEffectiveModel(modelName) || '').trim().toLowerCase()
+  if (!m) {
+    return null
+  }
+
+  // Antigravity 的 gemini-claude-* 实际是 Claude 模型，因此先判断 Claude
+  if (isClaudeFamilyModel(m)) {
+    return 'anthropic'
+  }
+  if (/(^|[/.])(grok-|grok$)/.test(m) || m.startsWith('xai/') || m.startsWith('x-ai/')) {
+    return 'xai'
+  }
+  if (/(^|[/.])gemini-/.test(m) || m.startsWith('models/gemini')) {
+    return 'google'
+  }
+  if (/(^|[/.])(gpt-|chatgpt-|codex-|o[1-9](-|$))/.test(m)) {
+    return 'openai'
+  }
+
+  return null
 }
 
 /**
@@ -265,6 +361,9 @@ module.exports = {
   getVendorType,
   isOpus45OrNewer,
   isClaudeFamilyModel,
+  CLAUDE_FAMILY_KEYWORDS,
+  parseClaudeModelVersion,
+  getModelProvider,
   RATE_LIMITED_MODEL_FAMILIES,
   getRateLimitModelFamily
 }

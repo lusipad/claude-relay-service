@@ -1,77 +1,231 @@
 const pricingService = require('../services/pricingService')
 const logger = require('./logger')
+const {
+  getEffectiveModel,
+  getModelProvider,
+  isClaudeFamilyModel,
+  parseClaudeModelVersion
+} = require('./modelHelper')
 
 const warnedDetailedPricingFallbackModels = new Set()
+const staticPricingCache = new Map()
+const MAX_STATIC_PRICING_CACHE_SIZE = 2048
+const hasOwn = (obj, key) => Boolean(obj) && Object.prototype.hasOwnProperty.call(obj, key)
 
-// Claude模型价格配置 (USD per 1M tokens) - 备用定价
+const TIER_PRICING = {
+  claudeOpus5: { input: 5.0, output: 25.0, cacheWrite: 6.25, cacheRead: 0.5 },
+  claudeFable5: { input: 5.0, output: 25.0, cacheWrite: 6.25, cacheRead: 0.5 },
+  claudeSonnet5: { input: 3.0, output: 15.0, cacheWrite: 3.75, cacheRead: 0.3 },
+  claudeHaiku5: { input: 1.0, output: 5.0, cacheWrite: 1.25, cacheRead: 0.1 },
+  claudeOpusLegacy: { input: 15.0, output: 75.0, cacheWrite: 18.75, cacheRead: 1.5 },
+  claudeHaiku35: { input: 0.8, output: 4.0, cacheWrite: 1.0, cacheRead: 0.08 },
+  claudeHaiku3: { input: 0.25, output: 1.25, cacheWrite: 0.3, cacheRead: 0.03 },
+  gpt5Modern: { input: 1.75, output: 14.0, cacheWrite: 1.75, cacheRead: 0.175 },
+  gpt5Base: { input: 1.25, output: 10.0, cacheWrite: 1.25, cacheRead: 0.125 },
+  gpt5Pro: { input: 21.0, output: 168.0, cacheWrite: 21.0, cacheRead: 2.1 },
+  gpt5Mini: { input: 0.25, output: 2.0, cacheWrite: 0.25, cacheRead: 0.025 },
+  gpt5Nano: { input: 0.05, output: 0.4, cacheWrite: 0.05, cacheRead: 0.005 },
+  gemini3Pro: { input: 2.0, output: 12.0, cacheWrite: 0, cacheRead: 0.2 },
+  gemini3Flash: { input: 0.5, output: 3.0, cacheWrite: 0, cacheRead: 0.05 },
+  gemini25Pro: { input: 1.25, output: 10.0, cacheWrite: 0, cacheRead: 0.125 },
+  gemini25Flash: { input: 0.3, output: 2.5, cacheWrite: 0, cacheRead: 0.03 },
+  geminiFlashLite: { input: 0.1, output: 0.4, cacheWrite: 0, cacheRead: 0.01 },
+  grok4: { input: 3.0, output: 15.0, cacheWrite: 0, cacheRead: 0.75 },
+  grokFast: { input: 0.2, output: 1.5, cacheWrite: 0, cacheRead: 0.05 },
+  grok3Mini: { input: 0.3, output: 0.5, cacheWrite: 0, cacheRead: 0.075 }
+}
+
+// 静态备用价格配置 (USD per 1M tokens)
 const MODEL_PRICING = {
-  // Claude 3.5 Sonnet
-  'claude-3-5-sonnet-20241022': {
-    input: 3.0,
-    output: 15.0,
-    cacheWrite: 3.75,
-    cacheRead: 0.3
-  },
-  'claude-sonnet-4-20250514': {
-    input: 3.0,
-    output: 15.0,
-    cacheWrite: 3.75,
-    cacheRead: 0.3
-  },
-  'claude-sonnet-4-5-20250929': {
-    input: 3.0,
-    output: 15.0,
-    cacheWrite: 3.75,
-    cacheRead: 0.3
-  },
+  // Claude 5.x
+  'claude-opus-5-6': TIER_PRICING.claudeOpus5,
+  'claude-sonnet-5-6': TIER_PRICING.claudeSonnet5,
+  'claude-fable-5-2': TIER_PRICING.claudeFable5,
+  'claude-opus-5-5': TIER_PRICING.claudeOpus5,
+  'claude-sonnet-5-5': TIER_PRICING.claudeSonnet5,
+  'claude-haiku-5-5': TIER_PRICING.claudeHaiku5,
 
-  // Claude 3.5 Haiku
-  'claude-3-5-haiku-20241022': {
-    input: 0.25,
-    output: 1.25,
-    cacheWrite: 0.3,
-    cacheRead: 0.03
-  },
+  // Claude 4.x
+  'claude-opus-4-6': TIER_PRICING.claudeOpus5,
+  'claude-sonnet-4-6': TIER_PRICING.claudeSonnet5,
+  'claude-opus-4-5-20251101': TIER_PRICING.claudeOpus5,
+  'claude-sonnet-4-5-20250929': TIER_PRICING.claudeSonnet5,
+  'claude-haiku-4-5-20251001': TIER_PRICING.claudeHaiku5,
+  'claude-opus-4-1-20250805': TIER_PRICING.claudeOpusLegacy,
+  'claude-opus-4-20250514': TIER_PRICING.claudeOpusLegacy,
+  'claude-sonnet-4-20250514': TIER_PRICING.claudeSonnet5,
 
-  // Claude 3 Opus
-  'claude-3-opus-20240229': {
-    input: 15.0,
-    output: 75.0,
-    cacheWrite: 18.75,
-    cacheRead: 1.5
-  },
+  // Claude 3.x
+  'claude-3-7-sonnet-20250219': TIER_PRICING.claudeSonnet5,
+  'claude-3-5-sonnet-20241022': TIER_PRICING.claudeSonnet5,
+  'claude-3-5-haiku-20241022': TIER_PRICING.claudeHaiku35,
+  'claude-3-opus-20240229': TIER_PRICING.claudeOpusLegacy,
+  'claude-3-sonnet-20240229': TIER_PRICING.claudeSonnet5,
+  'claude-3-haiku-20240307': TIER_PRICING.claudeHaiku3,
 
-  // Claude Opus 4.1 (新模型)
-  'claude-opus-4-1-20250805': {
-    input: 15.0,
-    output: 75.0,
-    cacheWrite: 18.75,
-    cacheRead: 1.5
-  },
+  // OpenAI GPT-5.x & Codex
+  'gpt-5.6': TIER_PRICING.gpt5Modern,
+  'gpt-5.5': TIER_PRICING.gpt5Modern,
+  'gpt-5.4': TIER_PRICING.gpt5Modern,
+  'gpt-5.4-pro': TIER_PRICING.gpt5Pro,
+  'gpt-5.3-codex': TIER_PRICING.gpt5Modern,
+  'gpt-5.3-codex-spark': TIER_PRICING.gpt5Modern,
+  'gpt-5.2': TIER_PRICING.gpt5Modern,
+  'gpt-5.2-codex': TIER_PRICING.gpt5Modern,
+  'gpt-5.1': TIER_PRICING.gpt5Base,
+  'gpt-5.1-codex': TIER_PRICING.gpt5Base,
+  'gpt-5.1-codex-max': TIER_PRICING.gpt5Base,
+  'gpt-5.1-codex-mini': TIER_PRICING.gpt5Mini,
+  'gpt-5': TIER_PRICING.gpt5Base,
+  'gpt-5-mini': TIER_PRICING.gpt5Mini,
+  'gpt-5-nano': TIER_PRICING.gpt5Nano,
+  'codex-mini': TIER_PRICING.gpt5Mini,
 
-  // Claude 3 Sonnet
-  'claude-3-sonnet-20240229': {
-    input: 3.0,
-    output: 15.0,
-    cacheWrite: 3.75,
-    cacheRead: 0.3
-  },
+  // Google Gemini 4 / 3.x / 2.5
+  'gemini-4-carbon': TIER_PRICING.gemini3Pro,
+  'gemini-4-neon': TIER_PRICING.gemini3Flash,
+  'gemini-4-hydrogen': TIER_PRICING.geminiFlashLite,
+  'gemini-3.8-flash': TIER_PRICING.gemini3Flash,
+  'gemini-3.5-flash': TIER_PRICING.gemini3Flash,
+  'gemini-3.5-flash-lite': TIER_PRICING.geminiFlashLite,
+  'gemini-3.1-pro-preview': TIER_PRICING.gemini3Pro,
+  'gemini-3-pro-preview': TIER_PRICING.gemini3Pro,
+  'gemini-3-flash-preview': TIER_PRICING.gemini3Flash,
+  'gemini-2.5-pro': TIER_PRICING.gemini25Pro,
+  'gemini-2.5-flash': TIER_PRICING.gemini25Flash,
+  'gemini-2.5-flash-lite': TIER_PRICING.geminiFlashLite,
 
-  // Claude 3 Haiku
-  'claude-3-haiku-20240307': {
-    input: 0.25,
-    output: 1.25,
-    cacheWrite: 0.3,
-    cacheRead: 0.03
-  },
+  // xAI Grok 4.x
+  'grok-4.7': TIER_PRICING.grok4,
+  'grok-4.6': TIER_PRICING.grok4,
+  'grok-4.5': TIER_PRICING.grok4,
+  'grok-4.3': TIER_PRICING.grok4,
+  'grok-build-0.1': TIER_PRICING.grokFast,
+  'grok-composer-2.5-fast': TIER_PRICING.grokFast,
 
-  // 默认定价（用于未知模型）
+  // 默认定价（用于完全未知的模型）
   unknown: {
     input: 3.0,
     output: 15.0,
     cacheWrite: 3.75,
     cacheRead: 0.3
   }
+}
+
+function normalizeStaticModelCandidate(model) {
+  if (!model || typeof model !== 'string') {
+    return ''
+  }
+  let normalized = getEffectiveModel(model)
+    .replace(/\[1m\]/gi, '')
+    .trim()
+  if (normalized.includes('@')) {
+    normalized = normalized.split('@')[0]
+  }
+  normalized = normalized.replace(/^(?:models|xai|x-ai|grok|openai|anthropic|google)\//i, '')
+  if (
+    normalized.includes('.anthropic.') ||
+    normalized.includes('.claude') ||
+    normalized.includes(':')
+  ) {
+    normalized = normalized
+      .replace(/^(?:us|eu|apac|global)\./i, '')
+      .replace(/^anthropic\./i, '')
+      .replace(/-v\d+:\d+$/i, '')
+  }
+  if (normalized.toLowerCase().startsWith('gemini-claude-')) {
+    normalized = normalized.slice('gemini-'.length)
+  }
+  normalized = normalized
+    .replace(/-(minimal|low|medium|high|xhigh)$/i, '')
+    .replace(/-thinking$/i, '')
+    .replace(/-(?:latest|\d{8}|\d{4}-\d{2}-\d{2})$/i, '')
+  return normalized.toLowerCase()
+}
+
+function matchFamilyTierPricing(canonical) {
+  if (!canonical) {
+    return null
+  }
+
+  if (isClaudeFamilyModel(canonical)) {
+    const parsed = parseClaudeModelVersion(canonical)
+    const family = parsed?.family
+    const major = parsed?.major ?? null
+    const minor = parsed?.minor ?? 0
+    if (family === 'fable') {
+      return TIER_PRICING.claudeFable5
+    }
+    if (family === 'opus') {
+      const isModernOpus = major === null || major > 4 || (major === 4 && minor >= 5)
+      return isModernOpus ? TIER_PRICING.claudeOpus5 : TIER_PRICING.claudeOpusLegacy
+    }
+    if (family === 'sonnet') {
+      return TIER_PRICING.claudeSonnet5
+    }
+    if (family === 'haiku') {
+      if (major !== null && major < 4) {
+        return minor >= 5 ? TIER_PRICING.claudeHaiku35 : TIER_PRICING.claudeHaiku3
+      }
+      return TIER_PRICING.claudeHaiku5
+    }
+  }
+
+  if (/^gpt-5(?:[.-]|$)/.test(canonical) || /^codex-mini(?:[.-]|$)/.test(canonical)) {
+    if (/(?:^|-)nano(?:-|$)/.test(canonical)) {
+      return TIER_PRICING.gpt5Nano
+    }
+    if (/(?:^|-)mini(?:-|$)/.test(canonical)) {
+      return TIER_PRICING.gpt5Mini
+    }
+    if (/(?:^|-)pro(?:-|$)/.test(canonical)) {
+      return TIER_PRICING.gpt5Pro
+    }
+    if (/^gpt-5\.(?:[2-9]|\d{2,})(?:-|$)/.test(canonical)) {
+      return TIER_PRICING.gpt5Modern
+    }
+    return TIER_PRICING.gpt5Base
+  }
+
+  const geminiMatch = /^gemini-(\d+)(?:\.(\d+))?-([a-z0-9-]+)$/.exec(canonical)
+  if (geminiMatch) {
+    const major = parseInt(geminiMatch[1], 10)
+    const minor = geminiMatch[2] ? parseInt(geminiMatch[2], 10) : 0
+    const variant = geminiMatch[3]
+    if (major >= 3 || (major === 2 && minor >= 5)) {
+      if (
+        /(?:^|-)flash-lite(?:-|$)/.test(variant) ||
+        (major >= 4 && /(?:^|-)(?:hydrogen|lite)(?:-|$)/.test(variant))
+      ) {
+        return TIER_PRICING.geminiFlashLite
+      }
+      if (
+        /(?:^|-)flash(?:-|$)/.test(variant) ||
+        (major >= 4 && /(?:^|-)neon(?:-|$)/.test(variant))
+      ) {
+        return major >= 3 ? TIER_PRICING.gemini3Flash : TIER_PRICING.gemini25Flash
+      }
+      if (/(?:^|-)(?:pro|ultra|carbon)(?:-|$)/.test(variant) || major >= 4) {
+        return major >= 3 ? TIER_PRICING.gemini3Pro : TIER_PRICING.gemini25Pro
+      }
+    }
+  }
+
+  const grokMatch = /^grok-(.+)$/.exec(canonical)
+  if (grokMatch) {
+    const variant = grokMatch[1]
+    if (/^3-mini(?:-|$)/.test(variant)) {
+      return TIER_PRICING.grok3Mini
+    }
+    if (/(?:^|-)(?:fast|composer|build|code|mini)(?:-|$)/.test(variant)) {
+      return TIER_PRICING.grokFast
+    }
+    if (/^[3-9](?:[.-]|$)/.test(variant)) {
+      return TIER_PRICING.grok4
+    }
+  }
+
+  return null
 }
 
 class CostCalculator {
@@ -104,23 +258,61 @@ class CostCalculator {
   }
 
   static isOpenAIModel(model, pricingData = null) {
-    if (typeof model === 'string' && (model.includes('gpt') || model.includes('o1'))) {
+    if (pricingData?.litellm_provider === 'openai') {
       return true
     }
+    if (typeof model === 'string') {
+      if (getModelProvider(model) === 'openai') {
+        return true
+      }
+      return model.includes('gpt') || /(?:^|[/-])o[1-9](?:-|$)/i.test(model)
+    }
+    return false
+  }
 
-    return pricingData?.litellm_provider === 'openai'
+  /**
+   * 解析静态备用价格（带 Map 记忆化）
+   * @param {string} model
+   * @returns {{pricing: Object, source: 'static'|'unknown-fallback'}}
+   */
+  static resolveStaticPricing(model) {
+    const safeModel = typeof model === 'string' && model ? model : 'unknown'
+    if (safeModel === 'unknown') {
+      return { pricing: MODEL_PRICING.unknown, source: 'unknown-fallback' }
+    }
+    if (hasOwn(MODEL_PRICING, safeModel)) {
+      return { pricing: MODEL_PRICING[safeModel], source: 'static' }
+    }
+    if (staticPricingCache.has(safeModel)) {
+      return staticPricingCache.get(safeModel)
+    }
+
+    const canonical = normalizeStaticModelCandidate(safeModel)
+    let resolved
+    if (canonical && canonical !== 'unknown' && hasOwn(MODEL_PRICING, canonical)) {
+      resolved = { pricing: MODEL_PRICING[canonical], source: 'static' }
+    } else {
+      const familyPricing = matchFamilyTierPricing(canonical)
+      resolved = familyPricing
+        ? { pricing: familyPricing, source: 'static' }
+        : { pricing: MODEL_PRICING.unknown, source: 'unknown-fallback' }
+    }
+
+    if (staticPricingCache.size >= MAX_STATIC_PRICING_CACHE_SIZE) {
+      const oldestKey = staticPricingCache.keys().next().value
+      if (oldestKey !== undefined) {
+        staticPricingCache.delete(oldestKey)
+      }
+    }
+    staticPricingCache.set(safeModel, resolved)
+    return resolved
   }
 
   static getPricingSource(model, pricingData) {
     if (pricingData) {
       return 'dynamic'
     }
-
-    if (MODEL_PRICING[model]) {
-      return 'static'
-    }
-
-    return 'unknown-fallback'
+    return this.resolveStaticPricing(model).source
   }
 
   static logDetailedPricingFallback(model, usage, result) {
@@ -205,8 +397,8 @@ class CostCalculator {
     const cacheReadTokens = usage.cache_read_input_tokens || 0
 
     const pricingData = pricingService.getModelPricing(safeModel)
-    const pricingSource = this.getPricingSource(safeModel, pricingData)
     let pricing
+    let pricingSource
     let usingDynamicPricing = false
 
     if (pricingData) {
@@ -241,9 +433,10 @@ class CostCalculator {
         cacheWrite: cacheWritePrice,
         cacheRead: cacheReadPrice
       }
+      pricingSource = 'dynamic'
       usingDynamicPricing = true
     } else {
-      pricing = MODEL_PRICING[safeModel] || MODEL_PRICING['unknown']
+      ;({ pricing, source: pricingSource } = this.resolveStaticPricing(safeModel))
     }
 
     const inputCost = (inputTokens / 1000000) * pricing.input
@@ -356,32 +549,16 @@ class CostCalculator {
   }
 
   /**
-   * 获取模型定价信息
+   * 获取模型静态/家族兜底定价信息（USD per 1M tokens）
    * @param {string} model - 模型名称
    * @returns {Object} 定价信息
    */
   static getModelPricing(model = 'unknown') {
-    // 特殊处理：gpt-5.5 回退到 gpt-5（如果没有专门定价）
-    if (model === 'gpt-5.5' && !MODEL_PRICING['gpt-5.5']) {
-      const gpt5Pricing = MODEL_PRICING['gpt-5']
-      if (gpt5Pricing) {
-        console.log(`Using gpt-5 pricing as fallback for ${model}`)
-        return gpt5Pricing
-      }
-    }
-    // 特殊处理：gpt-5.6 系列（sol/terra/luna）在收录专门定价前回退到 gpt-5
-    if (model.startsWith('gpt-5.6') && !MODEL_PRICING[model]) {
-      const gpt5Pricing = MODEL_PRICING['gpt-5']
-      if (gpt5Pricing) {
-        console.log(`Using gpt-5 pricing as fallback for ${model}`)
-        return gpt5Pricing
-      }
-    }
-    return MODEL_PRICING[model] || MODEL_PRICING['unknown']
+    return this.resolveStaticPricing(model).pricing
   }
 
   /**
-   * 获取所有支持的模型和定价
+   * 获取所有预置模型和定价
    * @returns {Object} 所有模型定价
    */
   static getAllModelPricing() {
@@ -389,12 +566,15 @@ class CostCalculator {
   }
 
   /**
-   * 验证模型是否支持
+   * 验证模型是否在静态/家族兜底表中受支持
    * @param {string} model - 模型名称
    * @returns {boolean} 是否支持
    */
   static isModelSupported(model) {
-    return !!MODEL_PRICING[model]
+    if (!model || typeof model !== 'string' || model === 'unknown') {
+      return false
+    }
+    return this.resolveStaticPricing(model).source === 'static'
   }
 
   /**
@@ -408,9 +588,8 @@ class CostCalculator {
       return `$${cost.toFixed(2)}`
     } else if (cost >= 0.001) {
       return `$${cost.toFixed(4)}`
-    } else {
-      return `$${cost.toFixed(decimals)}`
     }
+    return `$${cost.toFixed(decimals)}`
   }
 
   /**
@@ -420,7 +599,7 @@ class CostCalculator {
    * @returns {Object} 节省信息
    */
   static calculateCacheSavings(usage, model = 'unknown') {
-    const pricing = this.getModelPricing(model) // 已包含 gpt-5.5 回退逻辑
+    const pricing = this.getModelPricing(model)
     const cacheReadTokens = usage.cache_read_input_tokens || 0
 
     // 如果这些token不使用缓存，需要按正常input价格计费

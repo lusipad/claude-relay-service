@@ -5,6 +5,16 @@ const logger = require('../../utils/logger')
 const config = require('../../../config/config')
 const LRUCache = require('../../utils/lruCache')
 const upstreamErrorHelper = require('../../utils/upstreamErrorHelper')
+const hotPathCache = require('../../utils/hotPathCache')
+
+const accountsCache = hotPathCache.createCache('openai-responses:accounts', {
+  ttlMs: 2000,
+  ttlEnv: 'HOT_CACHE_ACCOUNT_TTL_MS'
+})
+
+const LIST_ACTIVE_CACHE_KEY = 'list:active'
+const LIST_ALL_CACHE_KEY = 'list:all'
+const accountCacheKey = (accountId) => `account:${accountId}`
 
 class OpenAIResponsesAccountService {
   constructor() {
@@ -23,7 +33,7 @@ class OpenAIResponsesAccountService {
     this._decryptCache = new LRUCache(500)
 
     // 🧹 定期清理缓存（每10分钟）
-    setInterval(
+    const cleanupTimer = setInterval(
       () => {
         this._decryptCache.cleanup()
         logger.info(
@@ -33,6 +43,34 @@ class OpenAIResponsesAccountService {
       },
       10 * 60 * 1000
     )
+    if (typeof cleanupTimer.unref === 'function') {
+      cleanupTimer.unref()
+    }
+  }
+
+  _cloneAccount(account) {
+    if (!account) {
+      return account
+    }
+    const cloned = { ...account }
+    if (cloned.rateLimitStatus && typeof cloned.rateLimitStatus === 'object') {
+      cloned.rateLimitStatus = { ...cloned.rateLimitStatus }
+    }
+    if (cloned.proxy && typeof cloned.proxy === 'object') {
+      cloned.proxy = { ...cloned.proxy }
+    }
+    return cloned
+  }
+
+  invalidateCache(accountId = null) {
+    if (accountId) {
+      accountsCache.delete(accountCacheKey(accountId))
+      accountsCache.delete(accountId)
+      accountsCache.delete(LIST_ACTIVE_CACHE_KEY)
+      accountsCache.delete(LIST_ALL_CACHE_KEY)
+    } else {
+      accountsCache.clear()
+    }
   }
 
   // 创建账户
@@ -123,26 +161,40 @@ class OpenAIResponsesAccountService {
   // 获取账户
   async getAccount(accountId) {
     const client = redis.getClientSafe()
-    const key = `${this.ACCOUNT_KEY_PREFIX}${accountId}`
-    const accountData = await client.hgetall(key)
+    const rawAccount = await accountsCache.getOrLoad(
+      accountCacheKey(accountId),
+      async () => {
+        const key = `${this.ACCOUNT_KEY_PREFIX}${accountId}`
+        const accountData = await client.hgetall(key)
 
-    if (!accountData || !accountData.id) {
+        if (!accountData || !accountData.id) {
+          return null
+        }
+
+        const cachedData = { ...accountData }
+
+        // 解析 JSON 字段（缓存内保持加密态 apiKey，返回时再解密）
+        if (cachedData.proxy) {
+          try {
+            cachedData.proxy = JSON.parse(cachedData.proxy)
+          } catch {
+            cachedData.proxy = null
+          }
+        }
+
+        return cachedData
+      },
+      { scope: client }
+    )
+
+    if (!rawAccount) {
       return null
     }
 
-    // 解密敏感数据
-    accountData.apiKey = this._decryptSensitiveData(accountData.apiKey)
-
-    // 解析 JSON 字段
-    if (accountData.proxy) {
-      try {
-        accountData.proxy = JSON.parse(accountData.proxy)
-      } catch (e) {
-        accountData.proxy = null
-      }
-    }
-
-    return accountData
+    const result = this._cloneAccount(rawAccount)
+    // 解密敏感数据（不把明文存入 hotPathCache，仅按原逻辑在返回对象上解密）
+    result.apiKey = this._decryptSensitiveData(result.apiKey)
+    return result
   }
 
   // 更新账户
@@ -190,10 +242,15 @@ class OpenAIResponsesAccountService {
       updates.disableAutoProtection = updates.disableAutoProtection.toString()
     }
 
-    // 更新 Redis
+    // 更新 Redis，写入前后均失效热路径缓存以防止并发回填旧值
     const client = redis.getClientSafe()
     const key = `${this.ACCOUNT_KEY_PREFIX}${accountId}`
-    await client.hset(key, updates)
+    this.invalidateCache(accountId)
+    try {
+      await client.hset(key, updates)
+    } finally {
+      this.invalidateCache(accountId)
+    }
 
     logger.info(`📝 Updated OpenAI-Responses account: ${account.name}`)
 
@@ -205,14 +262,19 @@ class OpenAIResponsesAccountService {
     const client = redis.getClientSafe()
     const key = `${this.ACCOUNT_KEY_PREFIX}${accountId}`
 
-    // 从共享账户列表中移除
-    await client.srem(this.SHARED_ACCOUNTS_KEY, accountId)
+    this.invalidateCache(accountId)
+    try {
+      // 从共享账户列表中移除
+      await client.srem(this.SHARED_ACCOUNTS_KEY, accountId)
 
-    // 从索引中移除
-    await redis.removeFromIndex('openai_responses_account:index', accountId)
+      // 从索引中移除
+      await redis.removeFromIndex('openai_responses_account:index', accountId)
 
-    // 删除账户数据
-    await client.del(key)
+      // 删除账户数据
+      await client.del(key)
+    } finally {
+      this.invalidateCache(accountId)
+    }
 
     logger.info(`🗑️ Deleted OpenAI-Responses account: ${accountId}`)
 
@@ -222,70 +284,81 @@ class OpenAIResponsesAccountService {
   // 获取所有账户
   async getAllAccounts(includeInactive = false) {
     const client = redis.getClientSafe()
+    const cacheKey = includeInactive ? LIST_ALL_CACHE_KEY : LIST_ACTIVE_CACHE_KEY
 
-    // 使用索引获取所有账户ID
-    const accountIds = await redis.getAllIdsByIndex(
-      'openai_responses_account:index',
-      `${this.ACCOUNT_KEY_PREFIX}*`,
-      /^openai_responses_account:(.+)$/
-    )
-    if (accountIds.length === 0) {
-      return []
-    }
-
-    const keys = accountIds.map((id) => `${this.ACCOUNT_KEY_PREFIX}${id}`)
-    // Pipeline 批量查询所有账户数据
-    const pipeline = client.pipeline()
-    keys.forEach((key) => pipeline.hgetall(key))
-    const results = await pipeline.exec()
-
-    const accounts = []
-    results.forEach(([err, accountData]) => {
-      if (err || !accountData || !accountData.id) {
-        return
-      }
-
-      // 过滤非活跃账户
-      if (!includeInactive && accountData.isActive !== 'true') {
-        return
-      }
-
-      // 隐藏敏感信息
-      accountData.apiKey = '***'
-
-      // 解析 JSON 字段
-      if (accountData.proxy) {
-        try {
-          accountData.proxy = JSON.parse(accountData.proxy)
-        } catch {
-          accountData.proxy = null
+    const cachedAccounts = await accountsCache.getOrLoad(
+      cacheKey,
+      async () => {
+        // 使用索引获取所有账户ID
+        const accountIds = await redis.getAllIdsByIndex(
+          'openai_responses_account:index',
+          `${this.ACCOUNT_KEY_PREFIX}*`,
+          /^openai_responses_account:(.+)$/
+        )
+        if (accountIds.length === 0) {
+          return []
         }
-      }
 
-      // 获取限流状态信息
-      const rateLimitInfo = this._getRateLimitInfo(accountData)
-      accountData.rateLimitStatus = rateLimitInfo.isRateLimited
-        ? {
-            isRateLimited: true,
-            rateLimitedAt: accountData.rateLimitedAt || null,
-            minutesRemaining: rateLimitInfo.remainingMinutes || 0
-          }
-        : {
-            isRateLimited: false,
-            rateLimitedAt: null,
-            minutesRemaining: 0
+        const keys = accountIds.map((id) => `${this.ACCOUNT_KEY_PREFIX}${id}`)
+        // Pipeline 批量查询所有账户数据
+        const pipeline = client.pipeline()
+        keys.forEach((key) => pipeline.hgetall(key))
+        const results = await pipeline.exec()
+
+        const accounts = []
+        results.forEach(([err, rawData]) => {
+          if (err || !rawData || !rawData.id) {
+            return
           }
 
-      // 转换字段类型
-      accountData.schedulable = accountData.schedulable !== 'false'
-      accountData.isActive = accountData.isActive === 'true'
-      accountData.expiresAt = accountData.subscriptionExpiresAt || null
-      accountData.platform = accountData.platform || 'openai-responses'
+          // 过滤非活跃账户
+          if (!includeInactive && rawData.isActive !== 'true') {
+            return
+          }
 
-      accounts.push(accountData)
-    })
+          const accountData = { ...rawData }
 
-    return accounts
+          // 隐藏敏感信息
+          accountData.apiKey = '***'
+
+          // 解析 JSON 字段
+          if (accountData.proxy) {
+            try {
+              accountData.proxy = JSON.parse(accountData.proxy)
+            } catch {
+              accountData.proxy = null
+            }
+          }
+
+          // 获取限流状态信息
+          const rateLimitInfo = this._getRateLimitInfo(accountData)
+          accountData.rateLimitStatus = rateLimitInfo.isRateLimited
+            ? {
+                isRateLimited: true,
+                rateLimitedAt: accountData.rateLimitedAt || null,
+                minutesRemaining: rateLimitInfo.remainingMinutes || 0
+              }
+            : {
+                isRateLimited: false,
+                rateLimitedAt: null,
+                minutesRemaining: 0
+              }
+
+          // 转换字段类型
+          accountData.schedulable = accountData.schedulable !== 'false'
+          accountData.isActive = accountData.isActive === 'true'
+          accountData.expiresAt = accountData.subscriptionExpiresAt || null
+          accountData.platform = accountData.platform || 'openai-responses'
+
+          accounts.push(accountData)
+        })
+
+        return accounts
+      },
+      { scope: client }
+    )
+
+    return cachedAccounts.map((account) => this._cloneAccount(account))
   }
 
   // 标记账户限流
@@ -668,15 +741,20 @@ class OpenAIResponsesAccountService {
     const client = redis.getClientSafe()
     const key = `${this.ACCOUNT_KEY_PREFIX}${accountId}`
 
-    // 保存账户数据
-    await client.hset(key, accountData)
+    this.invalidateCache(accountId)
+    try {
+      // 保存账户数据
+      await client.hset(key, accountData)
 
-    // 添加到索引
-    await redis.addToIndex('openai_responses_account:index', accountId)
+      // 添加到索引
+      await redis.addToIndex('openai_responses_account:index', accountId)
 
-    // 添加到共享账户列表
-    if (accountData.accountType === 'shared') {
-      await client.sadd(this.SHARED_ACCOUNTS_KEY, accountId)
+      // 添加到共享账户列表
+      if (accountData.accountType === 'shared') {
+        await client.sadd(this.SHARED_ACCOUNTS_KEY, accountId)
+      }
+    } finally {
+      this.invalidateCache(accountId)
     }
   }
 }

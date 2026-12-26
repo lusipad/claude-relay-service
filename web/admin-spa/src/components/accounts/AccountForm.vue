@@ -1286,15 +1286,22 @@
                 <div class="flex flex-wrap gap-2">
                   <label
                     v-for="model in [
-                      'gpt-4',
-                      'gpt-4-turbo',
-                      'gpt-4o',
-                      'gpt-4o-mini',
+                      'gpt-5.6',
+                      'gpt-5.5',
+                      'gpt-5.4',
+                      'gpt-5.3-codex',
+                      'gpt-5.2',
+                      'gpt-5.1',
                       'gpt-5',
                       'gpt-5-mini',
+                      'gpt-5-nano',
+                      'codex-mini',
+                      'gpt-4o',
+                      'gpt-4o-mini',
+                      'gpt-4',
+                      'gpt-4-turbo',
                       'gpt-35-turbo',
-                      'gpt-35-turbo-16k',
-                      'codex-mini'
+                      'gpt-35-turbo-16k'
                     ]"
                     :key="model"
                     class="flex cursor-pointer items-center"
@@ -1568,6 +1575,34 @@
                   <!-- 快捷添加按钮 -->
                   <div class="mt-3 flex flex-wrap gap-2">
                     <button
+                      class="rounded-lg bg-purple-100 px-3 py-1 text-xs text-purple-700 transition-colors hover:bg-purple-200 dark:bg-purple-900/30 dark:text-purple-400 dark:hover:bg-purple-900/50"
+                      type="button"
+                      @click="addPresetMapping('claude-opus-5-6', 'claude-opus-5-6')"
+                    >
+                      + Opus 5.6
+                    </button>
+                    <button
+                      class="rounded-lg bg-indigo-100 px-3 py-1 text-xs text-indigo-700 transition-colors hover:bg-indigo-200 dark:bg-indigo-900/30 dark:text-indigo-400 dark:hover:bg-indigo-900/50"
+                      type="button"
+                      @click="addPresetMapping('claude-sonnet-5-6', 'claude-sonnet-5-6')"
+                    >
+                      + Sonnet 5.6
+                    </button>
+                    <button
+                      class="rounded-lg bg-fuchsia-100 px-3 py-1 text-xs text-fuchsia-700 transition-colors hover:bg-fuchsia-200 dark:bg-fuchsia-900/30 dark:text-fuchsia-400 dark:hover:bg-fuchsia-900/50"
+                      type="button"
+                      @click="addPresetMapping('claude-fable-5-2', 'claude-fable-5-2')"
+                    >
+                      + Fable 5.2
+                    </button>
+                    <button
+                      class="rounded-lg bg-green-100 px-3 py-1 text-xs text-green-700 transition-colors hover:bg-green-200 dark:bg-green-900/30 dark:text-green-400 dark:hover:bg-green-900/50"
+                      type="button"
+                      @click="addPresetMapping('claude-haiku-5-5', 'claude-haiku-5-5')"
+                    >
+                      + Haiku 5.5
+                    </button>
+                    <button
                       class="rounded-lg bg-violet-100 px-3 py-1 text-xs text-violet-700 transition-colors hover:bg-violet-200 dark:bg-violet-900/30 dark:text-violet-400 dark:hover:bg-violet-900/50"
                       type="button"
                       @click="addPresetMapping('claude-opus-4-6', 'claude-opus-4-6')"
@@ -1577,20 +1612,9 @@
                     <button
                       class="rounded-lg bg-blue-100 px-3 py-1 text-xs text-blue-700 transition-colors hover:bg-blue-200 dark:bg-blue-900/30 dark:text-blue-400 dark:hover:bg-blue-900/50"
                       type="button"
-                      @click="
-                        addPresetMapping('claude-opus-4-5-20251101', 'claude-opus-4-5-20251101')
-                      "
+                      @click="addPresetMapping('claude-sonnet-4-6', 'claude-sonnet-4-6')"
                     >
-                      + Opus 4.5
-                    </button>
-                    <button
-                      class="rounded-lg bg-indigo-100 px-3 py-1 text-xs text-indigo-700 transition-colors hover:bg-indigo-200 dark:bg-indigo-900/30 dark:text-indigo-400 dark:hover:bg-indigo-900/50"
-                      type="button"
-                      @click="
-                        addPresetMapping('claude-sonnet-4-5-20250929', 'claude-sonnet-4-5-20250929')
-                      "
-                    >
-                      + Sonnet 4.5
+                      + Sonnet 4.6
                     </button>
                     <button
                       class="rounded-lg bg-emerald-100 px-3 py-1 text-xs text-emerald-700 transition-colors hover:bg-emerald-200 dark:bg-emerald-900/30 dark:text-emerald-400 dark:hover:bg-emerald-900/50"
@@ -1632,9 +1656,7 @@
                     <button
                       class="rounded-lg bg-amber-100 px-3 py-1 text-xs text-amber-700 transition-colors hover:bg-amber-200 dark:bg-amber-900/30 dark:text-amber-400 dark:hover:bg-amber-900/50"
                       type="button"
-                      @click="
-                        addPresetMapping('claude-opus-4-1-20250805', 'claude-sonnet-4-20250514')
-                      "
+                      @click="addPresetMapping('claude-opus-5-6', 'claude-sonnet-5-6')"
                     >
                       + Opus → Sonnet
                     </button>
@@ -3460,22 +3482,32 @@
                 <!-- 快捷添加按钮 -->
                 <div class="mt-3 flex flex-wrap gap-2">
                   <button
-                    class="rounded-lg bg-blue-100 px-3 py-1 text-xs text-blue-700 transition-colors hover:bg-blue-200 dark:bg-blue-900/30 dark:text-blue-400 dark:hover:bg-blue-900/50"
+                    class="rounded-lg bg-purple-100 px-3 py-1 text-xs text-purple-700 transition-colors hover:bg-purple-200 dark:bg-purple-900/30 dark:text-purple-400 dark:hover:bg-purple-900/50"
                     type="button"
-                    @click="
-                      addPresetMapping('claude-sonnet-4-20250514', 'claude-sonnet-4-20250514')
-                    "
+                    @click="addPresetMapping('claude-opus-5-6', 'claude-opus-5-6')"
                   >
-                    + Sonnet 4
+                    + Opus 5.6
                   </button>
                   <button
                     class="rounded-lg bg-indigo-100 px-3 py-1 text-xs text-indigo-700 transition-colors hover:bg-indigo-200 dark:bg-indigo-900/30 dark:text-indigo-400 dark:hover:bg-indigo-900/50"
                     type="button"
-                    @click="
-                      addPresetMapping('claude-sonnet-4-5-20250929', 'claude-sonnet-4-5-20250929')
-                    "
+                    @click="addPresetMapping('claude-sonnet-5-6', 'claude-sonnet-5-6')"
                   >
-                    + Sonnet 4.5
+                    + Sonnet 5.6
+                  </button>
+                  <button
+                    class="rounded-lg bg-fuchsia-100 px-3 py-1 text-xs text-fuchsia-700 transition-colors hover:bg-fuchsia-200 dark:bg-fuchsia-900/30 dark:text-fuchsia-400 dark:hover:bg-fuchsia-900/50"
+                    type="button"
+                    @click="addPresetMapping('claude-fable-5-2', 'claude-fable-5-2')"
+                  >
+                    + Fable 5.2
+                  </button>
+                  <button
+                    class="rounded-lg bg-green-100 px-3 py-1 text-xs text-green-700 transition-colors hover:bg-green-200 dark:bg-green-900/30 dark:text-green-400 dark:hover:bg-green-900/50"
+                    type="button"
+                    @click="addPresetMapping('claude-haiku-5-5', 'claude-haiku-5-5')"
+                  >
+                    + Haiku 5.5
                   </button>
                   <button
                     class="rounded-lg bg-violet-100 px-3 py-1 text-xs text-violet-700 transition-colors hover:bg-violet-200 dark:bg-violet-900/30 dark:text-violet-400 dark:hover:bg-violet-900/50"
@@ -3485,22 +3517,11 @@
                     + Opus 4.6
                   </button>
                   <button
-                    class="rounded-lg bg-purple-100 px-3 py-1 text-xs text-purple-700 transition-colors hover:bg-purple-200 dark:bg-purple-900/30 dark:text-purple-400 dark:hover:bg-purple-900/50"
+                    class="rounded-lg bg-blue-100 px-3 py-1 text-xs text-blue-700 transition-colors hover:bg-blue-200 dark:bg-blue-900/30 dark:text-blue-400 dark:hover:bg-blue-900/50"
                     type="button"
-                    @click="
-                      addPresetMapping('claude-opus-4-1-20250805', 'claude-opus-4-1-20250805')
-                    "
+                    @click="addPresetMapping('claude-sonnet-4-6', 'claude-sonnet-4-6')"
                   >
-                    + Opus 4.1
-                  </button>
-                  <button
-                    class="rounded-lg bg-green-100 px-3 py-1 text-xs text-green-700 transition-colors hover:bg-green-200 dark:bg-green-900/30 dark:text-green-400 dark:hover:bg-green-900/50"
-                    type="button"
-                    @click="
-                      addPresetMapping('claude-3-5-haiku-20241022', 'claude-3-5-haiku-20241022')
-                    "
-                  >
-                    + Haiku 3.5
+                    + Sonnet 4.6
                   </button>
                   <button
                     class="rounded-lg bg-emerald-100 px-3 py-1 text-xs text-emerald-700 transition-colors hover:bg-emerald-200 dark:bg-emerald-900/30 dark:text-emerald-400 dark:hover:bg-emerald-900/50"
@@ -3542,9 +3563,7 @@
                   <button
                     class="rounded-lg bg-amber-100 px-3 py-1 text-xs text-amber-700 transition-colors hover:bg-amber-200 dark:bg-amber-900/30 dark:text-amber-400 dark:hover:bg-amber-900/50"
                     type="button"
-                    @click="
-                      addPresetMapping('claude-opus-4-1-20250805', 'claude-sonnet-4-20250514')
-                    "
+                    @click="addPresetMapping('claude-opus-5-6', 'claude-sonnet-5-6')"
                   >
                     + Opus → Sonnet
                   </button>
@@ -3991,15 +4010,22 @@
               <div class="flex flex-wrap gap-2">
                 <label
                   v-for="model in [
-                    'gpt-4',
-                    'gpt-4-turbo',
-                    'gpt-4o',
-                    'gpt-4o-mini',
+                    'gpt-5.6',
+                    'gpt-5.5',
+                    'gpt-5.4',
+                    'gpt-5.3-codex',
+                    'gpt-5.2',
+                    'gpt-5.1',
                     'gpt-5',
                     'gpt-5-mini',
+                    'gpt-5-nano',
+                    'codex-mini',
+                    'gpt-4o',
+                    'gpt-4o-mini',
+                    'gpt-4',
+                    'gpt-4-turbo',
                     'gpt-35-turbo',
-                    'gpt-35-turbo-16k',
-                    'codex-mini'
+                    'gpt-35-turbo-16k'
                   ]"
                   :key="model"
                   class="flex cursor-pointer items-center"
@@ -4676,8 +4702,13 @@ const buildClaudeTempUnavailablePolicyPayload = () => ({
 const modelRestrictionMode = ref('whitelist') // 'whitelist' 或 'mapping'
 const allowedModels = ref([
   // 默认勾选所有 Sonnet 和 Haiku 模型
-  'claude-sonnet-4-20250514',
+  'claude-sonnet-5-6',
+  'claude-sonnet-5-5',
+  'claude-haiku-5-5',
+  'claude-sonnet-4-6',
   'claude-sonnet-4-5-20250929',
+  'claude-haiku-4-5-20251001',
+  'claude-sonnet-4-20250514',
   'claude-3-5-haiku-20241022'
 ]) // 白名单模式下选中的模型列表
 

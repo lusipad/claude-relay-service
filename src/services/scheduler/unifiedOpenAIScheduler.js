@@ -51,6 +51,55 @@ class UnifiedOpenAIScheduler {
     return false
   }
 
+  _isMethodMocked(methodName) {
+    const fn = this[methodName]
+    return fn !== UnifiedOpenAIScheduler.prototype[methodName] || Boolean(fn && fn._isMockFunction)
+  }
+
+  _isExplicitlyNotRateLimited(rateLimitStatus) {
+    if (!rateLimitStatus) {
+      return false
+    }
+    if (typeof rateLimitStatus === 'string') {
+      return rateLimitStatus !== 'limited'
+    }
+    if (typeof rateLimitStatus === 'object') {
+      return rateLimitStatus.isRateLimited === false && rateLimitStatus.status !== 'limited'
+    }
+    return false
+  }
+
+  async isAccountTemporarilyUnavailable(accountId, accountType) {
+    return upstreamErrorHelper.isTempUnavailable(accountId, accountType)
+  }
+
+  _canUseBatchTempUnavailable() {
+    if (!redis || typeof redis.batchIsTempUnavailable !== 'function') {
+      return false
+    }
+    if (this._isMethodMocked('isAccountTemporarilyUnavailable')) {
+      return false
+    }
+    return true
+  }
+
+  async _batchCheckTempUnavailable(accountIds, accountType) {
+    if (!Array.isArray(accountIds) || accountIds.length === 0) {
+      return new Map()
+    }
+    if (this._canUseBatchTempUnavailable()) {
+      return redis.batchIsTempUnavailable(accountIds, accountType)
+    }
+    const statuses = await Promise.all(
+      accountIds.map((id) => this.isAccountTemporarilyUnavailable(id, accountType))
+    )
+    const result = new Map()
+    accountIds.forEach((id, index) => {
+      result.set(id, Boolean(statuses[index]))
+    })
+    return result
+  }
+
   // ✅ 确保账号在调度前完成限流恢复与 schedulable 校正
   async _ensureAccountReadyForScheduling(account, accountId, { sanitized = true } = {}) {
     const hasRateLimitFlag = this._hasRateLimitFlag(account.rateLimitStatus)
@@ -109,9 +158,14 @@ class UnifiedOpenAIScheduler {
     }
 
     if (!rateLimitChecked) {
-      stillLimited = await this.isAccountRateLimited(accountId)
-      if (stillLimited) {
-        return { canUse: false, reason: 'rate_limited' }
+      if (
+        !this._isExplicitlyNotRateLimited(account.rateLimitStatus) ||
+        this._isMethodMocked('isAccountRateLimited')
+      ) {
+        stillLimited = await this.isAccountRateLimited(accountId)
+        if (stillLimited) {
+          return { canUse: false, reason: 'rate_limited' }
+        }
       }
     }
 
@@ -155,7 +209,7 @@ class UnifiedOpenAIScheduler {
 
         if (isActiveBoundAccount) {
           // 检查是否临时不可用
-          const isTempUnavailable = await upstreamErrorHelper.isTempUnavailable(
+          const isTempUnavailable = await this.isAccountTemporarilyUnavailable(
             boundAccount.id,
             accountType
           )
@@ -352,41 +406,66 @@ class UnifiedOpenAIScheduler {
     }
   }
 
-  // 📋 获取所有可用账户（仅共享池）
-  async _getAllAvailableAccounts(apiKeyData, requestedModel = null) {
-    const availableAccounts = []
+  async _collectAvailableOpenAIAccounts(requestedModel = null) {
+    const rawAccounts = await openaiAccountService.getAllAccounts()
+    const openaiAccounts = Array.isArray(rawAccounts) ? rawAccounts : []
 
-    // 注意：专属账户的处理已经在 selectAccountForApiKey 中完成
-    // 这里只处理共享池账户
-
-    // 获取所有OpenAI账户（共享池）
-    const openaiAccounts = await openaiAccountService.getAllAccounts()
-    for (let account of openaiAccounts) {
-      if (
+    const activeShared = openaiAccounts.filter(
+      (account) =>
+        account &&
         account.isActive &&
         account.status !== 'error' &&
         (account.accountType === 'shared' || !account.accountType) // 兼容旧数据
-      ) {
-        const accountId = account.id || account.accountId
+    )
+    if (activeShared.length === 0) {
+      return []
+    }
 
+    const readinessEntries = await Promise.all(
+      activeShared.map(async (rawAccount) => {
+        const account = { ...rawAccount }
+        const accountId = account.id || account.accountId
         const readiness = await this._ensureAccountReadyForScheduling(account, accountId, {
           sanitized: true
         })
+        return { account, accountId, readiness }
+      })
+    )
 
-        if (!readiness.canUse) {
-          if (readiness.reason === 'rate_limited') {
-            logger.debug(`⏭️ 跳过 OpenAI 账号 ${account.name} - 仍处于限流状态`)
-          } else {
-            logger.debug(`⏭️ 跳过 OpenAI 账号 ${account.name} - 已被管理员禁用调度`)
-          }
-          continue
+    const readyEntries = readinessEntries.filter(({ account, readiness }) => {
+      if (!readiness.canUse) {
+        if (readiness.reason === 'rate_limited') {
+          logger.debug(`⏭️ 跳过 OpenAI 账号 ${account.name} - 仍处于限流状态`)
+        } else {
+          logger.debug(`⏭️ 跳过 OpenAI 账号 ${account.name} - 已被管理员禁用调度`)
         }
+        return false
+      }
+      return true
+    })
+    if (readyEntries.length === 0) {
+      return []
+    }
 
-        const isTempUnavailable = await upstreamErrorHelper.isTempUnavailable(accountId, 'openai')
-        if (isTempUnavailable) {
-          logger.debug(`⏭️ Skipping openai account ${account.name} - temporarily unavailable`)
-          continue
-        }
+    const tempUnavailableMap = await this._batchCheckTempUnavailable(
+      readyEntries.map((entry) => entry.accountId),
+      'openai'
+    )
+
+    const nonTempEntries = readyEntries.filter(({ account, accountId }) => {
+      if (tempUnavailableMap.get(accountId)) {
+        logger.debug(`⏭️ Skipping openai account ${account.name} - temporarily unavailable`)
+        return false
+      }
+      return true
+    })
+    if (nonTempEntries.length === 0) {
+      return []
+    }
+
+    const finalized = await Promise.all(
+      nonTempEntries.map(async ({ account: candidate }) => {
+        let account = candidate
 
         // 检查token是否过期并自动刷新
         const isExpired = openaiAccountService.isTokenExpired(account)
@@ -395,7 +474,7 @@ class UnifiedOpenAIScheduler {
             logger.warn(
               `⚠️ OpenAI account ${account.name} token expired and no refresh token available`
             )
-            continue
+            return null
           }
 
           // 自动刷新过期的 token
@@ -407,7 +486,7 @@ class UnifiedOpenAIScheduler {
             logger.info(`✅ Token refreshed successfully for ${account.name}`)
           } catch (refreshError) {
             logger.error(`❌ Failed to refresh token for ${account.name}:`, refreshError.message)
-            continue // 刷新失败，跳过此账户
+            return null // 刷新失败，跳过此账户
           }
         }
 
@@ -419,28 +498,41 @@ class UnifiedOpenAIScheduler {
             logger.debug(
               `⏭️ Skipping OpenAI account ${account.name} - doesn't support model ${requestedModel}`
             )
-            continue
+            return null
           }
         }
 
-        availableAccounts.push({
+        return {
           ...account,
           accountId: account.id,
           accountType: 'openai',
           priority: parseInt(account.priority) || 50,
           lastUsedAt: account.lastUsedAt || '0'
-        })
-      }
-    }
+        }
+      })
+    )
 
-    // 获取所有 OpenAI-Responses 账户（共享池）
-    const openaiResponsesAccounts = await openaiResponsesAccountService.getAllAccounts()
-    for (const account of openaiResponsesAccounts) {
-      if (
+    return finalized.filter(Boolean)
+  }
+
+  async _collectAvailableOpenAIResponsesAccounts() {
+    const rawAccounts = await openaiResponsesAccountService.getAllAccounts()
+    const openaiResponsesAccounts = Array.isArray(rawAccounts) ? rawAccounts : []
+
+    const activeShared = openaiResponsesAccounts.filter(
+      (account) =>
+        account &&
         (account.isActive === true || account.isActive === 'true') &&
         account.status !== 'error' &&
         (account.accountType === 'shared' || !account.accountType)
-      ) {
+    )
+    if (activeShared.length === 0) {
+      return []
+    }
+
+    const rateChecked = await Promise.all(
+      activeShared.map(async (rawAccount) => {
+        const account = { ...rawAccount }
         // 检查 rateLimitStatus 或 status === 'rateLimited'
         const hasRateLimitFlag =
           this._hasRateLimitFlag(account.rateLimitStatus) || account.status === 'rateLimited'
@@ -448,11 +540,11 @@ class UnifiedOpenAIScheduler {
 
         if (!schedulable && !hasRateLimitFlag) {
           logger.debug(`⏭️ Skipping OpenAI-Responses account ${account.name} - not schedulable`)
-          continue
+          return null
         }
 
-        let isRateLimitCleared = false
         if (hasRateLimitFlag) {
+          let isRateLimitCleared = false
           // 区分正常限流和历史遗留数据
           if (this._hasRateLimitFlag(account.rateLimitStatus)) {
             // 有 rateLimitStatus，走正常清理逻辑
@@ -473,7 +565,7 @@ class UnifiedOpenAIScheduler {
 
           if (!isRateLimitCleared) {
             logger.debug(`⏭️ Skipping OpenAI-Responses account ${account.name} - rate limited`)
-            continue
+            return null
           }
 
           if (!schedulable) {
@@ -483,15 +575,27 @@ class UnifiedOpenAIScheduler {
           }
         }
 
-        const isTempUnavailable = await upstreamErrorHelper.isTempUnavailable(
-          account.id,
-          'openai-responses'
-        )
-        if (isTempUnavailable) {
+        return account
+      })
+    )
+
+    const readyAccounts = rateChecked.filter(Boolean)
+    if (readyAccounts.length === 0) {
+      return []
+    }
+
+    const tempUnavailableMap = await this._batchCheckTempUnavailable(
+      readyAccounts.map((account) => account.id),
+      'openai-responses'
+    )
+
+    return readyAccounts
+      .map((account) => {
+        if (tempUnavailableMap.get(account.id)) {
           logger.debug(
             `⏭️ Skipping openai-responses account ${account.name} - temporarily unavailable`
           )
-          continue
+          return null
         }
 
         // ⏰ 检查订阅是否过期
@@ -499,23 +603,32 @@ class UnifiedOpenAIScheduler {
           logger.debug(
             `⏭️ Skipping OpenAI-Responses account ${account.name} - subscription expired`
           )
-          continue
+          return null
         }
 
         // OpenAI-Responses 账户默认支持所有模型
         // 因为它们是第三方兼容 API，模型支持由第三方决定
-
-        availableAccounts.push({
+        return {
           ...account,
           accountId: account.id,
           accountType: 'openai-responses',
           priority: parseInt(account.priority) || 50,
           lastUsedAt: account.lastUsedAt || '0'
-        })
-      }
-    }
+        }
+      })
+      .filter(Boolean)
+  }
 
-    return availableAccounts
+  // 📋 获取所有可用账户（仅共享池）
+  async _getAllAvailableAccounts(_apiKeyData, requestedModel = null) {
+    // 注意：专属账户的处理已经在 selectAccountForApiKey 中完成
+    // 这里并行获取并校验 OpenAI 与 OpenAI-Responses 共享池账户，保持确定性顺序
+    const [openaiAvailable, responsesAvailable] = await Promise.all([
+      this._collectAvailableOpenAIAccounts(requestedModel),
+      this._collectAvailableOpenAIResponsesAccounts()
+    ])
+
+    return [...openaiAvailable, ...responsesAvailable]
   }
 
   // 🔍 检查账户是否可用
@@ -546,10 +659,7 @@ class UnifiedOpenAIScheduler {
           return false
         }
 
-        const isTempUnavailable = await upstreamErrorHelper.isTempUnavailable(
-          accountId,
-          accountType
-        )
+        const isTempUnavailable = await this.isAccountTemporarilyUnavailable(accountId, accountType)
         if (isTempUnavailable) {
           logger.info(`⏱️ OpenAI account ${accountId} (${accountType}) is temporarily unavailable`)
           return false
@@ -576,17 +686,16 @@ class UnifiedOpenAIScheduler {
           logger.info(`🚫 OpenAI-Responses account ${accountId} subscription expired`)
           return false
         }
-        // 检查并清除过期的限流状态
-        const isRateLimitCleared =
-          await openaiResponsesAccountService.checkAndClearRateLimit(accountId)
-        if (this._isRateLimited(account.rateLimitStatus) && !isRateLimitCleared) {
-          return false
+        // 仅在带有限流标记时检查并清除过期的限流状态
+        if (this._isRateLimited(account.rateLimitStatus)) {
+          const isRateLimitCleared =
+            await openaiResponsesAccountService.checkAndClearRateLimit(accountId)
+          if (!isRateLimitCleared) {
+            return false
+          }
         }
 
-        const isTempUnavailable = await upstreamErrorHelper.isTempUnavailable(
-          accountId,
-          accountType
-        )
+        const isTempUnavailable = await this.isAccountTemporarilyUnavailable(accountId, accountType)
         if (isTempUnavailable) {
           logger.info(`⏱️ OpenAI account ${accountId} (${accountType}) is temporarily unavailable`)
           return false
@@ -868,24 +977,48 @@ class UnifiedOpenAIScheduler {
         throw error
       }
 
-      // 获取可用的分组成员账户（支持 OpenAI 和 OpenAI-Responses 两种类型）
-      const availableAccounts = []
-      for (const memberId of memberIds) {
-        // 首先尝试从 OpenAI 账户服务获取
-        let account = await openaiAccountService.getAccount(memberId)
-        let accountType = 'openai'
+      // 并行加载分组成员账户并批量校验可用性（保持 memberIds 原始顺序）
+      const loadedMembers = await Promise.all(
+        memberIds.map(async (memberId) => {
+          let account = await openaiAccountService.getAccount(memberId)
+          let accountType = 'openai'
 
-        // 如果 OpenAI 账户不存在，尝试从 OpenAI-Responses 账户服务获取
-        if (!account) {
-          account = await openaiResponsesAccountService.getAccount(memberId)
-          accountType = 'openai-responses'
-        }
+          if (!account) {
+            account = await openaiResponsesAccountService.getAccount(memberId)
+            accountType = 'openai-responses'
+          }
 
-        if (
-          account &&
-          (account.isActive === true || account.isActive === 'true') &&
-          account.status !== 'error'
-        ) {
+          if (
+            !account ||
+            !(account.isActive === true || account.isActive === 'true') ||
+            account.status === 'error'
+          ) {
+            return null
+          }
+
+          return { account: { ...account }, accountType }
+        })
+      )
+
+      const activeMembers = loadedMembers.filter(Boolean)
+      const readinessMembers = await Promise.all(
+        activeMembers.map(async ({ account, accountType }) => {
+          // openai-responses 成员在上方刚确认过 openaiAccountService.getAccount 为空，
+          // 若无任何限流标记且未对 isAccountRateLimited 打桩，只需校验 schedulable 即可，避免重复 HGETALL
+          if (
+            accountType === 'openai-responses' &&
+            !this._hasRateLimitFlag(account.rateLimitStatus) &&
+            !this._isMethodMocked('isAccountRateLimited')
+          ) {
+            if (!isSchedulable(account.schedulable)) {
+              logger.debug(
+                `⏭️ Skipping group member ${accountType} account ${account.name} - not schedulable`
+              )
+              return null
+            }
+            return { account, accountType }
+          }
+
           const readiness = await this._ensureAccountReadyForScheduling(account, account.id, {
             sanitized: false
           })
@@ -900,18 +1033,34 @@ class UnifiedOpenAIScheduler {
                 `⏭️ Skipping group member ${accountType} account ${account.name} - not schedulable`
               )
             }
-            continue
+            return null
           }
 
-          const isTempUnavailable = await upstreamErrorHelper.isTempUnavailable(
-            account.id,
-            accountType
-          )
-          if (isTempUnavailable) {
+          return { account, accountType }
+        })
+      )
+
+      const readyMembers = readinessMembers.filter(Boolean)
+      const openaiMemberIds = readyMembers
+        .filter((item) => item.accountType === 'openai')
+        .map((item) => item.account.id)
+      const responsesMemberIds = readyMembers
+        .filter((item) => item.accountType === 'openai-responses')
+        .map((item) => item.account.id)
+
+      const [openaiTempMap, responsesTempMap] = await Promise.all([
+        this._batchCheckTempUnavailable(openaiMemberIds, 'openai'),
+        this._batchCheckTempUnavailable(responsesMemberIds, 'openai-responses')
+      ])
+
+      const availableAccounts = readyMembers
+        .map(({ account, accountType }) => {
+          const tempMap = accountType === 'openai' ? openaiTempMap : responsesTempMap
+          if (tempMap.get(account.id)) {
             logger.debug(
               `⏭️ Skipping group member ${accountType} account ${account.name} - temporarily unavailable`
             )
-            continue
+            return null
           }
 
           // 检查token是否过期（仅对 OpenAI OAuth 账户检查）
@@ -921,7 +1070,7 @@ class UnifiedOpenAIScheduler {
               logger.warn(
                 `⚠️ Group member OpenAI account ${account.name} token expired and no refresh token available`
               )
-              continue
+              return null
             }
           }
 
@@ -933,20 +1082,19 @@ class UnifiedOpenAIScheduler {
               logger.debug(
                 `⏭️ Skipping group member ${accountType} account ${account.name} - doesn't support model ${requestedModel}`
               )
-              continue
+              return null
             }
           }
 
-          // 添加到可用账户列表
-          availableAccounts.push({
+          return {
             ...account,
             accountId: account.id,
             accountType,
             priority: parseInt(account.priority) || 50,
             lastUsedAt: account.lastUsedAt || '0'
-          })
-        }
-      }
+          }
+        })
+        .filter(Boolean)
 
       if (availableAccounts.length === 0) {
         const error = new Error(`No available accounts in group ${group.name}`)

@@ -8,12 +8,18 @@ const {
   handleStandardStreamGenerateContent: geminiHandleStreamGenerateContent
 } = require('../handlers/geminiHandlers')
 const openaiRoutes = require('./openaiRoutes')
-const { CODEX_CLI_INSTRUCTIONS } = require('./openaiRoutes')
+const { CODEX_CLI_INSTRUCTIONS } = require('../utils/codexInstructions')
 const apiKeyService = require('../services/apiKeyService')
 const GeminiToOpenAIConverter = require('../services/geminiToOpenAI')
 const CodexToOpenAIConverter = require('../services/codexToOpenAI')
 
 const router = express.Router()
+
+// 未指定 model 时的默认模型（原 claude-3-5-sonnet-20241022 已退役）
+const DEFAULT_UNIFIED_MODEL = 'claude-sonnet-4-5-20250929'
+
+// 合法的 Responses API reasoning.effort 取值
+const REASONING_EFFORTS = new Set(['none', 'minimal', 'low', 'medium', 'high', 'xhigh'])
 
 // 统一的错误响应体。调度器在「无可用账户」时抛的是带 statusCode=402 的错误
 // （grokScheduler.js），把它压成 500 会让客户端按服务端故障处理 —— 要么无限重试，
@@ -41,35 +47,107 @@ function buildRouteError(error) {
 }
 
 // 🔍 根据模型名称检测后端类型
+// - claude: claude-*（含 claude-fable-* / claude-opus-5* / claude-sonnet-5* / claude-haiku-5*）、anthropic/*
+// - gemini: gemini-*（含 gemini-4-*）、models/gemini-*、google/gemini-*
+// - openai: gpt-*（含 gpt-5.x / gpt-6*）、o 系列推理模型（o1/o3/o4-mini...）、codex-*（codex-mini）、chatgpt-*、openai/*
+// - grok: grok-*（含 grok-4*）、xai/*、x-ai/*
 function detectBackendFromModel(modelName) {
-  if (!modelName) {
+  if (!modelName || typeof modelName !== 'string') {
     return 'claude' // 默认 Claude
   }
 
-  const model = modelName.toLowerCase()
+  const model = modelName.trim().toLowerCase()
 
-  // Claude 模型
-  if (model.startsWith('claude-')) {
+  // CCR（Claude Code Router）显式前缀始终走 Claude 后端（无论内层模型名是什么）
+  if (model.startsWith('ccr,')) {
+    return 'claude'
+  }
+
+  // Grok / xAI 模型（厂商前缀与 grokHelper 的 xai/、x-ai/、grok/ 剥离规则保持一致）
+  if (
+    model.startsWith('grok-') ||
+    model.startsWith('xai/') ||
+    model.startsWith('x-ai/') ||
+    model.startsWith('grok/')
+  ) {
+    return 'grok'
+  }
+
+  // 去掉常见的厂商前缀（openai/gpt-5.4、google/gemini-4-pro、models/gemini-2.5-pro）
+  const bareModel = model.replace(/^(?:anthropic|openai|google|models)\//, '')
+
+  // Claude 模型（含 Bedrock {region}.anthropic.claude-* 与 Claude 5 claude-fable-* / claude-*-5*）
+  if (
+    bareModel.startsWith('claude-') ||
+    model.startsWith('anthropic/') ||
+    bareModel.startsWith('anthropic.claude-') ||
+    bareModel.includes('.anthropic.claude-')
+  ) {
     return 'claude'
   }
 
   // Gemini 模型
-  if (model.startsWith('gemini-')) {
+  if (bareModel.startsWith('gemini-')) {
     return 'gemini'
   }
 
   // OpenAI 模型
-  if (model.startsWith('gpt-')) {
+  if (
+    bareModel.startsWith('gpt-') ||
+    bareModel.startsWith('codex-') ||
+    bareModel.startsWith('chatgpt-') ||
+    /^o[1-9](?:$|-)/.test(bareModel) ||
+    model.startsWith('openai/')
+  ) {
     return 'openai'
-  }
-
-  // Grok / xAI 模型
-  if (model.startsWith('grok-') || model.startsWith('xai/')) {
-    return 'grok'
   }
 
   // 默认使用 Claude
   return 'claude'
+}
+
+// Chat Completions → Responses 转换器未覆盖的现代 Responses 字段，在此补齐透传
+// （service_tier / Fast 模式、prompt_cache_key、parallel_tool_calls、reasoning.effort、verbosity）
+function preserveModernResponsesFields(chatBody = {}, responsesBody = {}) {
+  if (!chatBody || typeof chatBody !== 'object' || !responsesBody) {
+    return responsesBody
+  }
+
+  if (typeof chatBody.service_tier === 'string' && chatBody.service_tier) {
+    responsesBody.service_tier = chatBody.service_tier
+  }
+  if (typeof chatBody.prompt_cache_key === 'string' && chatBody.prompt_cache_key) {
+    responsesBody.prompt_cache_key = chatBody.prompt_cache_key
+  }
+  if (typeof chatBody.parallel_tool_calls === 'boolean') {
+    responsesBody.parallel_tool_calls = chatBody.parallel_tool_calls
+  }
+  if (typeof chatBody.truncation === 'string' && chatBody.truncation) {
+    responsesBody.truncation = chatBody.truncation
+  }
+  if (Array.isArray(chatBody.include) && chatBody.include.length > 0) {
+    responsesBody.include = Array.from(
+      new Set([...(responsesBody.include || []), ...chatBody.include])
+    )
+  }
+
+  // reasoning_effort 优先；兼容 { reasoning: { effort } } 写法
+  const effortCandidate = chatBody.reasoning_effort || chatBody.reasoning?.effort
+  if (typeof effortCandidate === 'string' && REASONING_EFFORTS.has(effortCandidate.toLowerCase())) {
+    responsesBody.reasoning = {
+      ...(responsesBody.reasoning || {}),
+      effort: effortCandidate.toLowerCase()
+    }
+  }
+  if (typeof chatBody.reasoning?.summary === 'string' && responsesBody.reasoning) {
+    responsesBody.reasoning.summary = chatBody.reasoning.summary
+  }
+
+  if (typeof chatBody.verbosity === 'string' && chatBody.verbosity) {
+    responsesBody.text = { ...(responsesBody.text || {}), verbosity: chatBody.verbosity }
+  }
+
+  return responsesBody
 }
 
 // 🚀 智能后端路由处理器
@@ -265,8 +343,14 @@ async function routeToBackend(req, res, requestedModel) {
       return originalJson(data)
     }
 
-    // 输入转换：Chat Completions → Responses API 格式
-    req.body = codexConverter.buildRequestFromOpenAI(req.body)
+    // 输入转换：Chat Completions → Responses API 格式（剥离可选的 openai/ 厂商前缀，避免原样发给上游）
+    const chatBody =
+      typeof req.body?.model === 'string' && /^openai\//i.test(req.body.model)
+        ? { ...req.body, model: req.body.model.replace(/^openai\//i, '') }
+        : req.body
+    req.body = codexConverter.buildRequestFromOpenAI(chatBody)
+    // 补齐转换器未透传的现代 Responses 字段（service_tier / reasoning.effort / prompt_cache_key ...）
+    preserveModernResponsesFields(chatBody, req.body)
     // 注入 Codex CLI 系统提示词（与 handleResponses 非 Codex CLI 适配一致）
     req.body.instructions = CODEX_CLI_INSTRUCTIONS
     req._fromUnifiedEndpoint = true
@@ -320,9 +404,9 @@ async function routeToBackend(req, res, requestedModel) {
     // standard 处理器从 req.body 根层解构 contents/generationConfig 等字段
     const geminiRequest = buildGeminiRequestFromOpenAI(req.body)
 
-    // standard 处理器从 req.params.modelName 获取模型名
+    // standard 处理器从 req.params.modelName 获取模型名（剥离可选的 google/ 或 models/ 前缀，避免 URL 拼接重复）
     req.params = req.params || {}
-    req.params.modelName = requestedModel
+    req.params.modelName = String(requestedModel || '').replace(/^(?:google|models)\//i, '')
 
     // 平铺到 req.body 根层（保留 messages/stream 等原始字段给 sessionHelper 计算 hash）
     req.body.contents = geminiRequest.contents
@@ -438,7 +522,7 @@ router.post('/v1/chat/completions', authenticateApiKey, async (req, res) => {
       })
     }
 
-    const requestedModel = req.body.model || 'claude-3-5-sonnet-20241022'
+    const requestedModel = req.body.model || DEFAULT_UNIFIED_MODEL
     req.body.model = requestedModel // 确保模型已设置
 
     // 使用统一的后端路由处理器
@@ -520,7 +604,7 @@ router.post('/v1/completions', authenticateApiKey, async (req, res) => {
 
     // 将传统 completions 格式转换为 chat 格式
     const originalBody = req.body
-    const requestedModel = originalBody.model || 'claude-3-5-sonnet-20241022'
+    const requestedModel = originalBody.model || DEFAULT_UNIFIED_MODEL
 
     req.body = {
       model: requestedModel,
@@ -680,9 +764,10 @@ function buildGeminiRequestFromOpenAI(body) {
     }
   }
 
-  // reasoning_effort → thinkingConfig（Gemini 格式）
-  if (body.reasoning_effort) {
-    const effort = body.reasoning_effort.toLowerCase()
+  // reasoning_effort / reasoning.effort → thinkingConfig（Gemini 格式）
+  const rawReasoningEffort = body.reasoning_effort || body.reasoning?.effort
+  if (typeof rawReasoningEffort === 'string' && rawReasoningEffort) {
+    const effort = rawReasoningEffort.toLowerCase()
     if (effort === 'none') {
       generationConfig.thinkingConfig = { thinkingLevel: 'none', includeThoughts: false }
     } else if (effort === 'auto') {
@@ -829,3 +914,5 @@ function buildContentParts(content) {
 module.exports = router
 module.exports.detectBackendFromModel = detectBackendFromModel
 module.exports.routeToBackend = routeToBackend
+module.exports.preserveModernResponsesFields = preserveModernResponsesFields
+module.exports.DEFAULT_UNIFIED_MODEL = DEFAULT_UNIFIED_MODEL

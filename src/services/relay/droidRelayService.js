@@ -7,6 +7,7 @@ const apiKeyService = require('../apiKeyService')
 const redis = require('../../models/redis')
 const { updateRateLimitCounters } = require('../../utils/rateLimitHelper')
 const logger = require('../../utils/logger')
+const { SSELineSplitter } = require('../../utils/sseParser')
 const runtimeAddon = require('../../utils/runtimeAddon')
 const upstreamErrorHelper = require('../../utils/upstreamErrorHelper')
 const { createRequestDetailMeta } = require('../../utils/requestDetailHelper')
@@ -325,11 +326,12 @@ class DroidRelayService {
           data: processedBody,
           timeout: 600 * 1000, // 10分钟超时
           responseType: 'json',
-          ...(proxyAgent && {
-            httpAgent: proxyAgent,
-            httpsAgent: proxyAgent,
-            proxy: false
-          })
+          // 代理与直连均复用连接池中的 Keep-Alive Agent
+          ...(proxyAgent
+            ? { httpAgent: proxyAgent, httpsAgent: proxyAgent, proxy: false }
+            : typeof ProxyHelper.getAxiosAgentConfig === 'function'
+              ? ProxyHelper.getAxiosAgentConfig(null)
+              : {})
         }
 
         const response = await axios(requestOptions)
@@ -522,7 +524,12 @@ class DroidRelayService {
         path: url.pathname,
         method: 'POST',
         headers: requestHeaders,
-        agent: proxyAgent,
+        // 无代理时使用共享 Keep-Alive Agent，复用 TLS 连接
+        agent:
+          proxyAgent ||
+          (typeof ProxyHelper.getDefaultHttpsAgent === 'function'
+            ? ProxyHelper.getDefaultHttpsAgent()
+            : undefined),
         timeout: 600 * 1000
       }
 
@@ -588,9 +595,21 @@ class DroidRelayService {
         clientResponse.setHeader('Cache-Control', 'no-cache')
         clientResponse.setHeader('Connection', 'keep-alive')
 
-        // Usage 数据收集
-        let buffer = ''
+        // Usage 数据收集（增量行切分：只解析新到达的完整行，原实现每个 chunk 都重新 split/JSON.parse 整个累计 buffer）
         const currentUsageData = {}
+        const usageLineSplitter = new SSELineSplitter()
+        const parseUsageLines = (lines) => {
+          if (lines.length === 0) {
+            return
+          }
+          if (endpointType === 'anthropic') {
+            // Anthropic Messages API 格式
+            this._parseAnthropicUsageLines(lines, currentUsageData)
+          } else if (endpointType === 'openai' || endpointType === 'comm') {
+            // OpenAI Chat Completions 格式（openai 和 comm 共用）
+            this._parseOpenAIUsageLines(lines, currentUsageData)
+          }
+        }
         const model = requestBody.model || 'unknown'
 
         // 处理 SSE 流
@@ -604,23 +623,20 @@ class DroidRelayService {
           hasForwardedData = true
 
           // 解析 usage 数据（根据端点类型）
-          if (endpointType === 'anthropic') {
-            // Anthropic Messages API 格式
-            this._parseAnthropicUsageFromSSE(chunkStr, buffer, currentUsageData)
-          } else if (endpointType === 'openai' || endpointType === 'comm') {
-            // OpenAI Chat Completions 格式（openai 和 comm 共用）
-            this._parseOpenAIUsageFromSSE(chunkStr, buffer, currentUsageData)
-          }
+          parseUsageLines(usageLineSplitter.push(chunk))
 
           if (!responseCompleted && this._detectStreamCompletion(completionWindow, endpointType)) {
             responseCompleted = true
           }
-
-          buffer += chunkStr
         })
 
         res.on('end', async () => {
           responseCompleted = true
+          // 解析最后一个未以换行结尾的行
+          const restLine = usageLineSplitter.flush()
+          if (restLine) {
+            parseUsageLines([restLine])
+          }
           clientResponse.end()
 
           // 记录 usage 数据
@@ -704,12 +720,18 @@ class DroidRelayService {
    * 从 SSE 流中解析 Anthropic usage 数据
    */
   _parseAnthropicUsageFromSSE(chunkStr, buffer, currentUsageData) {
-    try {
-      // 分割成行
-      const lines = (buffer + chunkStr).split('\n')
+    // 分割成行
+    this._parseAnthropicUsageLines((buffer + chunkStr).split('\n'), currentUsageData)
+  }
 
+  /**
+   * 从已切分的 SSE 行中解析 Anthropic usage 数据
+   * 只有包含 "usage" 字段的行才需要 JSON.parse（跳过绝大多数 content_block_delta 行）
+   */
+  _parseAnthropicUsageLines(lines, currentUsageData) {
+    try {
       for (const line of lines) {
-        if (line.startsWith('data: ') && line.length > 6) {
+        if (line.startsWith('data: ') && line.length > 6 && line.includes('"usage"')) {
           try {
             const jsonStr = line.slice(6)
             const data = JSON.parse(jsonStr)
@@ -754,12 +776,18 @@ class DroidRelayService {
    * 从 SSE 流中解析 OpenAI usage 数据
    */
   _parseOpenAIUsageFromSSE(chunkStr, buffer, currentUsageData) {
-    try {
-      // OpenAI Chat Completions 流式格式
-      const lines = (buffer + chunkStr).split('\n')
+    // OpenAI Chat Completions 流式格式
+    this._parseOpenAIUsageLines((buffer + chunkStr).split('\n'), currentUsageData)
+  }
 
+  /**
+   * 从已切分的 SSE 行中解析 OpenAI usage 数据
+   * 只有包含 "usage" 字段的行才需要 JSON.parse
+   */
+  _parseOpenAIUsageLines(lines, currentUsageData) {
+    try {
       for (const line of lines) {
-        if (line.startsWith('data: ') && line.length > 6) {
+        if (line.startsWith('data: ') && line.length > 6 && line.includes('"usage"')) {
           try {
             const jsonStr = line.slice(6)
             if (jsonStr === '[DONE]') {

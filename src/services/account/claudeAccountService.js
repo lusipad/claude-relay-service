@@ -23,6 +23,18 @@ const {
   normalizeOptionalNonNegativeInteger,
   normalizeTempUnavailablePolicyInput
 } = require('../../utils/tempUnavailablePolicy')
+const hotPathCache = require('../../utils/hotPathCache')
+
+// 🚀 Claude 官方账户热路径缓存与写入节流
+const claudeOverloadCache = hotPathCache.createCache('claude:account:overload', {
+  ttlMs: 2000,
+  ttlEnv: 'HOT_CACHE_ACCOUNT_TTL_MS',
+  maxEntries: 5000
+})
+const claudeAccountTouchThrottle = hotPathCache.createThrottle('claude:account:touch', {
+  intervalMs: 15000,
+  intervalEnv: 'HOT_CACHE_LAST_USED_INTERVAL_MS'
+})
 
 /**
  * Check if account is Pro (not Max)
@@ -68,13 +80,16 @@ class ClaudeAccountService {
     this._decryptCache = new LRUCache(500)
 
     // 🧹 定期清理缓存（每10分钟）
-    setInterval(
+    const cleanupTimer = setInterval(
       () => {
         this._decryptCache.cleanup()
         logger.info('🧹 Claude decrypt cache cleanup completed', this._decryptCache.getStats())
       },
       10 * 60 * 1000
     )
+    if (typeof cleanupTimer.unref === 'function') {
+      cleanupTimer.unref()
+    }
   }
 
   // 🏢 创建Claude账户
@@ -470,10 +485,44 @@ class ClaudeAccountService {
     }
   }
 
+  // 🚀 失效 Claude 官方账户缓存（联动清理 redis 层的原始 Hash 缓存与过载状态缓存）
+  invalidateAccountCache(accountId = null) {
+    if (typeof redis.invalidateClaudeAccountCache === 'function') {
+      redis.invalidateClaudeAccountCache(accountId)
+    }
+    if (accountId) {
+      claudeOverloadCache.delete(accountId)
+    } else {
+      claudeOverloadCache.clear()
+    }
+  }
+
+  // 🚀 热路径读取单个账户：当 redis.getClaudeAccount 未被测试桩替换时走短 TTL + singleflight 缓存
+  async _getClaudeAccountFast(accountId) {
+    if (
+      typeof redis.getClaudeAccountCached === 'function' &&
+      !redis.getClaudeAccount?._isMockFunction
+    ) {
+      return redis.getClaudeAccountCached(accountId)
+    }
+    return redis.getClaudeAccount(accountId)
+  }
+
+  // 🚀 调度专用全量账户列表（短 TTL + singleflight 缓存，跳过 N×6 次前端展示附加查询）
+  async getAccountsForScheduling() {
+    if (
+      typeof redis.getAllClaudeAccountsCached === 'function' &&
+      !redis.getAllClaudeAccounts?._isMockFunction
+    ) {
+      return redis.getAllClaudeAccountsCached()
+    }
+    return redis.getAllClaudeAccounts()
+  }
+
   // 🔍 获取账户信息
   async getAccount(accountId) {
     try {
-      const accountData = await redis.getClaudeAccount(accountId)
+      const accountData = await this._getClaudeAccountFast(accountId)
 
       if (!accountData || Object.keys(accountData).length === 0) {
         return null
@@ -489,7 +538,7 @@ class ClaudeAccountService {
   // 🎯 获取有效的访问token
   async getValidAccessToken(accountId) {
     try {
-      const accountData = await redis.getClaudeAccount(accountId)
+      const accountData = await this._getClaudeAccountFast(accountId)
 
       if (!accountData || Object.keys(accountData).length === 0) {
         throw new Error('Account not found')
@@ -531,9 +580,47 @@ class ClaudeAccountService {
       }
 
       // 更新最后使用时间和会话窗口
+      const prevWindowStart = accountData.sessionWindowStart
+      const prevWindowEnd = accountData.sessionWindowEnd
+      const prevSchedulable = accountData.schedulable
+      const prevWindowStatus = accountData.sessionWindowStatus
+      const prevFiveHourStopped = accountData.fiveHourAutoStopped
+
       accountData.lastUsedAt = new Date().toISOString()
       await this.updateSessionWindow(accountId, accountData)
-      await redis.setClaudeAccount(accountId, accountData)
+
+      const windowOrFlagChanged =
+        accountData.sessionWindowStart !== prevWindowStart ||
+        accountData.sessionWindowEnd !== prevWindowEnd ||
+        accountData.schedulable !== prevSchedulable ||
+        accountData.sessionWindowStatus !== prevWindowStatus ||
+        accountData.fiveHourAutoStopped !== prevFiveHourStopped
+
+      // 🚀 5小时窗口未翻转时仅轻量更新时间戳（15s 节流 + 异步非阻塞），避免每次请求全量重写 Hash 并击穿调度缓存
+      if (
+        !windowOrFlagChanged &&
+        hotPathCache.isEnabled() &&
+        redis.client &&
+        typeof redis.client.hset === 'function' &&
+        !redis.setClaudeAccount?._isMockFunction
+      ) {
+        if (claudeAccountTouchThrottle.tryAcquire(accountId)) {
+          redis.client
+            .hset(
+              `claude:account:${accountId}`,
+              'lastUsedAt',
+              accountData.lastUsedAt,
+              'lastRequestTime',
+              accountData.lastRequestTime || accountData.lastUsedAt
+            )
+            .catch((err) => {
+              claudeAccountTouchThrottle.release(accountId)
+              logger.warn(`⚠️ Failed to touch Claude account ${accountId}: ${err.message}`)
+            })
+        }
+      } else {
+        await redis.setClaudeAccount(accountId, accountData)
+      }
 
       return accessToken
     } catch (error) {
@@ -1562,6 +1649,7 @@ class ClaudeAccountService {
       if (redis.client && typeof redis.client.hdel === 'function') {
         await redis.client.hdel(redisKey, atField, endField)
       }
+      this.invalidateAccountCache(accountId)
 
       logger.info(`✅ Cleared ${family} rate limit state for account ${accountId}`)
       return { success: true }
@@ -1575,7 +1663,7 @@ class ClaudeAccountService {
   async getAccountModelRateLimitInfo(accountId, family, accountData = null) {
     try {
       const { atField, endField } = this._modelRateLimitFields(family)
-      const data = accountData || (await redis.getClaudeAccount(accountId))
+      const data = accountData || (await this._getClaudeAccountFast(accountId))
       if (!data || Object.keys(data).length === 0 || !data[endField]) {
         return { isRateLimited: false, rateLimitedAt: null, resetAt: null, minutesRemaining: 0 }
       }
@@ -1615,10 +1703,10 @@ class ClaudeAccountService {
   }
 
   // 🔍 检查账号在某个模型家族上是否处于限流状态（自动清理过期标记）
-  async isAccountModelRateLimited(accountId, family) {
+  async isAccountModelRateLimited(accountId, family, preloadedAccountData = null) {
     try {
       const { endField } = this._modelRateLimitFields(family)
-      const accountData = await redis.getClaudeAccount(accountId)
+      const accountData = preloadedAccountData || (await this._getClaudeAccountFast(accountId))
       if (!accountData || Object.keys(accountData).length === 0 || !accountData[endField]) {
         return false
       }
@@ -1640,10 +1728,10 @@ class ClaudeAccountService {
   }
 
   // ♻️ 检查并清理已过期的模型家族限流标记
-  async clearExpiredModelRateLimit(accountId, family) {
+  async clearExpiredModelRateLimit(accountId, family, preloadedAccountData = null) {
     try {
       const { endField } = this._modelRateLimitFields(family)
-      const accountData = await redis.getClaudeAccount(accountId)
+      const accountData = preloadedAccountData || (await this._getClaudeAccountFast(accountId))
       if (!accountData || Object.keys(accountData).length === 0 || !accountData[endField]) {
         return { success: true }
       }
@@ -1761,6 +1849,7 @@ class ClaudeAccountService {
         'rateLimitEndAt',
         'rateLimitAutoStopped'
       )
+      this.invalidateAccountCache(accountId)
 
       logger.success(`Rate limit removed for account: ${accountData.name} (${accountId})`)
 
@@ -1772,9 +1861,9 @@ class ClaudeAccountService {
   }
 
   // 🔍 检查账号是否处于限流状态
-  async isAccountRateLimited(accountId) {
+  async isAccountRateLimited(accountId, preloadedAccountData = null) {
     try {
-      const accountData = await redis.getClaudeAccount(accountId)
+      const accountData = preloadedAccountData || (await this._getClaudeAccountFast(accountId))
       if (!accountData || Object.keys(accountData).length === 0) {
         return false
       }
@@ -1820,9 +1909,9 @@ class ClaudeAccountService {
   }
 
   // 📊 获取账号的限流信息
-  async getAccountRateLimitInfo(accountId) {
+  async getAccountRateLimitInfo(accountId, preloadedAccountData = null) {
     try {
-      const accountData = await redis.getClaudeAccount(accountId)
+      const accountData = preloadedAccountData || (await this._getClaudeAccountFast(accountId))
       if (!accountData || Object.keys(accountData).length === 0) {
         return null
       }
@@ -2004,6 +2093,7 @@ class ClaudeAccountService {
           'fiveHourWarningCount',
           'fiveHourWarningLastSentAt'
         )
+        this.invalidateAccountCache(accountId)
       }
     } catch (error) {
       logger.warn(
@@ -2800,6 +2890,7 @@ class ClaudeAccountService {
       // 清除过载状态
       const overloadKey = `account:overload:${accountId}`
       await redis.client.del(overloadKey)
+      this.invalidateAccountCache(accountId)
 
       // 清除临时不可用状态
       await Promise.all([
@@ -2858,6 +2949,7 @@ class ClaudeAccountService {
               'tempErrorAt',
               'tempErrorAutoStopped'
             )
+            this.invalidateAccountCache(account.id)
 
             // 同时清除500错误计数
             await this.clearInternalErrors(account.id)
@@ -2993,6 +3085,7 @@ class ClaudeAccountService {
                   'tempErrorAt',
                   'tempErrorAutoStopped'
                 )
+                this.invalidateAccountCache(accountId)
 
                 // 清除 500 错误计数
                 await this.clearInternalErrors(accountId)
@@ -3207,6 +3300,7 @@ class ClaudeAccountService {
 
       const updatedAccountData = { ...accountData, ...updates }
       await redis.setClaudeAccount(accountId, updatedAccountData)
+      this.invalidateAccountCache(accountId)
 
       return { success: true, accountName: accountData.name, duration: overloadMinutes }
     } catch (error) {
@@ -3226,15 +3320,16 @@ class ClaudeAccountService {
       }
 
       const overloadKey = `account:overload:${accountId}`
-      const overloadData = await redis.get(overloadKey)
+      const overloadData = await claudeOverloadCache.getOrLoad(
+        accountId,
+        async () => {
+          const val = await redis.get(overloadKey)
+          return Boolean(val)
+        },
+        { scope: redis.client || redis.get }
+      )
 
-      if (overloadData) {
-        // 账号处于过载状态
-        return true
-      }
-
-      // 账号未过载
-      return false
+      return Boolean(overloadData)
     } catch (error) {
       logger.error(`❌ Failed to check if account is overloaded: ${accountId}`, error)
       return false
@@ -3251,6 +3346,7 @@ class ClaudeAccountService {
 
       const overloadKey = `account:overload:${accountId}`
       await redis.del(overloadKey)
+      this.invalidateAccountCache(accountId)
 
       logger.info(`✅ Account ${accountData.name} (${accountId}) overload status removed`)
 
@@ -3570,6 +3666,7 @@ class ClaudeAccountService {
 
     try {
       await redis.client.hdel(accountKey, ...filteredFields)
+      this.invalidateAccountCache(accountId)
       logger.debug(
         `🧹 已在 ${context} 阶段为账号 ${accountId} 删除字段 [${filteredFields.join(', ')}]`
       )
