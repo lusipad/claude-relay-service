@@ -466,12 +466,35 @@ function normalizeGrokModelName(model) {
   return stripGrokProviderPrefix(model).toLowerCase()
 }
 
+// Dated snapshots / aliases of a model share its capabilities:
+//   grok-4.7-0309, grok-4.7-20261105, grok-4.7-2026-11-05, grok-4.7-latest -> grok-4.7
+// Only applied as a fallback after the exact lookup, so explicitly listed
+// variants (e.g. grok-4.20-0309-reasoning) and bare grok-4 keep their own rules.
+const GROK_SNAPSHOT_SUFFIX_RE = /-(?:latest|\d{4}|\d{8}|\d{4}-\d{2}-\d{2})$/
+
+function grokModelLookupCandidates(model) {
+  const normalized = normalizeGrokModelName(model)
+  if (!normalized) {
+    return []
+  }
+  const candidates = [normalized]
+  const stripped = normalized.replace(GROK_SNAPSHOT_SUFFIX_RE, '')
+  if (stripped && stripped !== normalized) {
+    candidates.push(stripped)
+  }
+  return candidates
+}
+
 function supportsReasoningEffort(model) {
-  return REASONING_EFFORT_MODELS.has(normalizeGrokModelName(model))
+  return grokModelLookupCandidates(model).some((candidate) =>
+    REASONING_EFFORT_MODELS.has(candidate)
+  )
 }
 
 function supportsXHighReasoningEffort(model) {
-  return XHIGH_REASONING_EFFORT_MODELS.has(normalizeGrokModelName(model))
+  return grokModelLookupCandidates(model).some((candidate) =>
+    XHIGH_REASONING_EFFORT_MODELS.has(candidate)
+  )
 }
 
 // Maps client reasoning_effort spellings onto the values xAI accepts.

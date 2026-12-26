@@ -4,6 +4,187 @@ const https = require('https')
 const crypto = require('crypto')
 const pricingSource = require('../../config/pricingSource')
 const logger = require('../utils/logger')
+const {
+  getEffectiveModel,
+  isClaudeFamilyModel,
+  parseClaudeModelVersion
+} = require('../utils/modelHelper')
+
+const MAX_RESOLVED_PRICING_CACHE_SIZE = 4096
+const THINKING_LEVEL_SUFFIX_RE = /-(minimal|low|medium|high|xhigh)$/i
+const DATED_SNAPSHOT_SUFFIX_RE = /-(?:latest|\d{8}|\d{4}-\d{2}-\d{2}|v\d+:\d+)$/i
+const hasOwn = (obj, key) => Boolean(obj) && Object.prototype.hasOwnProperty.call(obj, key)
+
+// 当 LiteLLM model_pricing.json 尚未收录新一代模型时的内置家族级兜底单价（USD / token）
+const SYNTHETIC_FAMILY_PRICING = {
+  claudeOpus5: {
+    input_cost_per_token: 0.000005,
+    output_cost_per_token: 0.000025,
+    cache_creation_input_token_cost: 0.00000625,
+    cache_creation_input_token_cost_above_1hr: 0.00001,
+    cache_read_input_token_cost: 0.0000005,
+    litellm_provider: 'anthropic',
+    mode: 'chat',
+    provider_specific_entry: { fast: 6 }
+  },
+  claudeFable5: {
+    input_cost_per_token: 0.000005,
+    output_cost_per_token: 0.000025,
+    cache_creation_input_token_cost: 0.00000625,
+    cache_creation_input_token_cost_above_1hr: 0.00001,
+    cache_read_input_token_cost: 0.0000005,
+    litellm_provider: 'anthropic',
+    mode: 'chat',
+    provider_specific_entry: { fast: 6 }
+  },
+  claudeSonnet5: {
+    input_cost_per_token: 0.000003,
+    output_cost_per_token: 0.000015,
+    cache_creation_input_token_cost: 0.00000375,
+    cache_creation_input_token_cost_above_1hr: 0.000006,
+    cache_read_input_token_cost: 0.0000003,
+    litellm_provider: 'anthropic',
+    mode: 'chat'
+  },
+  claudeHaiku5: {
+    input_cost_per_token: 0.000001,
+    output_cost_per_token: 0.000005,
+    cache_creation_input_token_cost: 0.00000125,
+    cache_creation_input_token_cost_above_1hr: 0.000002,
+    cache_read_input_token_cost: 0.0000001,
+    litellm_provider: 'anthropic',
+    mode: 'chat'
+  },
+  claudeOpusLegacy: {
+    input_cost_per_token: 0.000015,
+    output_cost_per_token: 0.000075,
+    cache_creation_input_token_cost: 0.00001875,
+    cache_creation_input_token_cost_above_1hr: 0.00003,
+    cache_read_input_token_cost: 0.0000015,
+    litellm_provider: 'anthropic',
+    mode: 'chat'
+  },
+  claudeHaiku35: {
+    input_cost_per_token: 0.0000008,
+    output_cost_per_token: 0.000004,
+    cache_creation_input_token_cost: 0.000001,
+    cache_creation_input_token_cost_above_1hr: 0.0000016,
+    cache_read_input_token_cost: 0.00000008,
+    litellm_provider: 'anthropic',
+    mode: 'chat'
+  },
+  claudeHaiku3: {
+    input_cost_per_token: 0.00000025,
+    output_cost_per_token: 0.00000125,
+    cache_creation_input_token_cost: 0.0000003,
+    cache_creation_input_token_cost_above_1hr: 0.0000005,
+    cache_read_input_token_cost: 0.00000003,
+    litellm_provider: 'anthropic',
+    mode: 'chat'
+  },
+  gpt5Modern: {
+    input_cost_per_token: 0.00000175,
+    output_cost_per_token: 0.000014,
+    cache_read_input_token_cost: 0.000000175,
+    input_cost_per_token_priority: 0.0000035,
+    output_cost_per_token_priority: 0.000028,
+    cache_read_input_token_cost_priority: 0.00000035,
+    supports_service_tier: true,
+    litellm_provider: 'openai',
+    mode: 'chat'
+  },
+  gpt5Base: {
+    input_cost_per_token: 0.00000125,
+    output_cost_per_token: 0.00001,
+    cache_read_input_token_cost: 0.000000125,
+    input_cost_per_token_priority: 0.0000025,
+    output_cost_per_token_priority: 0.00002,
+    cache_read_input_token_cost_priority: 0.00000025,
+    supports_service_tier: true,
+    litellm_provider: 'openai',
+    mode: 'chat'
+  },
+  gpt5Pro: {
+    input_cost_per_token: 0.000021,
+    output_cost_per_token: 0.000168,
+    cache_read_input_token_cost: 0.0000021,
+    litellm_provider: 'openai',
+    mode: 'chat'
+  },
+  gpt5Mini: {
+    input_cost_per_token: 0.00000025,
+    output_cost_per_token: 0.000002,
+    cache_read_input_token_cost: 0.000000025,
+    litellm_provider: 'openai',
+    mode: 'chat'
+  },
+  gpt5Nano: {
+    input_cost_per_token: 0.00000005,
+    output_cost_per_token: 0.0000004,
+    cache_read_input_token_cost: 0.000000005,
+    litellm_provider: 'openai',
+    mode: 'chat'
+  },
+  gemini3Pro: {
+    input_cost_per_token: 0.000002,
+    output_cost_per_token: 0.000012,
+    cache_read_input_token_cost: 0.0000002,
+    input_cost_per_token_above_200k_tokens: 0.000004,
+    output_cost_per_token_above_200k_tokens: 0.000018,
+    cache_read_input_token_cost_above_200k_tokens: 0.0000004,
+    litellm_provider: 'vertex_ai-language-models',
+    mode: 'chat'
+  },
+  gemini3Flash: {
+    input_cost_per_token: 0.0000005,
+    output_cost_per_token: 0.000003,
+    cache_read_input_token_cost: 0.00000005,
+    litellm_provider: 'vertex_ai-language-models',
+    mode: 'chat'
+  },
+  gemini25Pro: {
+    input_cost_per_token: 0.00000125,
+    output_cost_per_token: 0.00001,
+    cache_read_input_token_cost: 0.000000125,
+    litellm_provider: 'vertex_ai-language-models',
+    mode: 'chat'
+  },
+  gemini25Flash: {
+    input_cost_per_token: 0.0000003,
+    output_cost_per_token: 0.0000025,
+    cache_read_input_token_cost: 0.00000003,
+    litellm_provider: 'vertex_ai-language-models',
+    mode: 'chat'
+  },
+  geminiFlashLite: {
+    input_cost_per_token: 0.0000001,
+    output_cost_per_token: 0.0000004,
+    cache_read_input_token_cost: 0.00000001,
+    litellm_provider: 'vertex_ai-language-models',
+    mode: 'chat'
+  },
+  grok4: {
+    input_cost_per_token: 0.000003,
+    output_cost_per_token: 0.000015,
+    cache_read_input_token_cost: 0.00000075,
+    litellm_provider: 'xai',
+    mode: 'chat'
+  },
+  grokFast: {
+    input_cost_per_token: 0.0000002,
+    output_cost_per_token: 0.0000015,
+    cache_read_input_token_cost: 0.00000005,
+    litellm_provider: 'xai',
+    mode: 'chat'
+  },
+  grok3Mini: {
+    input_cost_per_token: 0.0000003,
+    output_cost_per_token: 0.0000005,
+    cache_read_input_token_cost: 0.000000075,
+    litellm_provider: 'xai',
+    mode: 'chat'
+  }
+}
 
 class PricingService {
   constructor() {
@@ -18,7 +199,9 @@ class PricingService {
       'model_prices_and_context_window.json'
     )
     this.localHashFile = path.join(this.dataDir, 'model_pricing.sha256')
-    this.pricingData = null
+    this._pricingData = null
+    this._resolvedPricingCache = new Map()
+    this._normalizedPricingEntries = null
     this.lastUpdated = null
     this.updateInterval = 24 * 60 * 60 * 1000 // 24小时
     this.hashCheckInterval = 10 * 60 * 1000 // 10分钟哈希校验
@@ -41,6 +224,23 @@ class PricingService {
       fastModeBeta: 'fast-mode-2026-02-01',
       fastModeSpeed: 'fast'
     }
+  }
+
+  get pricingData() {
+    return this._pricingData
+  }
+
+  set pricingData(value) {
+    this._pricingData = value
+    this.clearPricingLookupCache()
+  }
+
+  // 清空模型价格解析缓存（每次 pricingData 重新加载或被赋值时自动触发）
+  clearPricingLookupCache() {
+    if (this._resolvedPricingCache) {
+      this._resolvedPricingCache.clear()
+    }
+    this._normalizedPricingEntries = null
   }
 
   // 初始化价格服务
@@ -351,75 +551,332 @@ class PricingService {
     }
   }
 
-  // 获取模型价格信息
-  getModelPricing(modelName) {
-    if (!this.pricingData || !modelName) {
+  // 惰性构建预归一化索引，仅在需要模糊扫描时为当前 pricingData 计算一次
+  _getNormalizedPricingEntries() {
+    if (this._normalizedPricingEntries) {
+      return this._normalizedPricingEntries
+    }
+    const entries = []
+    for (const [key, value] of Object.entries(this._pricingData || {})) {
+      entries.push({
+        key,
+        lowerKey: key.toLowerCase(),
+        keyWithoutAnthropic: key.replace('anthropic.', ''),
+        normalizedKey: key.toLowerCase().replace(/[_-]/g, ''),
+        value
+      })
+    }
+    this._normalizedPricingEntries = entries
+    return entries
+  }
+
+  _cacheResolvedPricing(cacheKey, value) {
+    if (this._resolvedPricingCache.size >= MAX_RESOLVED_PRICING_CACHE_SIZE) {
+      const oldestKey = this._resolvedPricingCache.keys().next().value
+      if (oldestKey !== undefined) {
+        this._resolvedPricingCache.delete(oldestKey)
+      }
+    }
+    this._resolvedPricingCache.set(cacheKey, value)
+    return value
+  }
+
+  // 生成用于 O(1) 哈希查找的规范化候选模型名（去 [1m]、vendor 前缀、区域前缀、日期快照等）
+  _buildExactLookupCandidates(modelName) {
+    const candidates = []
+    const push = (candidate) => {
+      if (candidate && !candidates.includes(candidate)) {
+        candidates.push(candidate)
+      }
+    }
+
+    let current = this.stripLongContextSuffix(getEffectiveModel(modelName)).trim()
+    push(current)
+    push(current.toLowerCase())
+
+    // 去掉 Vertex @YYYYMMDD 后缀
+    if (current.includes('@')) {
+      current = current.split('@')[0]
+      push(current)
+    }
+
+    // 去掉 models/ 或 xai/ 等上游前缀
+    current = current.replace(/^(?:models|xai|x-ai|grok|openai|anthropic|google)\//i, '')
+    push(current)
+    push(`xai/${current}`)
+
+    // Bedrock 区域前缀与 anthropic. 前缀
+    if (current.includes('.anthropic.') || current.includes('.claude') || current.includes(':')) {
+      const withoutRegion = current.replace(/^(?:us|eu|apac|global)\./i, '')
+      push(withoutRegion)
+      const withoutAnthropic = withoutRegion.replace(/^anthropic\./i, '')
+      push(withoutAnthropic)
+      const withoutBedrockVersion = withoutAnthropic.replace(/-v\d+:\d+$/i, '')
+      push(withoutBedrockVersion)
+      current = withoutBedrockVersion
+    }
+
+    // Antigravity gemini-claude-* 前缀及思考等级后缀
+    if (current.toLowerCase().startsWith('gemini-claude-')) {
+      current = current.slice('gemini-'.length)
+      push(current)
+      if (current.toLowerCase().endsWith('-thinking')) {
+        push(current.slice(0, -'-thinking'.length))
+      }
+    }
+
+    if (THINKING_LEVEL_SUFFIX_RE.test(current)) {
+      const withoutLevel = current.replace(THINKING_LEVEL_SUFFIX_RE, '')
+      push(withoutLevel)
+      current = withoutLevel
+    }
+
+    if (current.toLowerCase().endsWith('-thinking')) {
+      const withoutThinking = current.slice(0, -'-thinking'.length)
+      push(withoutThinking)
+    }
+
+    // 去掉末尾日期快照或 -latest 后缀（如 claude-opus-4-6-20260501 -> claude-opus-4-6）
+    const withoutSnapshot = current.replace(DATED_SNAPSHOT_SUFFIX_RE, '')
+    if (withoutSnapshot && withoutSnapshot !== current) {
+      push(withoutSnapshot)
+    }
+
+    return { candidates, canonical: (withoutSnapshot || current).toLowerCase() }
+  }
+
+  _pickReferenceOrSynthetic(referenceKeys, syntheticTemplate) {
+    for (const refKey of referenceKeys) {
+      if (hasOwn(this._pricingData, refKey)) {
+        return this._pricingData[refKey]
+      }
+    }
+    return { ...syntheticTemplate }
+  }
+
+  // 新一代模型（Claude 5.x / Fable、GPT-5.4~5.6、Gemini 3.5/3.8/4.x、Grok 4.x）在
+  // LiteLLM 收录前的家族级兜底解析，避免旗舰模型返回 null / $0 或误命中短前缀键。
+  _resolveModernFamilyPricing(canonical) {
+    if (!canonical) {
       return null
     }
 
-    // 尝试直接匹配
-    if (this.pricingData[modelName]) {
-      logger.debug(`💰 Found exact pricing match for ${modelName}`)
-      return this.pricingData[modelName]
-    }
+    // 1. Claude 家族（opus / sonnet / haiku / fable）
+    if (isClaudeFamilyModel(canonical)) {
+      const parsed = parseClaudeModelVersion(canonical)
+      const family = parsed?.family
+      const major = parsed?.major ?? null
+      const minor = parsed?.minor ?? 0
 
-    // 特殊处理：gpt-5.5 回退到 gpt-5
-    if (modelName === 'gpt-5.5' && !this.pricingData['gpt-5.5']) {
-      const fallbackPricing = this.pricingData['gpt-5']
-      if (fallbackPricing) {
-        logger.info(`💰 Using gpt-5 pricing as fallback for ${modelName}`)
-        return fallbackPricing
-      }
-    }
-
-    // 特殊处理：gpt-5.6 系列（sol/terra/luna）在 LiteLLM 收录前回退到 gpt-5
-    if (modelName.startsWith('gpt-5.6') && !this.pricingData[modelName]) {
-      const fallbackPricing = this.pricingData['gpt-5']
-      if (fallbackPricing) {
-        logger.info(`💰 Using gpt-5 pricing as fallback for ${modelName}`)
-        return fallbackPricing
-      }
-    }
-
-    // 对于Bedrock区域前缀模型（如 us.anthropic.claude-sonnet-4-20250514-v1:0），
-    // 尝试去掉区域前缀进行匹配
-    if (modelName.includes('.anthropic.') || modelName.includes('.claude')) {
-      // 提取不带区域前缀的模型名
-      const withoutRegion = modelName.replace(/^(us|eu|apac)\./, '')
-      if (this.pricingData[withoutRegion]) {
-        logger.debug(
-          `💰 Found pricing for ${modelName} by removing region prefix: ${withoutRegion}`
+      if (family === 'fable') {
+        return this._pickReferenceOrSynthetic(
+          ['claude-fable-5-2', 'claude-opus-4-6', 'claude-opus-4-5'],
+          SYNTHETIC_FAMILY_PRICING.claudeFable5
         )
-        return this.pricingData[withoutRegion]
+      }
+      if (family === 'opus') {
+        const isModernOpus = major === null || major > 4 || (major === 4 && minor >= 5)
+        return isModernOpus
+          ? this._pickReferenceOrSynthetic(
+              ['claude-opus-4-6', 'claude-opus-4-5', 'claude-opus-4-5-20251101'],
+              SYNTHETIC_FAMILY_PRICING.claudeOpus5
+            )
+          : this._pickReferenceOrSynthetic(
+              ['claude-opus-4-1', 'claude-opus-4-1-20250805', 'claude-3-opus-20240229'],
+              SYNTHETIC_FAMILY_PRICING.claudeOpusLegacy
+            )
+      }
+      if (family === 'sonnet') {
+        return this._pickReferenceOrSynthetic(
+          ['claude-sonnet-4-6', 'claude-sonnet-4-5', 'claude-sonnet-4-5-20250929'],
+          SYNTHETIC_FAMILY_PRICING.claudeSonnet5
+        )
+      }
+      if (family === 'haiku') {
+        if (major !== null && major < 4) {
+          return minor >= 5
+            ? this._pickReferenceOrSynthetic(
+                ['claude-3-5-haiku-20241022'],
+                SYNTHETIC_FAMILY_PRICING.claudeHaiku35
+              )
+            : this._pickReferenceOrSynthetic(
+                ['claude-3-haiku-20240307'],
+                SYNTHETIC_FAMILY_PRICING.claudeHaiku3
+              )
+        }
+        return this._pickReferenceOrSynthetic(
+          ['claude-haiku-4-5', 'claude-haiku-4-5-20251001'],
+          SYNTHETIC_FAMILY_PRICING.claudeHaiku5
+        )
       }
     }
 
-    // 尝试模糊匹配（处理版本号等变化）
-    const normalizedModel = modelName.toLowerCase().replace(/[_-]/g, '')
+    // 2. OpenAI GPT-5.x & Codex Mini 系列
+    if (/^gpt-5(?:[.-]|$)/.test(canonical) || /^codex-mini(?:[.-]|$)/.test(canonical)) {
+      if (/(?:^|-)nano(?:-|$)/.test(canonical)) {
+        return this._pickReferenceOrSynthetic(
+          ['gpt-5-nano', 'gpt-5-nano-2025-08-07'],
+          SYNTHETIC_FAMILY_PRICING.gpt5Nano
+        )
+      }
+      if (/(?:^|-)mini(?:-|$)/.test(canonical)) {
+        return this._pickReferenceOrSynthetic(
+          ['gpt-5-mini', 'gpt-5.1-codex-mini', 'gpt-5-mini-2025-08-07'],
+          SYNTHETIC_FAMILY_PRICING.gpt5Mini
+        )
+      }
+      if (/(?:^|-)pro(?:-|$)/.test(canonical)) {
+        return this._pickReferenceOrSynthetic(
+          ['gpt-5.2-pro', 'gpt-5-pro'],
+          SYNTHETIC_FAMILY_PRICING.gpt5Pro
+        )
+      }
+      if (/^gpt-5\.(?:[2-9]|\d{2,})(?:-|$)/.test(canonical)) {
+        return this._pickReferenceOrSynthetic(
+          ['gpt-5.2', 'gpt-5.3-codex', 'gpt-5'],
+          SYNTHETIC_FAMILY_PRICING.gpt5Modern
+        )
+      }
+      return this._pickReferenceOrSynthetic(
+        ['gpt-5', 'gpt-5.1', 'gpt-5-2025-08-07'],
+        SYNTHETIC_FAMILY_PRICING.gpt5Base
+      )
+    }
 
-    for (const [key, value] of Object.entries(this.pricingData)) {
-      const normalizedKey = key.toLowerCase().replace(/[_-]/g, '')
-      if (normalizedKey.includes(normalizedModel) || normalizedModel.includes(normalizedKey)) {
-        logger.debug(`💰 Found pricing for ${modelName} using fuzzy match: ${key}`)
-        return value
+    // 3. Google Gemini 2.5+ / 3.x / 4.x 系列
+    const geminiMatch = /^gemini-(\d+)(?:\.(\d+))?-([a-z0-9-]+)$/.exec(canonical)
+    if (geminiMatch) {
+      const major = parseInt(geminiMatch[1], 10)
+      const minor = geminiMatch[2] ? parseInt(geminiMatch[2], 10) : 0
+      const variant = geminiMatch[3]
+
+      if (major >= 3 || (major === 2 && minor >= 5)) {
+        if (
+          /(?:^|-)flash-lite(?:-|$)/.test(variant) ||
+          (major >= 4 && /(?:^|-)(?:hydrogen|lite)(?:-|$)/.test(variant))
+        ) {
+          return this._pickReferenceOrSynthetic(
+            ['gemini-2.5-flash-lite', 'gemini-flash-lite-latest'],
+            SYNTHETIC_FAMILY_PRICING.geminiFlashLite
+          )
+        }
+        if (
+          /(?:^|-)flash(?:-|$)/.test(variant) ||
+          (major >= 4 && /(?:^|-)neon(?:-|$)/.test(variant))
+        ) {
+          return major >= 3
+            ? this._pickReferenceOrSynthetic(
+                ['gemini-3-flash-preview', 'gemini-3-flash'],
+                SYNTHETIC_FAMILY_PRICING.gemini3Flash
+              )
+            : this._pickReferenceOrSynthetic(
+                ['gemini-2.5-flash'],
+                SYNTHETIC_FAMILY_PRICING.gemini25Flash
+              )
+        }
+        if (/(?:^|-)(?:pro|ultra|carbon)(?:-|$)/.test(variant) || major >= 4) {
+          return major >= 3
+            ? this._pickReferenceOrSynthetic(
+                ['gemini-3.1-pro-preview', 'gemini-3-pro-preview'],
+                SYNTHETIC_FAMILY_PRICING.gemini3Pro
+              )
+            : this._pickReferenceOrSynthetic(
+                ['gemini-2.5-pro'],
+                SYNTHETIC_FAMILY_PRICING.gemini25Pro
+              )
+        }
       }
     }
 
-    // 对于Bedrock模型，尝试更智能的匹配
+    // 4. xAI Grok 3.x / 4.x 及构建/快速模型
+    const grokMatch = /^grok-(.+)$/.exec(canonical)
+    if (grokMatch) {
+      const variant = grokMatch[1]
+      if (/^3-mini(?:-|$)/.test(variant)) {
+        return { ...SYNTHETIC_FAMILY_PRICING.grok3Mini }
+      }
+      if (/(?:^|-)(?:fast|composer|build|code|mini)(?:-|$)/.test(variant)) {
+        return { ...SYNTHETIC_FAMILY_PRICING.grokFast }
+      }
+      if (/^[3-9](?:[.-]|$)/.test(variant)) {
+        return { ...SYNTHETIC_FAMILY_PRICING.grok4 }
+      }
+    }
+
+    return null
+  }
+
+  // 获取模型价格信息（热路径：精确匹配 + Map 记忆化，仅在 pricingData 重载时失效）
+  getModelPricing(modelName) {
+    if (!this._pricingData || !modelName || typeof modelName !== 'string') {
+      return null
+    }
+
+    // 1. O(1) 精确匹配（同时也保证对 pricingData 的原地新增键即时可见）
+    if (hasOwn(this._pricingData, modelName)) {
+      logger.debug(`💰 Found exact pricing match for ${modelName}`)
+      return this._pricingData[modelName]
+    }
+
+    // 2. O(1) 记忆化缓存命中（同时缓存解析结果与 null 未命中结果）
+    if (this._resolvedPricingCache.has(modelName)) {
+      return this._resolvedPricingCache.get(modelName)
+    }
+
+    // 3. 规范化候选精确匹配（[1m]、Bedrock 区域前缀、Antigravity 别名、日期后缀等）
+    const { candidates, canonical } = this._buildExactLookupCandidates(modelName)
+    for (const candidate of candidates) {
+      if (hasOwn(this._pricingData, candidate)) {
+        logger.debug(`💰 Found pricing for ${modelName} via normalized candidate: ${candidate}`)
+        return this._cacheResolvedPricing(modelName, this._pricingData[candidate])
+      }
+    }
+
+    // 4. 若 pricingData 中存在同一模型版本的带日期快照键（如 xxx-20261015），优先使用真实数据
+    const entries = this._getNormalizedPricingEntries()
+    if (canonical) {
+      const datedPrefix = `${canonical}-20`
+      const datedEntry = entries.find((entry) => entry.lowerKey.startsWith(datedPrefix))
+      if (datedEntry) {
+        logger.debug(`💰 Found pricing for ${modelName} via dated snapshot key: ${datedEntry.key}`)
+        return this._cacheResolvedPricing(modelName, datedEntry.value)
+      }
+    }
+
+    // 5. 新一代模型家族级兜底（Claude 5.x/Fable、GPT-5.4~5.6、Gemini 3.5/3.8/4.x、Grok 4.x）
+    const familyFallback = this._resolveModernFamilyPricing(canonical)
+    if (familyFallback) {
+      logger.debug(`💰 Using family fallback pricing for ${modelName} (canonical=${canonical})`)
+      return this._cacheResolvedPricing(modelName, familyFallback)
+    }
+
+    // 6. 预索引模糊匹配（兼容旧版版本号变化）
+    const normalizedModel = (canonical || modelName).toLowerCase().replace(/[_-]/g, '')
+    for (const entry of entries) {
+      if (
+        entry.normalizedKey.includes(normalizedModel) ||
+        normalizedModel.includes(entry.normalizedKey)
+      ) {
+        logger.debug(`💰 Found pricing for ${modelName} using fuzzy match: ${entry.key}`)
+        return this._cacheResolvedPricing(modelName, entry.value)
+      }
+    }
+
+    // 7. Bedrock 核心模型兜底匹配
     if (modelName.includes('anthropic.claude')) {
-      // 提取核心模型名部分（去掉区域和前缀）
-      const coreModel = modelName.replace(/^(us|eu|apac)\./, '').replace('anthropic.', '')
-
-      for (const [key, value] of Object.entries(this.pricingData)) {
-        if (key.includes(coreModel) || key.replace('anthropic.', '').includes(coreModel)) {
-          logger.debug(`💰 Found pricing for ${modelName} using Bedrock core model match: ${key}`)
-          return value
+      const coreModel = modelName.replace(/^(?:us|eu|apac|global)\./i, '').replace('anthropic.', '')
+      for (const entry of entries) {
+        if (entry.key.includes(coreModel) || entry.keyWithoutAnthropic.includes(coreModel)) {
+          logger.debug(
+            `💰 Found pricing for ${modelName} using Bedrock core model match: ${entry.key}`
+          )
+          return this._cacheResolvedPricing(modelName, entry.value)
         }
       }
     }
 
     logger.debug(`💰 No pricing found for model: ${modelName}`)
-    return null
+    return this._cacheResolvedPricing(modelName, null)
   }
 
   // 确保价格对象包含缓存价格
@@ -533,12 +990,14 @@ class PricingService {
       responseSpeed === this.claudeFeatureFlags.fastModeSpeed ||
       requestSpeed === this.claudeFeatureFlags.fastModeSpeed
     const isFastModeRequest = hasFastModeBeta && hasFastSpeedSignal
-    const standardPricing = this.getModelPricing(modelName)
+    const standardPricing =
+      this.getModelPricing(normalizedModelName) || this.getModelPricing(modelName)
     const pricing = standardPricing
     const isLongContextModeEnabled = isLongContextModel || hasContext1mBeta
     // Per official Anthropic pricing: all Claude models have flat pricing with no 200K+ premium
     // https://platform.claude.com/docs/en/about-claude/pricing
     const ignores200kLongContextPricing =
+      isClaudeFamilyModel(normalizedModelName) ||
       (typeof normalizedModelName === 'string' &&
         normalizedModelName.toLowerCase().includes('claude')) ||
       (typeof standardPricing?.litellm_provider === 'string' &&
@@ -578,6 +1037,7 @@ class PricingService {
     }
 
     const isClaudeModel =
+      isClaudeFamilyModel(normalizedModelName) ||
       (modelName && modelName.toLowerCase().includes('claude')) ||
       (typeof pricing?.litellm_provider === 'string' &&
         pricing.litellm_provider.toLowerCase().includes('anthropic'))

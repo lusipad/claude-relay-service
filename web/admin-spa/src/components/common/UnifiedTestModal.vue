@@ -330,14 +330,14 @@ const availableModels = computed(() => {
 
 // 各平台回退默认模型（模型列表未加载时使用）
 const platformFallbackModels = {
-  claude: 'claude-sonnet-4-5-20250929',
-  'claude-console': 'claude-sonnet-4-5-20250929',
-  gemini: 'gemini-2.5-pro',
-  'gemini-api': 'gemini-2.5-flash',
-  'openai-responses': 'gpt-5',
-  droid: 'claude-sonnet-4-5-20250929',
-  grok: 'grok-4.5',
-  ccr: 'claude-sonnet-4-5-20250929'
+  claude: 'claude-sonnet-5-6',
+  'claude-console': 'claude-sonnet-5-6',
+  gemini: 'gemini-4-carbon',
+  'gemini-api': 'gemini-3.8-flash',
+  'openai-responses': 'gpt-5.6',
+  droid: 'claude-sonnet-5-6',
+  grok: 'grok-4.7',
+  ccr: 'claude-sonnet-5-6'
 }
 
 const defaultModel = computed(() => {
@@ -349,8 +349,8 @@ const defaultModel = computed(() => {
       const models = availableModels.value
       if (models.length > 0) return models[0].value
       if (props.account?.credentialType === 'bearer_token')
-        return 'us.anthropic.claude-sonnet-4-5-20250929-v1:0'
-      return 'us.anthropic.claude-3-5-haiku-20241022-v1:0'
+        return 'us.anthropic.claude-sonnet-5-6-v1:0'
+      return 'us.anthropic.claude-haiku-5-5-v1:0'
     }
     const models = availableModels.value
     if (models.length > 0) return models[0].value
@@ -377,19 +377,19 @@ const apikeyServiceConfigs = {
   claude: {
     name: 'Claude',
     endpoint: '/api-key/test',
-    defaultModel: 'claude-sonnet-4-5-20250929',
+    defaultModel: 'claude-sonnet-5-6',
     displayEndpoint: '/api/v1/messages'
   },
   gemini: {
     name: 'Gemini',
     endpoint: '/api-key/test-gemini',
-    defaultModel: 'gemini-2.5-pro',
+    defaultModel: 'gemini-4-carbon',
     displayEndpoint: '/gemini/v1/models/:model:streamGenerateContent'
   },
   openai: {
     name: 'OpenAI (Codex)',
     endpoint: '/api-key/test-openai',
-    defaultModel: 'gpt-5',
+    defaultModel: 'gpt-5.6',
     displayEndpoint: '/openai/responses'
   }
 }

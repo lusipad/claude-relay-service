@@ -1221,7 +1221,14 @@ const removeRestrictedModel = (index) => {
 }
 
 // 常用模型列表
-const commonModels = ref(['claude-opus-4-20250514', 'claude-opus-4-1-20250805'])
+const commonModels = ref([
+  'claude-opus-5-6',
+  'claude-fable-5-2',
+  'claude-opus-5-5',
+  'claude-opus-4-6',
+  'gpt-5.4-pro',
+  'gemini-4-carbon'
+])
 
 // 可用的快捷模型（过滤掉已在限制列表中的）
 const availableQuickModels = computed(() => {
