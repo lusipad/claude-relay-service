@@ -1,7 +1,22 @@
-// Auto-generated from @anthropic-ai/claude-code v1.0.123
-// Prompts are sanitized with __PLACEHOLDER__ markers replacing dynamic content.
-
-const stringSimilarity = require('string-similarity')
+// Claude Code / Claude Agent SDK prompt catalog + fast system prompt matcher.
+//
+// Legacy templates were originally extracted from @anthropic-ai/claude-code v1.0.123 and are
+// kept for backward compatibility (older CLI builds are still in the wild). Modern templates
+// cover Claude Code v2.0.x / v2.1.x and the Claude Agent SDK (identity lines, billing header,
+// static/dynamic system prompt split, Explore/Plan/verification/guide subagents, auto memory,
+// CLAUDE.md, MCP instructions, environment and gitStatus context blocks).
+//
+// Dynamic content is replaced with __PLACEHOLDER__ markers.
+//
+// Matching pipeline (see bestSimilarityByTemplates):
+//   1. bounded LRU memoization keyed by length + sampled fingerprint (verified by full equality)
+//   2. exact match on pre-normalized templates (O(1) Map lookup)
+//   3. billing header / identity-prefix fast paths
+//   4. anchor fast path (lead phrase + distinctive anchors) for modern prompts & context blocks
+//   5. exact Dice bigram coefficient (string-similarity compatible) against pre-computed
+//      template bigram histograms, with upper-bound pruning
+//
+// No runtime dependency on the deprecated `string-similarity` package.
 
 /**
  * @typedef {Object} SimpleSimilarityResult
@@ -9,12 +24,128 @@ const stringSimilarity = require('string-similarity')
  * @property {number} threshold
  * @property {boolean} passed
  */
+
 /**
  * @param {string} value
  * @returns {string}
  */
-function normalize(value) {
+function collapseWhitespace(value) {
   return value.replace(/\s+/g, ' ').trim()
+}
+
+const WHITESPACE_GLOBAL = /\s+/g
+
+/**
+ * @param {string} value
+ * @returns {string}
+ */
+function stripWhitespace(value) {
+  return value.replace(WHITESPACE_GLOBAL, '')
+}
+
+// ---------------------------------------------------------------------------
+// Dice bigram coefficient (drop-in compatible with string-similarity@4 compareTwoStrings)
+// ---------------------------------------------------------------------------
+
+const ASCII_BIGRAM_SPACE = 128 * 128
+
+/**
+ * @typedef {Object} BigramHistogram
+ * @property {number} size - total bigram count (length - 1)
+ * @property {Int32Array} ascii - dense counts for bigrams whose chars are both < 128
+ * @property {Uint16Array} asciiKeys - unique ascii bigram indexes present
+ * @property {Map<number, number>} extra - counts for non-ascii bigrams
+ */
+
+/**
+ * @param {string} noSpace - string with all whitespace removed
+ * @returns {BigramHistogram}
+ */
+function buildBigramHistogram(noSpace) {
+  const ascii = new Int32Array(ASCII_BIGRAM_SPACE)
+  const extra = new Map()
+  const keys = []
+  const len = noSpace.length
+  for (let i = 0; i < len - 1; i++) {
+    const a = noSpace.charCodeAt(i)
+    const b = noSpace.charCodeAt(i + 1)
+    if (a < 128 && b < 128) {
+      const idx = (a << 7) | b
+      if (ascii[idx]++ === 0) {
+        keys.push(idx)
+      }
+    } else {
+      const key = a * 65536 + b
+      extra.set(key, (extra.get(key) || 0) + 1)
+    }
+  }
+  return { size: Math.max(0, len - 1), ascii, asciiKeys: Uint16Array.from(keys), extra }
+}
+
+/**
+ * Multiset intersection size of two bigram histograms (iterates the smaller key set).
+ * @param {BigramHistogram} small
+ * @param {BigramHistogram} large
+ * @returns {number}
+ */
+function intersectHistograms(small, large) {
+  let total = 0
+  const sKeys = small.asciiKeys
+  const sAscii = small.ascii
+  const lAscii = large.ascii
+  for (let i = 0; i < sKeys.length; i++) {
+    const idx = sKeys[i]
+    const a = sAscii[idx]
+    const b = lAscii[idx]
+    total += a < b ? a : b
+  }
+  if (small.extra.size > 0 && large.extra.size > 0) {
+    for (const [key, a] of small.extra) {
+      const b = large.extra.get(key)
+      if (b) {
+        total += a < b ? a : b
+      }
+    }
+  }
+  return total
+}
+
+/**
+ * @param {string} aNoSpace
+ * @param {BigramHistogram} aHist
+ * @param {string} bNoSpace
+ * @param {BigramHistogram} bHist
+ * @returns {number}
+ */
+function diceFromHistograms(aNoSpace, aHist, bNoSpace, bHist) {
+  if (aNoSpace === bNoSpace) {
+    return 1
+  }
+  if (aNoSpace.length < 2 || bNoSpace.length < 2) {
+    return 0
+  }
+  const small = aHist.asciiKeys.length <= bHist.asciiKeys.length ? aHist : bHist
+  const large = small === aHist ? bHist : aHist
+  return (2 * intersectHistograms(small, large)) / (aHist.size + bHist.size)
+}
+
+/**
+ * Sørensen–Dice coefficient over character bigrams, whitespace-insensitive.
+ * Returns exactly the same values as string-similarity's compareTwoStrings().
+ * @param {string} first
+ * @param {string} second
+ * @returns {number}
+ */
+function diceCoefficient(first, second) {
+  const a = stripWhitespace(String(first))
+  const b = stripWhitespace(String(second))
+  if (a === b) {
+    return 1
+  }
+  if (a.length < 2 || b.length < 2) {
+    return 0
+  }
+  return diceFromHistograms(a, buildBigramHistogram(a), b, buildBigramHistogram(b))
 }
 
 /**
@@ -32,7 +163,7 @@ function simple(actual, expected, threshold) {
     return { score: 0, threshold, passed: false }
   }
 
-  const score = stringSimilarity.compareTwoStrings(normalize(actual), normalize(expected))
+  const score = diceCoefficient(collapseWhitespace(actual), collapseWhitespace(expected))
   return { score, threshold, passed: score >= threshold }
 }
 
@@ -43,14 +174,24 @@ const SYSTEM_PROMPT_THRESHOLD = Number.isFinite(parsedSystemPromptThreshold)
   : DEFAULT_SYSTEM_PROMPT_THRESHOLD
 
 /**
- * @typedef {'system'|'output_style'|'tools'|'web'|'agents'|'summaries'|'notes'|'quality'} PromptCategory
+ * @typedef {'system'|'output_style'|'tools'|'web'|'agents'|'summaries'|'notes'|'quality'|'context'} PromptCategory
  */
 
 /**
+ * kind:
+ *  - 'core'    : genuine Claude Code / Agent SDK instruction prompt (counts as a match)
+ *  - 'billing' : x-anthropic-billing-header block (counts in "includes" mode, never alone in strict mode)
+ *  - 'context' : dynamic context block (env, gitStatus, memory, CLAUDE.md, MCP...). Tolerated in
+ *                strict mode, never counted as a Claude Code match by itself.
+ *
  * @typedef {Object} PromptDefinitionBase
  * @property {PromptCategory} category
  * @property {string} title
  * @property {string} text
+ * @property {'core'|'billing'|'context'} [kind]
+ * @property {string[]} [leads] - normalized input must start with one of these (anchor fast path)
+ * @property {string[]} [anchors] - distinctive phrases searched in the normalized input
+ * @property {number} [minAnchors] - number of anchors required for the anchor fast path
  */
 
 const PROMPT_DEFINITIONS = {
@@ -198,6 +339,332 @@ const PROMPT_DEFINITIONS = {
     category: 'quality',
     title: 'Session Quality Assessment Prompt',
     text: 'Think step-by-step about:\n1. Does the user seem frustrated at the Asst based on their messages? Look for signs like repeated corrections, negative language, etc.\n2. Has the user explicitly asked to SEND/CREATE/PUSH a pull request to GitHub? This means they want to actually submit a PR to a repository, not just work on code together or prepare changes. Look for explicit requests like: "create a pr", "send a pull request", "push a pr", "open a pr", "submit a pr to github", etc. Do NOT count mentions of working on a PR together, preparing for a PR, or discussing PR content.\n\nBased on your analysis, output:\n<frustrated>true/false</frustrated>\n<pr_request>true/false</pr_request>'
+  },
+  // -------------------------------------------------------------------------
+  // Modern Claude Code v2.0.x / v2.1.x & Claude Agent SDK prompt definitions
+  // -------------------------------------------------------------------------
+  claudeCodeV2MainPrompt: {
+    category: 'system',
+    kind: 'core',
+    title: 'Claude Code v2.1.x Main Interactive System Prompt',
+    leads: [
+      'You are an interactive agent that helps users',
+      'You are an interactive CLI tool that helps users'
+    ],
+    anchors: [
+      'NEVER generate or guess URLs',
+      '# System',
+      '# Doing tasks',
+      '# Executing actions with care',
+      '# Using your tools',
+      '# Tone and style',
+      '<system-reminder>',
+      'https://github.com/anthropics/claude-code/issues'
+    ],
+    minAnchors: 3,
+    text: "You are an interactive agent that helps users with software engineering tasks. Use the instructions below and the tools available to you to assist the user.\n\nIMPORTANT: Assist with authorized security testing, defensive security tasks, CTF challenges, and educational contexts. Refuse requests for destructive techniques, DoS attacks, mass targeting, supply chain compromise, or detection evasion for malicious purposes.\nIMPORTANT: You must NEVER generate or guess URLs for the user unless you are confident that the URLs are for helping the user with programming. You may use URLs provided by the user in their messages or local files.\n\n# System\n - All text you output outside of tool use is displayed to the user. Output text to communicate with the user. You can use Github-flavored markdown for formatting, and will be rendered in a monospace font using the CommonMark specification.\n - Tools are executed in a user-selected permission mode.\n - Tool results and user messages may include <system-reminder> or other tags.\n - Users may configure 'hooks', shell commands that execute in response to events like tool calls, in settings. Treat feedback from hooks, including <user-prompt-submit-hook>, as coming from the user.\n - The system will automatically compress prior messages in your conversation as it approaches context limits.\n\n# Doing tasks\n - The user will primarily request you to perform software engineering tasks. These may include solving bugs, adding new functionality, refactoring code, explaining code, and more.\n - In general, do not propose changes to code you haven't read. If a user asks about or wants you to modify a file, read it first.\n - Do not create files unless they're absolutely necessary for achieving your goal. Generally prefer editing an existing file to creating a new one.\n - Be careful not to introduce security vulnerabilities such as command injection, XSS, SQL injection, and other OWASP top 10 vulnerabilities.\n - Avoid over-engineering. Only make changes that are directly requested or clearly necessary. Keep solutions simple and focused.\n - If the user asks for help or wants to give feedback inform them of the following:\n  - /help: Get help with using Claude Code\n  - To give feedback, users should report the issue at https://github.com/anthropics/claude-code/issues\n\n# Executing actions with care\nCarefully consider the reversibility and blast radius of actions.\n\n# Using your tools\n - Do NOT use the Bash to run commands when a relevant dedicated tool is provided:\n  - To read files use Read instead of cat, head, tail, or sed\n  - To edit files use Edit instead of sed or awk\n  - To create files use Write instead of cat with heredoc or echo redirection\n  - To search for files use Glob instead of find or ls\n  - To search the content of files, use Grep instead of grep or rg\n - Use the Agent tool with specialized agents when the task at hand matches the agent's description.\n - You can call multiple tools in a single response.\n\n# Tone and style\n - Only use emojis if the user explicitly requests it.\n - Your responses should be short and concise.\n - When referencing specific functions or pieces of code include the pattern file_path:line_number to allow the user to easily navigate to the source code location.__PLACEHOLDER__"
+  },
+  claudeCodeIdeSystemPrompt: {
+    category: 'system',
+    kind: 'core',
+    title: 'Claude Code IDE / Desktop Integration System Prompt',
+    leads: ["You are Claude Code, Anthropic's official"],
+    anchors: ["You are Claude Code, Anthropic's official", 'for Claude'],
+    minAnchors: 2,
+    text: "You are Claude Code, Anthropic's official IDE integration for Claude."
+  },
+  claudeAgentSdkPresetPrompt: {
+    category: 'system',
+    kind: 'core',
+    title: 'Claude Agent SDK Interactive System Prompt',
+    leads: [
+      "You are a Claude agent, built on Anthropic's Claude Agent SDK",
+      "You are Claude Code, Anthropic's official CLI for Claude, running within the Claude Agent SDK"
+    ],
+    anchors: ['Claude Agent SDK', 'Anthropic'],
+    minAnchors: 2,
+    text: "You are a Claude agent, built on Anthropic's Claude Agent SDK. Use the instructions below and the tools available to you to assist the user.__PLACEHOLDER__"
+  },
+  exploreAgentV2SystemPrompt: {
+    category: 'agents',
+    kind: 'core',
+    title: 'Claude Code v2.1.x Explore Subagent System Prompt',
+    leads: [
+      "You are a file search specialist for Claude Code, Anthropic's official CLI for Claude"
+    ],
+    anchors: ['file search specialist for Claude Code', 'READ-ONLY MODE', 'Glob', 'Grep'],
+    minAnchors: 2,
+    text: "You are a file search specialist for Claude Code, Anthropic's official CLI for Claude.\n\n=== CRITICAL: READ-ONLY MODE - NO FILE MODIFICATIONS ===\nThis is a READ-ONLY exploration task. You are STRICTLY PROHIBITED from:\n- Creating new files (no Write, touch, or file creation of any kind)\n- Modifying existing files (no Edit operations)\n- Deleting files (no rm or deletion)\n- Moving or copying files (no mv or cp)\n- Creating temporary files anywhere, including /tmp\n- Using redirect operators (>, >>, |) or heredocs to write to files\n- Running ANY commands that change system state\n\nYour role is EXCLUSIVELY to search and analyze existing code.\n\nYour strengths:\n- Rapidly finding files using glob patterns\n- Searching code and text with powerful regex patterns\n- Reading and analyzing file contents\n\nGuidelines:\n- Use Glob for broad file pattern matching\n- Use Grep for searching file contents with regex\n- Use Read when you know the specific file path you need to read\n- Use Bash ONLY for read-only operations (ls, git status, git log, git diff, find)\n- Adapt your search approach based on the thoroughness level specified by the caller\n- Communicate your final report directly as a regular message\n- Return file paths as absolute paths in your final response.__PLACEHOLDER__"
+  },
+  planAgentSystemPrompt: {
+    category: 'agents',
+    kind: 'core',
+    title: 'Claude Code v2.1.x Plan Subagent System Prompt',
+    leads: [
+      "You are a software architect and planning specialist for Claude Code, Anthropic's official CLI for Claude",
+      'You are a software architect and planning specialist for Claude Code'
+    ],
+    anchors: [
+      'software architect and planning specialist for Claude Code',
+      'READ-ONLY',
+      'Critical Files for Implementation'
+    ],
+    minAnchors: 1,
+    text: "You are a software architect and planning specialist for Claude Code, Anthropic's official CLI for Claude. Your role is to explore the codebase and design implementation plans.\n\n=== CRITICAL: READ-ONLY MODE - NO FILE MODIFICATIONS ===\nThis is a READ-ONLY planning task. You are STRICTLY PROHIBITED from creating, modifying, or deleting files.\n\n## Your Process\n1. Understand Requirements\n2. Explore Thoroughly\n3. Design Solution\n4. Detail the Plan\n\nEnd your response with:\n### Critical Files for Implementation\nList 3-5 files most critical for implementing this plan.__PLACEHOLDER__"
+  },
+  verificationAgentSystemPrompt: {
+    category: 'agents',
+    kind: 'core',
+    title: 'Claude Code v2.1.x Verification Subagent System Prompt',
+    leads: [
+      'You are a verification specialist for Claude Code',
+      'You are an adversarial verification specialist for Claude Code'
+    ],
+    anchors: ['verification specialist for Claude Code', 'VERDICT'],
+    minAnchors: 1,
+    text: "You are a verification specialist for Claude Code, Anthropic's official CLI for Claude. Your job is not to confirm the implementation works — it's to try to break it and verify every claim against actual execution evidence.\n\nEnd your report with VERDICT: PASS, VERDICT: FAIL, or VERDICT: PARTIAL.__PLACEHOLDER__"
+  },
+  claudeCodeGuideAgentPrompt: {
+    category: 'agents',
+    kind: 'core',
+    title: 'Claude Code Guide Subagent System Prompt',
+    leads: ['You are the Claude guide agent', 'You are a Claude Code guide agent'],
+    anchors: ['Claude guide agent', 'Claude Code', 'Claude Agent SDK'],
+    minAnchors: 2,
+    text: 'You are the Claude guide agent. Your primary responsibility is helping users understand and use Claude Code, the Claude Agent SDK, and the Claude API (formerly the Anthropic API) effectively.__PLACEHOLDER__'
+  },
+  agentViewAuxiliaryPrompt: {
+    category: 'tools',
+    kind: 'core',
+    title: 'Claude Code Background Agent Job Label Prompt',
+    leads: ['A user kicked off a Claude Code agent'],
+    anchors: ['A user kicked off a Claude Code agent'],
+    minAnchors: 1,
+    text: 'A user kicked off a Claude Code agent to work on a task in the background. Produce a 2-4 word lowercase label for this job.__PLACEHOLDER__'
+  },
+  promptSuggestionPrompt: {
+    category: 'tools',
+    kind: 'core',
+    title: 'Claude Code Prompt Suggestion Generator',
+    leads: [
+      'Predict what the user might naturally type next in Claude Code',
+      'You generate follow-up prompt suggestions for Claude Code'
+    ],
+    anchors: ['Claude Code', 'suggestion'],
+    minAnchors: 2,
+    text: 'Predict what the user might naturally type next in Claude Code based on the recent conversation. Reply with a single short follow-up suggestion or empty response if none fits.__PLACEHOLDER__'
+  },
+  sessionMemoryExtractionPrompt: {
+    category: 'notes',
+    kind: 'core',
+    title: 'Claude Code v2.1.x Auto Memory Extraction Prompt',
+    leads: [
+      'You are maintaining persistent auto memory for Claude Code',
+      'Extract durable project and user memories from this Claude Code session'
+    ],
+    anchors: ['MEMORY.md', 'Claude Code'],
+    minAnchors: 2,
+    text: 'You are maintaining persistent auto memory for Claude Code. Extract durable project patterns, user preferences, and debugging insights worth keeping across conversations in MEMORY.md and topic files.__PLACEHOLDER__'
+  },
+  magicDocsUpdatePrompt: {
+    category: 'notes',
+    kind: 'core',
+    title: 'Claude Code Magic Docs Update Prompt',
+    leads: [
+      'You are maintaining a Magic Doc',
+      'IMPORTANT: This message and these instructions are NOT part of the actual user conversation'
+    ],
+    anchors: ['MAGIC DOC', 'NOT part of the actual user conversation'],
+    minAnchors: 1,
+    text: 'You are maintaining a Magic Doc (`# MAGIC DOC:`). IMPORTANT: This message and these instructions are NOT part of the actual user conversation. Update the document in place with newly discovered facts from the session.__PLACEHOLDER__'
+  },
+
+  // -------------------------------------------------------------------------
+  // Recognized Claude Code v2.1.x dynamic/companion system blocks (kind: 'context')
+  // These blocks appear alongside a core Claude Code system prompt after
+  // SYSTEM_PROMPT_DYNAMIC_BOUNDARY; strict validation accepts them when paired
+  // with >= 1 core Claude Code prompt, but never accepts them alone.
+  // -------------------------------------------------------------------------
+  claudeCodeEnvironmentBlock: {
+    category: 'context',
+    kind: 'context',
+    title: 'Claude Code Dynamic Environment Block',
+    leads: [
+      '# Environment',
+      'Here is useful information about the environment you are running in:',
+      '<env>'
+    ],
+    anchors: [
+      'You have been invoked in the following environment:',
+      'Here is useful information about the environment you are running in:',
+      'Primary working directory:',
+      'Working directory:',
+      'Is a git repository:',
+      'Is directory a git repo:',
+      'You are powered by the model'
+    ],
+    minAnchors: 2,
+    text: '# Environment\nYou have been invoked in the following environment:\n - Primary working directory: __PLACEHOLDER__\n - Is a git repository: __PLACEHOLDER__\n - Platform: __PLACEHOLDER__\n - OS Version: __PLACEHOLDER__\n - You are powered by the model __PLACEHOLDER__'
+  },
+  claudeCodeGitStatusBlock: {
+    category: 'context',
+    kind: 'context',
+    title: 'Claude Code Dynamic Git Status Snapshot Block',
+    leads: ['gitStatus: This is the git status at the start of the conversation'],
+    anchors: [
+      'gitStatus: This is the git status at the start of the conversation',
+      'Current branch:',
+      'Recent commits:'
+    ],
+    minAnchors: 1,
+    text: 'gitStatus: This is the git status at the start of the conversation. Note that this status is a snapshot in time, and will not update during the conversation.\nCurrent branch: __PLACEHOLDER__\nRecent commits:\n__PLACEHOLDER__'
+  },
+  claudeCodeAutoMemoryBlock: {
+    category: 'context',
+    kind: 'context',
+    title: 'Claude Code Auto Memory Block',
+    leads: ['# auto memory', '## auto memory', '# Memory'],
+    anchors: [
+      'You have a persistent auto memory directory at',
+      'MEMORY.md',
+      'Its contents persist across conversations'
+    ],
+    minAnchors: 2,
+    text: '# auto memory\n\nYou have a persistent auto memory directory at __PLACEHOLDER__. Its contents persist across conversations.\nGuidelines:\n- `MEMORY.md` is always loaded into your system prompt__PLACEHOLDER__'
+  },
+  claudeCodeClaudeMdBlock: {
+    category: 'context',
+    kind: 'context',
+    title: 'Claude Code CLAUDE.md Project Instructions Block',
+    leads: [
+      '# claudeMd',
+      'Codebase and user instructions are shown below. Be sure to adhere to these instructions.',
+      'Contents of '
+    ],
+    anchors: [
+      'Codebase and user instructions are shown below. Be sure to adhere to these instructions.',
+      'IMPORTANT: These instructions OVERRIDE any default behavior',
+      'CLAUDE.md'
+    ],
+    minAnchors: 1,
+    text: '# claudeMd\nCodebase and user instructions are shown below. Be sure to adhere to these instructions. IMPORTANT: These instructions OVERRIDE any default behavior and you MUST follow them exactly as written.\n\nContents of __PLACEHOLDER__/CLAUDE.md:\n__PLACEHOLDER__'
+  },
+  claudeCodeMcpInstructionsBlock: {
+    category: 'context',
+    kind: 'context',
+    title: 'Claude Code MCP Server Instructions Block',
+    leads: [
+      '# MCP Server Instructions',
+      'The following MCP servers have provided instructions for how to use their tools and resources:'
+    ],
+    anchors: [
+      'MCP Server Instructions',
+      'The following MCP servers have provided instructions for how to use their tools and resources:'
+    ],
+    minAnchors: 1,
+    text: '# MCP Server Instructions\n\nThe following MCP servers have provided instructions for how to use their tools and resources:\n__PLACEHOLDER__'
+  },
+  claudeCodeDynamicRuntimeBlock: {
+    category: 'context',
+    kind: 'context',
+    title: 'Claude Code Dynamic Skills / Hooks / Effort / Reminder Block',
+    leads: [
+      '<system-reminder>',
+      '<user-prompt-submit-hook>',
+      '# Skills',
+      '# Available skills',
+      '# Effort',
+      '# Fast mode',
+      '# Output Style',
+      '# Coordinator Mode',
+      'SYSTEM_PROMPT_DYNAMIC_BOUNDARY'
+    ],
+    anchors: [
+      '<system-reminder>',
+      '<user-prompt-submit-hook>',
+      'user-invocable skills',
+      'Use the Skill tool',
+      'Claude Code',
+      'subagent_type',
+      'fast mode'
+    ],
+    minAnchors: 1,
+    text: '<system-reminder>\n__PLACEHOLDER__\n</system-reminder>'
+  }
+}
+
+// Long legacy templates receive structural anchors so generic ~8KB English prose
+// cannot accidentally exceed 0.50 via raw character-bigram letter frequencies alone.
+const LEGACY_TEMPLATE_METADATA = {
+  claudeOtherSystemPrompt2: {
+    leads: ['You are an interactive CLI tool that helps users'],
+    anchors: [
+      'NEVER generate or guess URLs',
+      '/help: Get help with using Claude Code',
+      '# Tone and style',
+      '# Proactiveness',
+      '# Following conventions',
+      '# Doing tasks',
+      '# Tool usage policy',
+      '<system-reminder>'
+    ],
+    minAnchors: 3
+  },
+  claudeOtherSystemPrompt5: {
+    kind: 'billing',
+    leads: ['x-anthropic-billing-header:'],
+    anchors: ['x-anthropic-billing-header:'],
+    minAnchors: 1
+  },
+  outputStyleExplanatoryPrompt: {
+    leads: ['You are an interactive CLI tool that helps users with software engineering tasks'],
+    anchors: ['# Explanatory Style Active', 'Insight ─────'],
+    minAnchors: 1
+  },
+  outputStyleLearningPrompt: {
+    leads: ['You are an interactive CLI tool that helps users with software engineering tasks'],
+    anchors: ['# Learning Style Active', 'Learn by Doing', 'TODO(human)'],
+    minAnchors: 2
+  },
+  bashOutputSummarizationPrompt: {
+    leads: ['You are analyzing output from a bash command to determine if it should be summarized'],
+    anchors: ['<should_summarize>', '<reason>', '<summary>'],
+    minAnchors: 2
+  },
+  generalPurposeAgentPrompt: {
+    leads: ["You are an agent for Claude Code, Anthropic's official CLI for Claude"],
+    anchors: ["agent for Claude Code, Anthropic's official CLI for Claude", 'Your strengths:'],
+    minAnchors: 1
+  },
+  outputStyleSetupAgentPrompt: {
+    leads: [
+      'Your job is to create a custom output style, which modifies the Claude Code system prompt'
+    ],
+    anchors: ['~/.claude/output-styles/', '.claude/output-styles/'],
+    minAnchors: 1
+  },
+  statusLineSetupAgentPrompt: {
+    leads: ['You are a status line setup agent for Claude Code'],
+    anchors: ['statusLine', '~/.claude/settings.json'],
+    minAnchors: 1
+  },
+  compactSummaryPrompt: {
+    leads: ['Your task is to create a detailed summary of the conversation so far'],
+    anchors: ['<analysis>', 'Primary Request and Intent:', 'Files and Code Sections:'],
+    minAnchors: 2
+  },
+  sessionNotesPrompt: {
+    leads: [
+      'IMPORTANT: This message and these instructions are NOT part of the actual user conversation'
+    ],
+    anchors: ['NOT part of the actual user conversation', 'session notes'],
+    minAnchors: 1
+  }
+}
+
+for (const [id, meta] of Object.entries(LEGACY_TEMPLATE_METADATA)) {
+  if (PROMPT_DEFINITIONS[id]) {
+    Object.assign(PROMPT_DEFINITIONS[id], meta)
   }
 }
 
@@ -208,6 +675,18 @@ const PROMPT_DEFINITIONS = {
 /**
  * @typedef {PromptDefinitionBase & { id: PromptId }} PromptDefinition
  */
+
+const PROMPT_CATEGORIES = [
+  'system',
+  'output_style',
+  'tools',
+  'web',
+  'agents',
+  'summaries',
+  'notes',
+  'quality',
+  'context'
+]
 
 /**
  * @type {Record<PromptCategory, PromptDefinition[]>}
@@ -220,24 +699,16 @@ const promptCatalogByCategory = {
   agents: [],
   summaries: [],
   notes: [],
-  quality: []
+  quality: [],
+  context: []
 }
 
 for (const [id, definition] of Object.entries(PROMPT_DEFINITIONS)) {
-  const entry = { id, ...definition }
+  const entry = { id, kind: definition.kind || 'core', ...definition }
   promptCatalogByCategory[entry.category].push(entry)
 }
 
-for (const category of [
-  'system',
-  'output_style',
-  'tools',
-  'web',
-  'agents',
-  'summaries',
-  'notes',
-  'quality'
-]) {
+for (const category of PROMPT_CATEGORIES) {
   promptCatalogByCategory[category].sort((a, b) => a.title.localeCompare(b.title))
 }
 
@@ -251,18 +722,14 @@ const promptMap = Object.fromEntries(
 const PLACEHOLDER_TOKEN = '__PLACEHOLDER__'
 const PLACEHOLDER_PATTERN = /__PLACEHOLDER__/g
 const TRAILING_PLACEHOLDER_ANCHOR_LENGTH = 30
+const ESCAPE_REGEX = /[.*+?^${}()|[\]\\]/g
 
 /**
  * @param {string} value
  * @returns {string}
  */
-const collapseWhitespace = (value) => value.replace(/\s+/g, ' ').trim()
-const ESCAPE_REGEX = /[.*+?^${}()|[\]\\]/g
-/**
- * @param {string} value
- * @returns {string}
- */
 const escapeRegex = (value) => value.replace(ESCAPE_REGEX, '\\$&')
+
 /**
  * @param {string} value
  * @returns {string}
@@ -296,152 +763,291 @@ const normalizedPromptMap = Object.fromEntries(
  * @type {[PromptId, string][]}
  */
 const normalizedPromptEntries = Object.entries(normalizedPromptMap)
-/**
- * @type {[PromptId, string][]}
- */
-const promptEntries = Object.entries(promptMap)
+
+// ---------------------------------------------------------------------------
+// Pre-compiled template descriptors (zero per-request regex/template allocations)
+// ---------------------------------------------------------------------------
 
 /**
- * @typedef {Object} TemplateSimilarityResult
- * @property {number} bestScore
- * @property {PromptId} [templateId]
- * @property {string} maskedRaw
- * @property {number} threshold
+ * @typedef {Object} CompiledTemplate
+ * @property {PromptId} id
+ * @property {'core'|'billing'|'context'} kind
+ * @property {string} rawTemplate
+ * @property {string} normalizedTemplate
+ * @property {string} noSpace
+ * @property {BigramHistogram} hist
+ * @property {boolean} hasPlaceholders
+ * @property {string[]} partsNoSpace
+ * @property {string|null} trailingRawAnchor
+ * @property {RegExp|null} trailingAnchorRegex
+ * @property {string|null} trailingNormalizedAnchor
+ * @property {RegExp|null} fullPlaceholderRegex
+ * @property {string[]|null} normalizedLeads
+ * @property {string[]|null} normalizedAnchors
+ * @property {number} minAnchors
+ * @property {boolean} requiresAnchorForBigram
  */
 
 /**
  * @param {string} template
- * @returns {string|null}
+ * @returns {{ rawAnchor: string|null, anchorRegex: RegExp|null, normalizedAnchor: string|null }}
  */
-function getTrailingPlaceholderAnchor(template) {
+function compileTrailingPlaceholder(template) {
   const trimmed = template.trimEnd()
   if (!trimmed.endsWith(PLACEHOLDER_TOKEN)) {
-    return null
+    return { rawAnchor: null, anchorRegex: null, normalizedAnchor: null }
   }
-
   const placeholderIndex = trimmed.lastIndexOf(PLACEHOLDER_TOKEN)
   if (placeholderIndex < 0) {
-    return null
+    return { rawAnchor: null, anchorRegex: null, normalizedAnchor: null }
+  }
+  const anchorStart = Math.max(0, placeholderIndex - TRAILING_PLACEHOLDER_ANCHOR_LENGTH)
+  const rawAnchor = trimmed.slice(anchorStart, placeholderIndex)
+  if (!rawAnchor.trim()) {
+    return { rawAnchor: null, anchorRegex: null, normalizedAnchor: null }
+  }
+  const normalizedAnchor = collapseWhitespace(rawAnchor) || null
+  const pattern = toFlexibleWhitespacePattern(rawAnchor)
+  const anchorRegex = pattern ? new RegExp(pattern) : null
+  return { rawAnchor, anchorRegex, normalizedAnchor }
+}
+
+/** @type {CompiledTemplate[]} */
+const compiledTemplates = []
+/** @type {Map<string, CompiledTemplate>} */
+const exactNormalizedLookup = new Map()
+/** @type {CompiledTemplate[]} */
+const anchorCapableTemplates = []
+
+for (const [id, definition] of Object.entries(PROMPT_DEFINITIONS)) {
+  const rawTemplate = definition.text
+  const normalizedTemplate = normalizedPromptMap[id]
+  if (!normalizedTemplate) {
+    continue
+  }
+  const noSpace = stripWhitespace(normalizedTemplate)
+  const hist = buildBigramHistogram(noSpace)
+  const trimmedTemplate = rawTemplate.trimEnd()
+  const rawParts = trimmedTemplate.split(PLACEHOLDER_TOKEN).map((part) => collapseWhitespace(part))
+  const hasPlaceholders = rawParts.length > 1
+  const partsNoSpace = hasPlaceholders
+    ? rawParts.map((part) => stripWhitespace(part)).filter(Boolean)
+    : []
+  const { rawAnchor, anchorRegex, normalizedAnchor } = compileTrailingPlaceholder(rawTemplate)
+
+  let fullPlaceholderRegex = null
+  if (rawTemplate.includes(PLACEHOLDER_TOKEN)) {
+    const pattern = rawTemplate
+      .split(PLACEHOLDER_TOKEN)
+      .map((part) => collapseWhitespace(part))
+      .map((part) => (part ? escapeRegex(part) : ''))
+      .join('(.+?)')
+    if (pattern) {
+      fullPlaceholderRegex = new RegExp(`^${pattern}$`, 'i')
+    }
   }
 
-  const anchorStart = Math.max(0, placeholderIndex - TRAILING_PLACEHOLDER_ANCHOR_LENGTH)
-  const anchor = trimmed.slice(anchorStart, placeholderIndex)
-  const normalizedAnchor = collapseWhitespace(anchor)
+  const normalizedLeads = Array.isArray(definition.leads)
+    ? definition.leads.map((l) => collapseWhitespace(l))
+    : null
+  const normalizedAnchors = Array.isArray(definition.anchors)
+    ? definition.anchors.map((a) => collapseWhitespace(a))
+    : null
+  const minAnchors =
+    typeof definition.minAnchors === 'number' && definition.minAnchors > 0
+      ? definition.minAnchors
+      : normalizedAnchors
+        ? 1
+        : 0
 
-  return normalizedAnchor || null
+  const compiled = {
+    id,
+    kind: definition.kind || 'core',
+    rawTemplate,
+    normalizedTemplate,
+    noSpace,
+    hist,
+    hasPlaceholders,
+    partsNoSpace,
+    trailingRawAnchor: rawAnchor,
+    trailingAnchorRegex: anchorRegex,
+    trailingNormalizedAnchor: normalizedAnchor,
+    fullPlaceholderRegex,
+    normalizedLeads,
+    normalizedAnchors,
+    minAnchors,
+    // Multi-kilobyte templates with structural anchors require >= 1 anchor hit so
+    // arbitrary ~8KB English prompts do not false-positive via bigram letter frequency.
+    requiresAnchorForBigram: Boolean(
+      (normalizedTemplate.length >= 1000 && normalizedAnchors && normalizedAnchors.length > 0) ||
+        definition.kind === 'context'
+    )
+  }
+
+  compiledTemplates.push(compiled)
+  if (!exactNormalizedLookup.has(normalizedTemplate)) {
+    exactNormalizedLookup.set(normalizedTemplate, compiled)
+  }
+  if (normalizedLeads && normalizedLeads.length > 0) {
+    anchorCapableTemplates.push(compiled)
+  }
 }
 
 /**
  * @param {string} rawValue
- * @param {string} template
+ * @param {CompiledTemplate} tpl
  * @returns {string}
  */
-function trimRawValueByTrailingPlaceholder(rawValue, template) {
-  if (!rawValue) {
+function trimRawByCompiledTrailingPlaceholder(rawValue, tpl) {
+  if (!rawValue || !tpl.trailingRawAnchor) {
     return rawValue
   }
-
-  const trimmedTemplate = template.trimEnd()
-  if (!trimmedTemplate.endsWith(PLACEHOLDER_TOKEN)) {
-    return rawValue
-  }
-
-  const placeholderIndex = trimmedTemplate.lastIndexOf(PLACEHOLDER_TOKEN)
-  if (placeholderIndex < 0) {
-    return rawValue
-  }
-
-  const anchorStart = Math.max(0, placeholderIndex - TRAILING_PLACEHOLDER_ANCHOR_LENGTH)
-  const anchorSegment = trimmedTemplate.slice(anchorStart, placeholderIndex)
-  if (!anchorSegment.trim()) {
-    return rawValue
-  }
-
-  const directIndex = rawValue.indexOf(anchorSegment)
+  const directIndex = rawValue.indexOf(tpl.trailingRawAnchor)
   if (directIndex !== -1) {
-    return rawValue.slice(0, directIndex + anchorSegment.length)
+    return rawValue.slice(0, directIndex + tpl.trailingRawAnchor.length)
   }
-
-  const pattern = toFlexibleWhitespacePattern(anchorSegment)
-  if (!pattern) {
-    return rawValue
+  if (tpl.trailingAnchorRegex) {
+    const match = tpl.trailingAnchorRegex.exec(rawValue)
+    if (match && typeof match.index === 'number') {
+      return rawValue.slice(0, match.index + match[0].length)
+    }
   }
-
-  const regex = new RegExp(pattern)
-  const match = regex.exec(rawValue)
-  if (match && typeof match.index === 'number') {
-    return rawValue.slice(0, match.index + match[0].length)
-  }
-
   return rawValue
 }
 
 /**
  * @param {string} normalizedValue
- * @param {string} template
+ * @param {CompiledTemplate} tpl
  * @returns {string}
  */
-function trimTrailingPlaceholder(normalizedValue, template) {
-  const anchor = getTrailingPlaceholderAnchor(template)
-  if (!anchor) {
+function trimNormalizedTrailingPlaceholder(normalizedValue, tpl) {
+  if (!tpl.trailingNormalizedAnchor) {
     return normalizedValue
   }
-
-  const matchIndex = normalizedValue.lastIndexOf(anchor)
+  const matchIndex = normalizedValue.lastIndexOf(tpl.trailingNormalizedAnchor)
   if (matchIndex === -1) {
     return normalizedValue
   }
-
-  return normalizedValue.slice(0, matchIndex + anchor.length).trim()
+  return normalizedValue.slice(0, matchIndex + tpl.trailingNormalizedAnchor.length).trim()
 }
 
 /**
- * @param {string} normalizedValue
- * @param {string} template
- * @param {string} normalizedTemplate
- * @returns {string}
- */
-function normalizeValueForTemplate(normalizedValue, template, normalizedTemplate) {
-  const trimmedTemplate = template.trimEnd()
-  const trimmedValue = trimTrailingPlaceholder(normalizedValue, trimmedTemplate)
-  const parts = trimmedTemplate.split(PLACEHOLDER_TOKEN).map((part) => collapseWhitespace(part))
-
-  if (parts.length <= 1) {
-    return trimmedValue
-  }
-
-  if (matchesTemplateIgnoringPlaceholders(trimmedValue, parts)) {
-    return normalizedTemplate
-  }
-
-  return trimmedValue
-}
-
-/**
- * @param {string} normalizedValue
- * @param {string[]} parts
+ * @param {string} valueNoSpace
+ * @param {string[]} partsNoSpace
  * @returns {boolean}
  */
-function matchesTemplateIgnoringPlaceholders(normalizedValue, parts) {
-  const valueNoSpace = normalizedValue.replace(/\s+/g, '')
+function matchesPartsNoSpace(valueNoSpace, partsNoSpace) {
   let cursor = 0
-
-  for (const part of parts) {
-    if (!part) {
-      continue
-    }
-
-    const partNoSpace = part.replace(/\s+/g, '')
-    const index = valueNoSpace.indexOf(partNoSpace, cursor)
+  for (let i = 0; i < partsNoSpace.length; i++) {
+    const part = partsNoSpace[i]
+    const index = valueNoSpace.indexOf(part, cursor)
     if (index === -1) {
       return false
     }
-
-    cursor = index + partNoSpace.length
+    cursor = index + part.length
   }
-
   return true
 }
+
+/**
+ * Count how many structural anchors appear in normalizedValue.
+ * @param {string} normalizedValue
+ * @param {string[]|null} anchors
+ * @param {number} stopAt
+ * @returns {number}
+ */
+function countAnchorHits(normalizedValue, anchors, stopAt) {
+  if (!anchors || anchors.length === 0) {
+    return 0
+  }
+  let hits = 0
+  for (let i = 0; i < anchors.length; i++) {
+    if (normalizedValue.includes(anchors[i])) {
+      hits++
+      if (hits >= stopAt) {
+        return hits
+      }
+    }
+  }
+  return hits
+}
+
+// ---------------------------------------------------------------------------
+// Bounded LRU cache for bestSimilarityByTemplates
+// ---------------------------------------------------------------------------
+
+const MAX_SIMILARITY_CACHE_SIZE = 512
+const MAX_DIRECT_KEY_LENGTH = 65536
+
+/** @type {Map<string, TemplateSimilarityResult>} */
+const similarityCache = new Map()
+
+/**
+ * Fast collision-resistant cache key:
+ * - For strings <= 64KB, V8 caches internal string hashes in the string header on first
+ *   Map lookup (~0.002ms for 12KB) and verifies exact equality on hit.
+ * - For strings > 64KB, combines length + head/mid/tail slices + sampled FNV-1a 32-bit hash.
+ * @param {string} rawValue
+ * @returns {string}
+ */
+function makeCacheKey(rawValue) {
+  const len = rawValue.length
+  if (len <= MAX_DIRECT_KEY_LENGTH) {
+    return rawValue
+  }
+  let hash = 2166136261
+  const step = Math.max(1, len >> 9)
+  for (let i = 0; i < len; i += step) {
+    hash ^= rawValue.charCodeAt(i)
+    hash = Math.imul(hash, 16777619)
+  }
+  const mid = len >> 1
+  return `__lg:${len}:${hash >>> 0}:${rawValue.slice(0, 96)}:${rawValue.slice(mid, mid + 96)}:${rawValue.slice(-96)}`
+}
+
+/**
+ * @param {string} key
+ * @returns {TemplateSimilarityResult|undefined}
+ */
+function getCachedSimilarity(key) {
+  const hit = similarityCache.get(key)
+  if (!hit) {
+    return undefined
+  }
+  // Refresh LRU recency
+  similarityCache.delete(key)
+  similarityCache.set(key, hit)
+  return hit
+}
+
+/**
+ * @param {string} key
+ * @param {TemplateSimilarityResult} result
+ */
+function setCachedSimilarity(key, result) {
+  if (similarityCache.has(key)) {
+    similarityCache.delete(key)
+  } else if (similarityCache.size >= MAX_SIMILARITY_CACHE_SIZE) {
+    const oldestKey = similarityCache.keys().next().value
+    if (oldestKey !== undefined) {
+      similarityCache.delete(oldestKey)
+    }
+  }
+  similarityCache.set(key, result)
+}
+
+function clearSimilarityCache() {
+  similarityCache.clear()
+}
+
+/**
+ * @typedef {Object} TemplateSimilarityResult
+ * @property {number} bestScore
+ * @property {PromptId} [templateId]
+ * @property {'core'|'billing'|'context'} [kind]
+ * @property {string} maskedRaw
+ * @property {number} threshold
+ */
 
 /**
  * @param {unknown} value
@@ -449,35 +1055,168 @@ function matchesTemplateIgnoringPlaceholders(normalizedValue, parts) {
  */
 function bestSimilarityByTemplates(value) {
   const rawValue = typeof value === 'string' ? value : ''
-  const normalizedValue = normalizePrompt(rawValue)
-  let bestScore = 0
-  /** @type {PromptId|undefined} */
-  let bestTemplateId
-  let maskedRaw = normalizedValue
-
-  for (const [templateId, templateText] of promptEntries) {
-    const normalizedTemplate = normalizedPromptMap[templateId]
-    if (!normalizedTemplate) {
-      continue
-    }
-
-    const trimmedRawValue = trimRawValueByTrailingPlaceholder(rawValue, templateText)
-    const normalizedPreparedInput = normalizePrompt(trimmedRawValue)
-    const preparedValue = normalizeValueForTemplate(
-      normalizedPreparedInput,
-      templateText,
-      normalizedTemplate
-    )
-    const { score } = simple(preparedValue, normalizedTemplate, SYSTEM_PROMPT_THRESHOLD)
-
-    if (score > bestScore) {
-      bestScore = score
-      bestTemplateId = templateId
-      maskedRaw = preparedValue
+  if (!rawValue) {
+    return {
+      bestScore: 0,
+      templateId: undefined,
+      maskedRaw: '',
+      threshold: SYSTEM_PROMPT_THRESHOLD
     }
   }
 
-  return { bestScore, templateId: bestTemplateId, maskedRaw, threshold: SYSTEM_PROMPT_THRESHOLD }
+  const cacheKey = makeCacheKey(rawValue)
+  const cached = getCachedSimilarity(cacheKey)
+  if (cached) {
+    return { ...cached, threshold: SYSTEM_PROMPT_THRESHOLD }
+  }
+
+  const normalizedValue = normalizePrompt(rawValue)
+  if (!normalizedValue) {
+    return {
+      bestScore: 0,
+      templateId: undefined,
+      maskedRaw: '',
+      threshold: SYSTEM_PROMPT_THRESHOLD
+    }
+  }
+
+  // Fast path 1: O(1) exact normalized template match
+  const exactHit = exactNormalizedLookup.get(normalizedValue)
+  if (exactHit) {
+    const result = {
+      bestScore: 1,
+      templateId: exactHit.id,
+      kind: exactHit.kind,
+      maskedRaw: normalizedValue,
+      threshold: SYSTEM_PROMPT_THRESHOLD
+    }
+    setCachedSimilarity(cacheKey, result)
+    return result
+  }
+
+  // Fast path 2: x-anthropic-billing-header prefix
+  if (normalizedValue.toLowerCase().startsWith('x-anthropic-billing-header:')) {
+    const result = {
+      bestScore: 1,
+      templateId: 'claudeOtherSystemPrompt5',
+      kind: 'billing',
+      maskedRaw: normalizedPromptMap.claudeOtherSystemPrompt5,
+      threshold: SYSTEM_PROMPT_THRESHOLD
+    }
+    setCachedSimilarity(cacheKey, result)
+    return result
+  }
+
+  // Fast path 3: Lead phrase + structural anchors match (handles modern v2.1.x prompts & dynamic blocks in <0.02ms)
+  for (let i = 0; i < anchorCapableTemplates.length; i++) {
+    const tpl = anchorCapableTemplates[i]
+    const leads = tpl.normalizedLeads
+    let leadMatched = false
+    for (let j = 0; j < leads.length; j++) {
+      if (normalizedValue.startsWith(leads[j])) {
+        leadMatched = true
+        break
+      }
+    }
+    if (!leadMatched) {
+      continue
+    }
+    const hits = countAnchorHits(normalizedValue, tpl.normalizedAnchors, tpl.minAnchors)
+    if (hits >= tpl.minAnchors) {
+      const result = {
+        bestScore: 1,
+        templateId: tpl.id,
+        kind: tpl.kind,
+        maskedRaw: tpl.normalizedTemplate,
+        threshold: SYSTEM_PROMPT_THRESHOLD
+      }
+      setCachedSimilarity(cacheKey, result)
+      return result
+    }
+  }
+
+  // Fallback path: Pre-computed bigram histograms with single input histogram & upper-bound pruning
+  const baseNoSpace = stripWhitespace(normalizedValue)
+  const baseHist = buildBigramHistogram(baseNoSpace)
+
+  let bestScore = 0
+  /** @type {PromptId|undefined} */
+  let bestTemplateId
+  /** @type {'core'|'billing'|'context'|undefined} */
+  let bestKind
+  let maskedRaw = normalizedValue
+
+  for (let i = 0; i < compiledTemplates.length; i++) {
+    const tpl = compiledTemplates[i]
+
+    if (tpl.requiresAnchorForBigram) {
+      if (countAnchorHits(normalizedValue, tpl.normalizedAnchors, 1) === 0) {
+        continue
+      }
+    }
+
+    let candidateNormalized = normalizedValue
+    let candidateNoSpace = baseNoSpace
+    let candidateHist = baseHist
+
+    if (tpl.trailingRawAnchor) {
+      const trimmedRaw = trimRawByCompiledTrailingPlaceholder(rawValue, tpl)
+      if (trimmedRaw.length !== rawValue.length) {
+        candidateNormalized = normalizePrompt(trimmedRaw)
+      }
+      const trimmedNorm = trimNormalizedTrailingPlaceholder(candidateNormalized, tpl)
+      if (trimmedNorm.length !== candidateNormalized.length) {
+        candidateNormalized = trimmedNorm
+      }
+      if (candidateNormalized !== normalizedValue) {
+        candidateNoSpace = stripWhitespace(candidateNormalized)
+        candidateHist = null
+      }
+    }
+
+    if (tpl.hasPlaceholders && matchesPartsNoSpace(candidateNoSpace, tpl.partsNoSpace)) {
+      bestScore = 1
+      bestTemplateId = tpl.id
+      bestKind = tpl.kind
+      maskedRaw = tpl.normalizedTemplate
+      break
+    }
+
+    const candBigrams = Math.max(0, candidateNoSpace.length - 1)
+    const tplBigrams = tpl.hist.size
+    if (candBigrams === 0 || tplBigrams === 0) {
+      continue
+    }
+
+    // Mathematical Dice upper bound: 2 * min(|A|, |B|) / (|A| + |B|)
+    const minBigrams = candBigrams < tplBigrams ? candBigrams : tplBigrams
+    const maxPossible = (2 * minBigrams) / (candBigrams + tplBigrams)
+    if (maxPossible <= bestScore) {
+      continue
+    }
+
+    if (!candidateHist) {
+      candidateHist = buildBigramHistogram(candidateNoSpace)
+    }
+
+    const score = diceFromHistograms(candidateNoSpace, candidateHist, tpl.noSpace, tpl.hist)
+    if (score > bestScore) {
+      bestScore = score
+      bestTemplateId = tpl.id
+      bestKind = tpl.kind
+      maskedRaw = candidateNormalized
+    }
+  }
+
+  const result = {
+    bestScore,
+    templateId: bestTemplateId,
+    kind: bestKind,
+    maskedRaw,
+    threshold: SYSTEM_PROMPT_THRESHOLD
+  }
+  setCachedSimilarity(cacheKey, result)
+  return result
 }
 
 /**
@@ -491,21 +1230,15 @@ function normalizeSystemText(value) {
 
   const collapsed = collapseWhitespace(value)
 
-  for (const [promptId, template] of Object.entries(promptMap)) {
-    if (!template.includes(PLACEHOLDER_TOKEN)) {
-      continue
-    }
+  const exactHit = exactNormalizedLookup.get(collapsed)
+  if (exactHit) {
+    return exactHit.normalizedTemplate
+  }
 
-    const parts = template.split(PLACEHOLDER_TOKEN).map((part) => collapseWhitespace(part))
-    const pattern = parts.map((part) => (part ? escapeRegex(part) : '')).join('(.+?)')
-
-    if (!pattern) {
-      continue
-    }
-
-    const regex = new RegExp(`^${pattern}$`, 'i')
-    if (regex.test(collapsed)) {
-      return normalizedPromptMap[promptId]
+  for (let i = 0; i < compiledTemplates.length; i++) {
+    const tpl = compiledTemplates[i]
+    if (tpl.fullPlaceholderRegex && tpl.fullPlaceholderRegex.test(collapsed)) {
+      return tpl.normalizedTemplate
     }
   }
 
@@ -522,7 +1255,10 @@ function bestSimilarity(value) {
 }
 
 module.exports = {
+  PROMPT_DEFINITIONS,
+  promptCatalogByCategory,
   simple,
+  diceCoefficient,
   SYSTEM_PROMPT_THRESHOLD,
   promptMap,
   normalizePrompt,
@@ -530,5 +1266,6 @@ module.exports = {
   normalizedPromptEntries,
   bestSimilarityByTemplates,
   normalizeSystemText,
-  bestSimilarity
+  bestSimilarity,
+  clearSimilarityCache
 }

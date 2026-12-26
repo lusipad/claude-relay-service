@@ -1,5 +1,72 @@
 const crypto = require('crypto')
+const http = require('http')
+const https = require('https')
 const { mapToErrorCode } = require('./errorSanitizer')
+const {
+  DEFAULT_CLAUDE_CODE_USER_AGENT,
+  DEFAULT_ANTHROPIC_VERSION
+} = require('../services/claudeCodeHeadersService')
+
+const DEFAULT_CLAUDE_TEST_MODEL = 'claude-sonnet-4-6'
+
+// Persistent keep-alive agents for direct (non-proxy) axios upstream calls,
+// eliminating per-request TCP + TLS handshakes when ProxyHelper returns null.
+const directHttpsAgent = new https.Agent({
+  keepAlive: true,
+  maxSockets: 256,
+  maxFreeSockets: 64
+})
+
+const directHttpAgent = new http.Agent({
+  keepAlive: true,
+  maxSockets: 256,
+  maxFreeSockets: 64
+})
+
+function getDirectHttpsAgent() {
+  return directHttpsAgent
+}
+
+function getDirectHttpAgent() {
+  return directHttpAgent
+}
+
+// Parse Claude model generation/family (supports Claude 3.x, 4.x, 4.6, 5.x, and Fable)
+const MODERN_CLAUDE_MODEL_REGEX =
+  /claude-(opus|sonnet|haiku|fable)-(\d{1,2})(?:[.-](\d{1,2})(?!\d))?/i
+const LEGACY_CLAUDE_MODEL_REGEX =
+  /claude-(\d{1,2})(?:[.-](\d{1,2})(?!\d))?-(opus|sonnet|haiku|fable)/i
+
+/**
+ * Determine whether a Claude model ID natively supports adaptive thinking (`thinking.type = "adaptive"`).
+ * Claude 4.6+ (e.g. claude-opus-4-6, claude-sonnet-4-6) and all Claude 5.x / Fable models
+ * (claude-opus-5-6, claude-sonnet-5-6, claude-opus-5-5, claude-sonnet-5-5, claude-haiku-5-5, claude-fable-5-2)
+ * support adaptive thinking natively.
+ * @param {string} model
+ * @returns {boolean}
+ */
+function supportsAdaptiveThinking(model) {
+  if (typeof model !== 'string' || !model) {
+    return false
+  }
+  const lower = model.toLowerCase()
+  if (lower.includes('fable')) {
+    return true
+  }
+  const modernMatch = lower.match(MODERN_CLAUDE_MODEL_REGEX)
+  if (modernMatch) {
+    const major = parseInt(modernMatch[2], 10)
+    const minor = modernMatch[3] !== undefined ? parseInt(modernMatch[3], 10) : 0
+    return major >= 5 || (major === 4 && minor >= 6)
+  }
+  const legacyMatch = lower.match(LEGACY_CLAUDE_MODEL_REGEX)
+  if (legacyMatch) {
+    const major = parseInt(legacyMatch[1], 10)
+    const minor = legacyMatch[2] !== undefined ? parseInt(legacyMatch[2], 10) : 0
+    return major >= 5 || (major === 4 && minor >= 6)
+  }
+  return false
+}
 
 // 将原始错误信息映射为安全的标准错误码消息
 const sanitizeErrorMsg = (msg) => {
@@ -18,27 +85,41 @@ function randomHex(bytes = 32) {
 
 /**
  * 生成 Claude Code 风格的会话字符串
- * @returns {string} 会话字符串，格式: user_{64位hex}_account__session_{uuid}
+ * 默认使用 Claude Code v2.1.78+ JSON 格式，可通过 { legacy: true } 生成旧格式
+ * @param {object} [options]
+ * @param {boolean} [options.legacy=false]
+ * @returns {string}
  */
-function generateSessionString() {
+function generateSessionString(options = {}) {
   const hex64 = randomHex(32) // 32 bytes => 64 hex characters
   const uuid = crypto.randomUUID()
-  return `user_${hex64}_account__session_${uuid}`
+  if (options && options.legacy === true) {
+    return `user_${hex64}_account__session_${uuid}`
+  }
+  return JSON.stringify({
+    device_id: hex64,
+    account_uuid: '',
+    session_id: uuid
+  })
 }
 
 /**
- * 生成 Claude 测试请求体
+ * 生成 Claude 测试请求体（兼容 Claude 4.6 / 5.x thinking 与 output_config.effort）
  * @param {string} model - 模型名称
  * @param {object} options - 可选配置
- * @param {boolean} options.stream - 是否流式（默认false）
- * @param {string} options.prompt - 自定义提示词（默认 'hi'）
- * @param {number} options.maxTokens - 最大输出 token（默认 1000）
+ * @param {boolean} [options.stream] - 是否流式（默认false）
+ * @param {string} [options.prompt] - 自定义提示词（默认 'hi'）
+ * @param {number} [options.maxTokens] - 最大输出 token（默认 1000）
+ * @param {object} [options.thinking] - thinking 配置（enabled 或 adaptive）
+ * @param {string} [options.effort] - 推理强度（low | medium | high | max），写入 output_config.effort
  * @returns {object} 测试请求体
  */
-function createClaudeTestPayload(model = 'claude-sonnet-4-5-20250929', options = {}) {
-  const { stream, prompt = 'hi', maxTokens = 1000 } = options
+function createClaudeTestPayload(model = DEFAULT_CLAUDE_TEST_MODEL, options = {}) {
+  const { stream, prompt = 'hi', maxTokens = 1000, thinking, effort } = options
+  const effectiveModel = model || DEFAULT_CLAUDE_TEST_MODEL
+
   const payload = {
-    model,
+    model: effectiveModel,
     messages: [
       {
         role: 'user',
@@ -69,6 +150,25 @@ function createClaudeTestPayload(model = 'claude-sonnet-4-5-20250929', options =
     temperature: 1
   }
 
+  if (thinking && typeof thinking === 'object') {
+    if (thinking.type === 'adaptive' && !supportsAdaptiveThinking(effectiveModel)) {
+      const budgetTokens = Math.max(1024, maxTokens > 1024 ? maxTokens - 1 : 1024)
+      if (payload.max_tokens <= budgetTokens) {
+        payload.max_tokens = budgetTokens + 256
+      }
+      payload.thinking = { type: 'enabled', budget_tokens: budgetTokens }
+    } else if (thinking.type === 'adaptive') {
+      const { budget_tokens: _ignored, ...restThinking } = thinking
+      payload.thinking = restThinking
+    } else {
+      payload.thinking = { ...thinking }
+    }
+  }
+
+  if (typeof effort === 'string' && effort.trim()) {
+    payload.output_config = { effort: effort.trim() }
+  }
+
   if (stream) {
     payload.stream = true
   }
@@ -96,7 +196,7 @@ async function sendStreamTestRequest(options) {
     apiUrl,
     authorization,
     responseStream,
-    payload = createClaudeTestPayload('claude-sonnet-4-5-20250929', { stream: true }),
+    payload = createClaudeTestPayload(DEFAULT_CLAUDE_TEST_MODEL, { stream: true }),
     proxyAgent = null,
     timeout = 30000,
     extraHeaders = {},
@@ -144,8 +244,8 @@ async function sendStreamTestRequest(options) {
     data: payload,
     headers: {
       'Content-Type': 'application/json',
-      'anthropic-version': '2023-06-01',
-      'User-Agent': 'claude-cli/2.0.52 (external, cli)',
+      'anthropic-version': DEFAULT_ANTHROPIC_VERSION,
+      'User-Agent': DEFAULT_CLAUDE_CODE_USER_AGENT,
       ...(authorization ? { authorization } : {}),
       ...extraHeaders
     },
@@ -158,6 +258,9 @@ async function sendStreamTestRequest(options) {
     requestConfig.httpAgent = proxyAgent
     requestConfig.httpsAgent = proxyAgent
     requestConfig.proxy = false
+  } else {
+    requestConfig.httpAgent = directHttpAgent
+    requestConfig.httpsAgent = directHttpsAgent
   }
 
   try {
@@ -352,6 +455,10 @@ function extractErrorMessage(json, fallback) {
 }
 
 module.exports = {
+  DEFAULT_CLAUDE_TEST_MODEL,
+  supportsAdaptiveThinking,
+  getDirectHttpsAgent,
+  getDirectHttpAgent,
   randomHex,
   generateSessionString,
   createClaudeTestPayload,

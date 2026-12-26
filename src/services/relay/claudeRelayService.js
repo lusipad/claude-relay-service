@@ -1,3 +1,4 @@
+const crypto = require('crypto')
 const https = require('https')
 const zlib = require('zlib')
 const path = require('path')
@@ -15,7 +16,10 @@ const redis = require('../../models/redis')
 const ClaudeCodeValidator = require('../../validators/clients/claudeCodeValidator')
 const { formatDateWithTimezone } = require('../../utils/dateHelper')
 const requestIdentityService = require('../requestIdentityService')
-const { createClaudeTestPayload } = require('../../utils/testPayloadHelper')
+const {
+  createClaudeTestPayload,
+  DEFAULT_CLAUDE_TEST_MODEL
+} = require('../../utils/testPayloadHelper')
 const userMessageQueueService = require('../userMessageQueueService')
 const { isStreamWritable } = require('../../utils/streamHelper')
 const upstreamErrorHelper = require('../../utils/upstreamErrorHelper')
@@ -26,13 +30,27 @@ const {
   getPricingData
 } = require('../../utils/performanceOptimizer')
 
-// structuredClone polyfill for Node < 17
-const safeClone =
-  typeof structuredClone === 'function' ? structuredClone : (obj) => JSON.parse(JSON.stringify(obj))
+const RELAY_GENERATED_DEVICE_ID = crypto
+  .createHash('sha256')
+  .update('relay-generated-device')
+  .digest('hex')
+
+const PRIMARY_PRICING_FILE_PATH = path.join(__dirname, '../../../data/model_pricing.json')
+const FALLBACK_PRICING_FILE_PATH = path.join(
+  __dirname,
+  '../../../resources/model-pricing/model_prices_and_context_window.json'
+)
+
+const MODERN_CLAUDE_MODEL_REGEX =
+  /claude-(opus|sonnet|haiku|fable)-(\d{1,2})(?:[.-](\d{1,2})(?!\d))?/i
+const LEGACY_CLAUDE_MODEL_REGEX =
+  /claude-(\d{1,2})(?:[.-](\d{1,2})(?!\d))?-(opus|sonnet|haiku|fable)/i
+const CLAUDE_CODE_UA_CAPTURE_PATTERN = /^claude-cli\/[\d.]+(?:[-.][a-zA-Z0-9.-]+)?\s+\(/i
 
 class ClaudeRelayService {
   constructor() {
     this.claudeApiUrl = 'https://api.anthropic.com/v1/messages?beta=true'
+    this._parsedApiUrl = new URL(this.claudeApiUrl)
     // 🧹 内存优化：用于存储请求体字符串，避免闭包捕获
     this.bodyStore = new Map()
     this._bodyStoreIdCounter = 0
@@ -43,41 +61,78 @@ class ClaudeRelayService {
     this.toolNameSuffix = null
     this.toolNameSuffixGeneratedAt = 0
     this.toolNameSuffixTtlMs = 60 * 60 * 1000
+    this._pricingMissUntil = 0
+    this._unifiedUaCache = { value: null, expiresAt: 0 }
   }
 
-  // 🔧 根据模型ID和客户端传递的 anthropic-beta 获取最终的 header
-  _getBetaHeader(modelId, clientBetaHeader) {
-    const OAUTH_BETA = 'oauth-2025-04-20'
-    const CLAUDE_CODE_BETA = 'claude-code-20250219'
-    const INTERLEAVED_THINKING_BETA = 'interleaved-thinking-2025-05-14'
-    const TOOL_STREAMING_BETA = 'fine-grained-tool-streaming-2025-05-14'
-
-    const isHaikuModel = modelId && modelId.toLowerCase().includes('haiku')
-    const baseBetas = isHaikuModel
-      ? [OAUTH_BETA, INTERLEAVED_THINKING_BETA]
-      : [CLAUDE_CODE_BETA, OAUTH_BETA, INTERLEAVED_THINKING_BETA, TOOL_STREAMING_BETA]
-
-    const betaList = []
-    const seen = new Set()
-    const addBeta = (beta) => {
-      if (!beta || seen.has(beta)) {
-        return
+  /**
+   * Parse Claude model family & generation (supports Claude 3.x, 4.x, 4.6, 5.x, and Fable)
+   * @param {string|null|undefined} modelId
+   */
+  _parseClaudeModelCapabilities(modelId) {
+    if (typeof modelId !== 'string' || !modelId) {
+      return {
+        family: null,
+        major: null,
+        minor: 0,
+        supportsAdaptiveThinking: false,
+        isPre46Claude: false
       }
-      seen.add(beta)
-      betaList.push(beta)
     }
+    const lower = modelId.toLowerCase()
+    const modernMatch = lower.match(MODERN_CLAUDE_MODEL_REGEX)
+    if (modernMatch) {
+      const family = modernMatch[1]
+      const major = parseInt(modernMatch[2], 10)
+      const minor = modernMatch[3] !== undefined ? parseInt(modernMatch[3], 10) : 0
+      const supportsAdaptive = family === 'fable' || major >= 5 || (major === 4 && minor >= 6)
+      return {
+        family,
+        major,
+        minor,
+        supportsAdaptiveThinking: supportsAdaptive,
+        isPre46Claude: !supportsAdaptive
+      }
+    }
+    const legacyMatch = lower.match(LEGACY_CLAUDE_MODEL_REGEX)
+    if (legacyMatch) {
+      const major = parseInt(legacyMatch[1], 10)
+      const minor = legacyMatch[2] !== undefined ? parseInt(legacyMatch[2], 10) : 0
+      const family = legacyMatch[3]
+      const supportsAdaptive = family === 'fable' || major >= 5 || (major === 4 && minor >= 6)
+      return {
+        family,
+        major,
+        minor,
+        supportsAdaptiveThinking: supportsAdaptive,
+        isPre46Claude: !supportsAdaptive
+      }
+    }
+    if (lower.includes('fable')) {
+      return {
+        family: 'fable',
+        major: 5,
+        minor: 0,
+        supportsAdaptiveThinking: true,
+        isPre46Claude: false
+      }
+    }
+    return {
+      family: null,
+      major: null,
+      minor: 0,
+      supportsAdaptiveThinking: false,
+      isPre46Claude: false
+    }
+  }
 
-    baseBetas.forEach(addBeta)
-
-    if (clientBetaHeader) {
+  // 🔧 根据模型ID和客户端/路由传递的 anthropic-beta 获取最终的 header（保留全部合法客户端 beta 标志）
+  _getBetaHeader(modelId, clientBetaHeader, ...extraBetaSources) {
+    return claudeCodeHeadersService.buildClaudeBetaHeader(
+      modelId,
+      ...extraBetaSources,
       clientBetaHeader
-        .split(',')
-        .map((p) => p.trim())
-        .filter(Boolean)
-        .forEach(addBeta)
-    }
-
-    return betaList.join(',')
+    )
   }
 
   _buildStandardRateLimitMessage(resetTime) {
@@ -333,30 +388,53 @@ class ClaudeRelayService {
     }
 
     if (Array.isArray(body.tools)) {
-      body.tools.forEach((tool) => {
+      body.tools = body.tools.map((tool) => {
         if (tool && typeof tool.name === 'string') {
-          tool.name = transformName(tool.name)
+          const nextName = transformName(tool.name)
+          if (nextName !== tool.name) {
+            return { ...tool, name: nextName }
+          }
         }
+        return tool
       })
     }
 
     if (body.tool_choice && typeof body.tool_choice === 'object') {
       if (typeof body.tool_choice.name === 'string') {
-        body.tool_choice.name = transformName(body.tool_choice.name)
+        const nextName = transformName(body.tool_choice.name)
+        if (nextName !== body.tool_choice.name) {
+          body.tool_choice = { ...body.tool_choice, name: nextName }
+        }
       }
     }
 
     if (Array.isArray(body.messages)) {
-      body.messages.forEach((message) => {
+      let messagesChanged = false
+      const nextMessages = body.messages.map((message) => {
         const content = message?.content
-        if (Array.isArray(content)) {
-          content.forEach((block) => {
-            if (block?.type === 'tool_use' && typeof block.name === 'string') {
-              block.name = transformName(block.name)
-            }
-          })
+        if (!Array.isArray(content)) {
+          return message
         }
+        let contentChanged = false
+        const nextContent = content.map((block) => {
+          if (block?.type === 'tool_use' && typeof block.name === 'string') {
+            const nextName = transformName(block.name)
+            if (nextName !== block.name) {
+              contentChanged = true
+              return { ...block, name: nextName }
+            }
+          }
+          return block
+        })
+        if (contentChanged) {
+          messagesChanged = true
+          return { ...message, content: nextContent }
+        }
+        return message
       })
+      if (messagesChanged) {
+        body.messages = nextMessages
+      }
     }
 
     return reverseMap.size > 0 ? reverseMap : null
@@ -555,6 +633,9 @@ class ClaudeRelayService {
         `📤 Processing API request for key: ${apiKeyData.name || apiKeyData.id}, account: ${accountId} (${accountType})${sessionHash ? `, session: ${sessionHash}` : ''}`
       )
 
+      // 获取账户信息（供队列并发配置及后续处理复用，避免单次请求重复读取 Redis 3~5 次）
+      let account = await claudeAccountService.getAccount(accountId)
+
       // 📬 用户消息队列处理：如果是用户消息请求，需要获取队列锁
       if (userMessageQueueService.isUserMessageRequest(requestBody)) {
         // 校验 accountId 非空，避免空值污染队列锁键
@@ -562,10 +643,8 @@ class ClaudeRelayService {
           logger.error('❌ accountId missing for queue lock in relayRequest')
           throw new Error('accountId missing for queue lock')
         }
-        // 获取账户信息以检查账户级串行队列配置
-        const accountForQueue = await claudeAccountService.getAccount(accountId)
-        const accountConfig = accountForQueue
-          ? { maxConcurrency: parseInt(accountForQueue.maxConcurrency || '0', 10) }
+        const accountConfig = account
+          ? { maxConcurrency: parseInt(account.maxConcurrency || '0', 10) }
           : null
         const queueResult = await userMessageQueueService.acquireQueueLock(
           accountId,
@@ -623,10 +702,7 @@ class ClaudeRelayService {
         }
       }
 
-      // 获取账户信息
-      let account = await claudeAccountService.getAccount(accountId)
-
-      if (isOpusModelRequest) {
+      if (isOpusModelRequest && account?.opusRateLimitEndAt) {
         await claudeAccountService.clearExpiredOpusRateLimit(accountId)
         account = await claudeAccountService.getAccount(accountId)
       }
@@ -670,8 +746,8 @@ class ClaudeRelayService {
       bodyStoreIdNonStream = ++this._bodyStoreIdCounter
       this.bodyStore.set(bodyStoreIdNonStream, originalBodyString)
 
-      // 获取代理配置
-      const proxyAgent = await this._getProxyAgent(accountId)
+      // 获取代理配置（直接复用已加载的 account）
+      const proxyAgent = await this._getProxyAgent(accountId, account)
 
       // 设置客户端断开监听器
       const handleClientDisconnect = () => {
@@ -689,6 +765,7 @@ class ClaudeRelayService {
         clientResponse.once('close', handleClientDisconnect)
       }
 
+      let initialAttemptConsumed = false
       const makeRequestWithRetries = async (requestOptions) => {
         const maxRetries = this._shouldRetryOn403(accountType) ? 2 : 0
         let retryCount = 0
@@ -696,13 +773,18 @@ class ClaudeRelayService {
         let shouldRetry = false
 
         do {
-          // 🧹 每次重试从 bodyStore 解析新对象，避免闭包捕获
+          // 首次调用直接使用 processedBody，仅在重试时从 bodyStore 反序列化新对象
           let retryRequestBody
-          try {
-            retryRequestBody = JSON.parse(this.bodyStore.get(bodyStoreIdNonStream))
-          } catch (parseError) {
-            logger.error(`❌ Failed to parse body for retry: ${parseError.message}`)
-            throw new Error(`Request body parse failed: ${parseError.message}`)
+          if (!initialAttemptConsumed) {
+            initialAttemptConsumed = true
+            retryRequestBody = processedBody
+          } else {
+            try {
+              retryRequestBody = JSON.parse(this.bodyStore.get(bodyStoreIdNonStream))
+            } catch (parseError) {
+              logger.error(`❌ Failed to parse body for retry: ${parseError.message}`)
+              throw new Error(`Request body parse failed: ${parseError.message}`)
+            }
           }
           response = await this._makeClaudeRequest(
             retryRequestBody,
@@ -714,7 +796,10 @@ class ClaudeRelayService {
               upstreamRequest = req
             },
             {
+              ...options,
               ...requestOptions,
+              account,
+              bodyStoreId: bodyStoreIdNonStream,
               isRealClaudeCodeRequest
             }
           )
@@ -1040,12 +1125,8 @@ class ClaudeRelayService {
           )
         }
 
-        // 只有真实的 Claude Code 请求才更新 headers
-        if (
-          clientHeaders &&
-          Object.keys(clientHeaders).length > 0 &&
-          this.isRealClaudeCodeRequest(requestBody)
-        ) {
+        // 只有真实的 Claude Code 请求才更新 headers（直接复用前置判定结果，避免重复计算相似度）
+        if (clientHeaders && Object.keys(clientHeaders).length > 0 && isRealClaudeCodeRequest) {
           await claudeCodeHeadersService.storeAccountHeaders(accountId, clientHeaders)
         }
       }
@@ -1110,10 +1191,51 @@ class ClaudeRelayService {
   }
 
   // 🔧 修补孤立的 tool_use（缺少对应 tool_result）
-  // 客户端在长对话中可能截断历史消息，导致 tool_use 丢失对应的 tool_result，
-  // 上游 Claude API 严格校验每个 tool_use 必须紧跟 tool_result，否则返回 400。
+  // 快速只读预检：99.9% 的正常请求不存在孤立 tool_use，直接原样返回以实现零拷贝
   _patchOrphanedToolUse(messages) {
     if (!Array.isArray(messages) || messages.length === 0) {
+      return messages
+    }
+
+    // Fast read-only scan: check whether any assistant tool_use lacks a matching next user tool_result
+    let hasOrphan = false
+    let pendingCount = 0
+    const pendingSet = new Set()
+
+    for (let i = 0; i < messages.length; i++) {
+      const message = messages[i]
+      if (!message || !Array.isArray(message.content)) {
+        continue
+      }
+      if (message.role === 'assistant') {
+        if (pendingCount > 0) {
+          hasOrphan = true
+          break
+        }
+        for (let j = 0; j < message.content.length; j++) {
+          const part = message.content[j]
+          if (part?.type === 'tool_use' && typeof part.id === 'string') {
+            pendingSet.add(part.id)
+            pendingCount++
+          }
+        }
+      } else if (message.role === 'user' && pendingCount > 0) {
+        for (let j = 0; j < message.content.length; j++) {
+          const part = message.content[j]
+          if (part?.type === 'tool_result' && typeof part.tool_use_id === 'string') {
+            if (pendingSet.delete(part.tool_use_id)) {
+              pendingCount--
+            }
+          }
+        }
+        if (pendingCount > 0) {
+          hasOrphan = true
+          break
+        }
+      }
+    }
+
+    if (!hasOrphan && pendingCount === 0) {
       return messages
     }
 
@@ -1170,7 +1292,12 @@ class ClaudeRelayService {
           logger.warn(
             `🔧 Patched ${missing.length} missing tool_result(s) in user message: ${missing.join(', ')}`
           )
-          message.content = [...synthetic, ...message.content]
+          patched.push({
+            ...message,
+            content: [...synthetic, ...message.content]
+          })
+          pendingToolUseIds.length = 0
+          continue
         }
 
         pendingToolUseIds.length = 0
@@ -1192,37 +1319,32 @@ class ClaudeRelayService {
     return patched
   }
 
-  // 🔄 处理请求体
+  // 🔄 处理请求体（采用 Copy-on-Write 浅拷贝策略，避免在热路径对数 MB 消息历史执行深拷贝）
   _processRequestBody(body, account = null, isRealClaudeCodeOverride = undefined) {
-    if (!body) {
+    if (!body || typeof body !== 'object') {
       return body
     }
 
-    // 使用 safeClone 替代 JSON.parse(JSON.stringify()) 提升性能
-    const processedBody = safeClone(body)
+    const processedBody = { ...body }
 
-    processedBody.messages = this._patchOrphanedToolUse(processedBody.messages)
+    if (Array.isArray(processedBody.messages)) {
+      processedBody.messages = this._patchOrphanedToolUse(processedBody.messages)
+    }
 
-    // 验证并限制max_tokens参数
+    // 验证并限制 max_tokens 参数
     this._validateAndLimitMaxTokens(processedBody)
 
-    // 移除cache_control中的ttl字段
+    // 按需移除 cache_control 中的 ttl 字段（Copy-on-Write）
     this._stripTtlFromCacheControl(processedBody)
 
     // 判断是否是真实的 Claude Code 请求
-    // 优先使用调用方传入的值（基于 UA + system prompt 综合判断），
-    // 解决原逻辑中仅凭 system prompt 相似度判断导致的不一致问题
     const isRealClaudeCode =
       isRealClaudeCodeOverride !== undefined
         ? isRealClaudeCodeOverride
         : this.isRealClaudeCodeRequest(processedBody)
 
-    // 如果不是真实的 Claude Code 请求，需要处理 system prompt
-    // 策略：将原始 system prompt 迁移至 messages，system 仅保留 Claude Code 标识
-    // 原因：Anthropic 基于 system 参数内容检测第三方应用，仅前置追加 Claude Code 提示词
-    //       无法通过检测，因为后续内容仍为非 Claude Code 格式
+    // 非 Claude Code 客户端：将原始 system 迁移至 messages 开头，并将 system 设为标准 Claude Code 提示词块数组
     if (!isRealClaudeCode) {
-      // 提取原始 system prompt 文本
       let originalSystemText = ''
       if (typeof processedBody.system === 'string') {
         originalSystemText = processedBody.system
@@ -1233,11 +1355,15 @@ class ClaudeRelayService {
           .join('\n\n')
       }
 
-      // 将 system 替换为 Claude Code 标准提示词
-      processedBody.system = this.claudeCodeSystemPrompt
+      // 使用与现代 Claude Code v2.1.x 一致的数组块格式（支持 Prompt Caching 且不与下方 systemPrompt 注入冲突）
+      processedBody.system = [
+        {
+          type: 'text',
+          text: this.claudeCodeSystemPrompt,
+          cache_control: { type: 'ephemeral' }
+        }
+      ]
 
-      // 将原始 system prompt 作为 user/assistant 消息对注入到 messages 开头
-      // 模型仍通过 messages 接收完整指令，保留客户端功能
       if (originalSystemText && originalSystemText.trim()) {
         const instructionMessage = {
           role: 'user',
@@ -1252,28 +1378,24 @@ class ClaudeRelayService {
           role: 'assistant',
           content: [{ type: 'text', text: 'Understood. I will follow these instructions.' }]
         }
-        if (!Array.isArray(processedBody.messages)) {
-          processedBody.messages = []
-        }
-        processedBody.messages.unshift(instructionMessage, ackMessage)
+        const baseMessages = Array.isArray(processedBody.messages) ? processedBody.messages : []
+        processedBody.messages = [instructionMessage, ackMessage, ...baseMessages]
       }
-    }
 
-    // 如果不是真实的 Claude Code 请求且缺少 metadata.user_id，注入合法的 user_id
-    // 非 Claude Code 客户端通常不发送 metadata，补全后避免上游检测到缺失
-    if (!isRealClaudeCode) {
-      if (!processedBody.metadata || typeof processedBody.metadata !== 'object') {
-        processedBody.metadata = {}
-      }
-      if (!processedBody.metadata.user_id || typeof processedBody.metadata.user_id !== 'string') {
-        const crypto = require('crypto')
-        const deviceId = crypto.createHash('sha256').update('relay-generated-device').digest('hex')
-        const sessionId = crypto.randomUUID()
-        processedBody.metadata.user_id = JSON.stringify({
-          device_id: deviceId,
-          account_uuid: '',
-          session_id: sessionId
-        })
+      // 补全合法的 Claude Code v2.1.78+ JSON 格式 metadata.user_id（复用预计算的设备指纹哈希）
+      const existingMetadata =
+        processedBody.metadata && typeof processedBody.metadata === 'object'
+          ? processedBody.metadata
+          : {}
+      if (!existingMetadata.user_id || typeof existingMetadata.user_id !== 'string') {
+        processedBody.metadata = {
+          ...existingMetadata,
+          user_id: JSON.stringify({
+            device_id: RELAY_GENERATED_DEVICE_ID,
+            account_uuid: '',
+            session_id: crypto.randomUUID()
+          })
+        }
       }
     }
 
@@ -1282,42 +1404,38 @@ class ClaudeRelayService {
 
     this._enforceCacheControlLimit(processedBody)
 
-    // 处理原有的系统提示（如果配置了）
+    // 处理配置的额外系统提示（如果存在）
     if (this.systemPrompt && this.systemPrompt.trim()) {
-      const systemPrompt = {
+      const systemPromptBlock = {
         type: 'text',
         text: this.systemPrompt
       }
 
-      // 经过上面的处理，system 现在应该总是数组格式
-      if (processedBody.system && Array.isArray(processedBody.system)) {
-        // 不要重复添加相同的系统提示
+      if (Array.isArray(processedBody.system)) {
         const hasSystemPrompt = processedBody.system.some(
-          (item) => item && item.text && item.text === this.systemPrompt
+          (item) => item && item.text === this.systemPrompt
         )
         if (!hasSystemPrompt) {
-          processedBody.system.push(systemPrompt)
+          processedBody.system = [...processedBody.system, systemPromptBlock]
+        }
+      } else if (typeof processedBody.system === 'string' && processedBody.system.trim()) {
+        if (processedBody.system !== this.systemPrompt) {
+          processedBody.system = [{ type: 'text', text: processedBody.system }, systemPromptBlock]
         }
       } else {
-        // 理论上不应该走到这里，但为了安全起见
-        processedBody.system = [systemPrompt]
+        processedBody.system = [systemPromptBlock]
       }
-    } else {
-      // 如果没有配置系统提示，且system字段为空，则删除它
-      if (processedBody.system && Array.isArray(processedBody.system)) {
-        const hasValidContent = processedBody.system.some(
-          (item) => item && item.text && item.text.trim()
-        )
-        if (!hasValidContent) {
-          delete processedBody.system
-        }
+    } else if (Array.isArray(processedBody.system)) {
+      const hasValidContent = processedBody.system.some(
+        (item) => item && typeof item.text === 'string' && item.text.trim()
+      )
+      if (!hasValidContent) {
+        delete processedBody.system
       }
     }
 
-    // Claude API只允许temperature或top_p其中之一，优先使用temperature
-    if (processedBody.top_p !== undefined && processedBody.top_p !== null) {
-      delete processedBody.top_p
-    }
+    // 规范化 Claude 4.6 / 5.x thinking、effort 与采样参数（temperature / top_p / top_k）
+    this._normalizeThinkingAndSamplingParams(processedBody)
 
     // 处理统一的客户端标识
     if (account && account.useUnifiedClientId === 'true' && account.unifiedClientId) {
@@ -1327,7 +1445,89 @@ class ClaudeRelayService {
     return processedBody
   }
 
-  // 🔄 替换请求中的客户端标识
+  // 🧠 规范化 Claude 4.6 / 5.x thinking（enabled / adaptive）、output_config.effort 与采样参数
+  _normalizeThinkingAndSamplingParams(processedBody) {
+    // 1. 将顶层 effort 规范化到 Anthropic 标准位置 output_config.effort，避免上游返回 400 Extra inputs
+    if (processedBody.effort !== undefined) {
+      const rawEffort = processedBody.effort
+      delete processedBody.effort
+      if (typeof rawEffort === 'string' && rawEffort.trim()) {
+        const existingOutputConfig =
+          processedBody.output_config && typeof processedBody.output_config === 'object'
+            ? processedBody.output_config
+            : {}
+        if (existingOutputConfig.effort === undefined) {
+          processedBody.output_config = {
+            ...existingOutputConfig,
+            effort: rawEffort.trim()
+          }
+        }
+      }
+    }
+
+    // 2. 处理 thinking (adaptive / enabled) 与采样参数冲突
+    if (processedBody.thinking && typeof processedBody.thinking === 'object') {
+      const caps = this._parseClaudeModelCapabilities(processedBody.model)
+
+      if (processedBody.thinking.type === 'adaptive') {
+        if (caps.isPre46Claude) {
+          // 4.5 及更早的 Claude 模型不支持 adaptive，自动降级为 enabled + budget_tokens
+          const maxTok =
+            typeof processedBody.max_tokens === 'number' ? processedBody.max_tokens : 8192
+          if (maxTok > 1024) {
+            processedBody.thinking = {
+              type: 'enabled',
+              budget_tokens: Math.min(16000, maxTok - 1)
+            }
+          } else {
+            delete processedBody.thinking
+          }
+        } else if (processedBody.thinking.budget_tokens !== undefined) {
+          // adaptive 模式不允许携带 budget_tokens
+          const { budget_tokens: _ignored, ...restThinking } = processedBody.thinking
+          processedBody.thinking = restThinking
+        }
+      }
+
+      const isThinkingActive =
+        processedBody.thinking &&
+        (processedBody.thinking.type === 'enabled' || processedBody.thinking.type === 'adaptive')
+
+      if (isThinkingActive) {
+        delete processedBody.top_p
+        delete processedBody.top_k
+        if (processedBody.temperature !== undefined && processedBody.temperature !== 1) {
+          delete processedBody.temperature
+        }
+        if (
+          processedBody.thinking.type === 'enabled' &&
+          typeof processedBody.thinking.budget_tokens === 'number' &&
+          typeof processedBody.max_tokens === 'number' &&
+          processedBody.max_tokens > 1024 &&
+          processedBody.max_tokens <= processedBody.thinking.budget_tokens
+        ) {
+          processedBody.thinking = {
+            ...processedBody.thinking,
+            budget_tokens: processedBody.max_tokens - 1
+          }
+        }
+        return
+      }
+    }
+
+    // 3. 非 thinking 模式：Claude 4.x / 5.x 不允许同时传 temperature 与 top_p；单独传 top_p 时予以保留
+    if (processedBody.top_p === null) {
+      delete processedBody.top_p
+    } else if (
+      processedBody.temperature !== undefined &&
+      processedBody.temperature !== null &&
+      processedBody.top_p !== undefined
+    ) {
+      delete processedBody.top_p
+    }
+  }
+
+  // 🔄 替换请求中的客户端标识（Copy-on-Write，不污染调用方 metadata 引用）
   _replaceClientId(body, unifiedClientId) {
     if (!body?.metadata?.user_id || !unifiedClientId) {
       return
@@ -1338,11 +1538,15 @@ class ClaudeRelayService {
       return
     }
 
-    body.metadata.user_id = metadataUserIdHelper.build({
+    const nextUserId = metadataUserIdHelper.build({
       ...parsed,
       deviceId: unifiedClientId
     })
-    logger.info(`🔄 Replaced client ID with unified ID: ${body.metadata.user_id}`)
+    body.metadata = {
+      ...body.metadata,
+      user_id: nextUserId
+    }
+    logger.info(`🔄 Replaced client ID with unified ID: ${nextUserId}`)
   }
 
   // 🧹 移除 billing header 系统提示元素
@@ -1360,6 +1564,16 @@ class ClaudeRelayService {
     }
 
     if (Array.isArray(processedBody.system)) {
+      const hasBilling = processedBody.system.some(
+        (item) =>
+          item &&
+          item.type === 'text' &&
+          typeof item.text === 'string' &&
+          item.text.trim().startsWith('x-anthropic-billing-header')
+      )
+      if (!hasBilling) {
+        return
+      }
       const originalLength = processedBody.system.length
       processedBody.system = processedBody.system.filter(
         (item) =>
@@ -1370,52 +1584,50 @@ class ClaudeRelayService {
             item.text.trim().startsWith('x-anthropic-billing-header')
           )
       )
-      if (processedBody.system.length < originalLength) {
-        logger.debug(
-          `🧹 Removed ${originalLength - processedBody.system.length} billing header element(s) from system array`
-        )
-      }
+      logger.debug(
+        `🧹 Removed ${originalLength - processedBody.system.length} billing header element(s) from system array`
+      )
     }
   }
 
-  // 🔢 验证并限制max_tokens参数
+  // 🔢 验证并限制 max_tokens 参数
   _validateAndLimitMaxTokens(body) {
     if (!body || !body.max_tokens) {
       return
     }
 
     try {
-      // 使用缓存的定价数据
-      const pricingFilePath = path.join(__dirname, '../../data/model_pricing.json')
-      const pricingData = getPricingData(pricingFilePath)
-
-      if (!pricingData) {
-        logger.warn('⚠️ Model pricing file not found, skipping max_tokens validation')
+      const now = Date.now()
+      if (this._pricingMissUntil > now) {
         return
       }
 
-      const model = body.model || 'claude-sonnet-4-20250514'
+      const pricingData =
+        getPricingData(PRIMARY_PRICING_FILE_PATH) || getPricingData(FALLBACK_PRICING_FILE_PATH)
 
-      // 查找对应模型的配置
+      if (!pricingData) {
+        // 负向冷却 60 秒，避免文件缺失时每个请求都同步访问磁盘并刷 warn 日志
+        this._pricingMissUntil = now + 60000
+        logger.debug('⚠️ Model pricing file not found, skipping max_tokens validation')
+        return
+      }
+
+      const model = body.model || DEFAULT_CLAUDE_TEST_MODEL
       const modelConfig = pricingData[model]
 
       if (!modelConfig) {
-        // 如果找不到模型配置，直接透传客户端参数，不进行任何干预
-        logger.info(
+        // 新模型（如 claude-opus-5-6 / claude-sonnet-5-6 / claude-fable-5-2）直接透传参数
+        logger.debug(
           `📝 Model ${model} not found in pricing file, passing through client parameters without modification`
         )
         return
       }
 
-      // 获取模型的最大token限制
       const maxLimit = modelConfig.max_tokens || modelConfig.max_output_tokens
-
       if (!maxLimit) {
-        logger.debug(`🔍 No max_tokens limit found for model ${model}, skipping validation`)
         return
       }
 
-      // 检查并调整max_tokens
       if (body.max_tokens > maxLimit) {
         logger.warn(
           `⚠️ max_tokens ${body.max_tokens} exceeds limit ${maxLimit} for model ${model}, adjusting to ${maxLimit}`
@@ -1424,45 +1636,74 @@ class ClaudeRelayService {
       }
     } catch (error) {
       logger.error('❌ Failed to validate max_tokens from pricing file:', error)
-      // 如果文件读取失败，不进行校验，让请求继续处理
     }
   }
 
-  // 🧹 移除TTL字段
+  // 🧹 移除 TTL 字段（Copy-on-Write：无 ttl 时零对象分配）
   _stripTtlFromCacheControl(body) {
     if (!body || typeof body !== 'object') {
       return
     }
 
-    const processContentArray = (contentArray) => {
+    const stripArray = (contentArray) => {
       if (!Array.isArray(contentArray)) {
-        return
+        return contentArray
       }
-
-      contentArray.forEach((item) => {
-        if (item && typeof item === 'object' && item.cache_control) {
-          if (item.cache_control.ttl) {
-            delete item.cache_control.ttl
-            logger.debug('🧹 Removed ttl from cache_control')
-          }
+      let changed = false
+      for (let i = 0; i < contentArray.length; i++) {
+        if (contentArray[i]?.cache_control?.ttl !== undefined) {
+          changed = true
+          break
         }
+      }
+      if (!changed) {
+        return contentArray
+      }
+      return contentArray.map((item) => {
+        if (item && typeof item === 'object' && item.cache_control?.ttl !== undefined) {
+          const { ttl: _removed, ...restCacheControl } = item.cache_control
+          logger.debug('🧹 Removed ttl from cache_control')
+          return { ...item, cache_control: restCacheControl }
+        }
+        return item
       })
     }
 
     if (Array.isArray(body.system)) {
-      processContentArray(body.system)
+      body.system = stripArray(body.system)
     }
 
     if (Array.isArray(body.messages)) {
-      body.messages.forEach((message) => {
-        if (message && Array.isArray(message.content)) {
-          processContentArray(message.content)
+      let messagesChanged = false
+      for (let i = 0; i < body.messages.length; i++) {
+        const content = body.messages[i]?.content
+        if (Array.isArray(content)) {
+          for (let j = 0; j < content.length; j++) {
+            if (content[j]?.cache_control?.ttl !== undefined) {
+              messagesChanged = true
+              break
+            }
+          }
         }
-      })
+        if (messagesChanged) {
+          break
+        }
+      }
+      if (messagesChanged) {
+        body.messages = body.messages.map((message) => {
+          if (message && Array.isArray(message.content)) {
+            const nextContent = stripArray(message.content)
+            if (nextContent !== message.content) {
+              return { ...message, content: nextContent }
+            }
+          }
+          return message
+        })
+      }
     }
   }
 
-  // ⚖️ 限制带缓存控制的内容数量
+  // ⚖️ 限制带缓存控制的内容数量（Copy-on-Write：<=4 个块时纯只读计数零拷贝）
   _enforceCacheControlLimit(body) {
     const MAX_CACHE_CONTROL_BLOCKS = 4
 
@@ -1470,91 +1711,61 @@ class ClaudeRelayService {
       return
     }
 
-    const countCacheControlBlocks = () => {
-      let total = 0
-
-      if (Array.isArray(body.messages)) {
-        body.messages.forEach((message) => {
-          if (!message || !Array.isArray(message.content)) {
-            return
-          }
-          message.content.forEach((item) => {
-            if (item && item.cache_control) {
-              total += 1
+    let total = 0
+    if (Array.isArray(body.messages)) {
+      for (let i = 0; i < body.messages.length; i++) {
+        const content = body.messages[i]?.content
+        if (Array.isArray(content)) {
+          for (let j = 0; j < content.length; j++) {
+            if (content[j]?.cache_control) {
+              total++
             }
-          })
-        })
-      }
-
-      if (Array.isArray(body.system)) {
-        body.system.forEach((item) => {
-          if (item && item.cache_control) {
-            total += 1
-          }
-        })
-      }
-
-      return total
-    }
-
-    // 只移除 cache_control 属性，保留内容本身，避免丢失用户消息
-    const removeCacheControlFromMessages = () => {
-      if (!Array.isArray(body.messages)) {
-        return false
-      }
-
-      for (let messageIndex = 0; messageIndex < body.messages.length; messageIndex += 1) {
-        const message = body.messages[messageIndex]
-        if (!message || !Array.isArray(message.content)) {
-          continue
-        }
-
-        for (let contentIndex = 0; contentIndex < message.content.length; contentIndex += 1) {
-          const contentItem = message.content[contentIndex]
-          if (contentItem && contentItem.cache_control) {
-            // 只删除 cache_control 属性，保留内容
-            delete contentItem.cache_control
-            return true
           }
         }
       }
-
-      return false
     }
-
-    // 只移除 cache_control 属性，保留 system 内容
-    const removeCacheControlFromSystem = () => {
-      if (!Array.isArray(body.system)) {
-        return false
-      }
-
-      for (let index = 0; index < body.system.length; index += 1) {
-        const systemItem = body.system[index]
-        if (systemItem && systemItem.cache_control) {
-          // 只删除 cache_control 属性，保留内容
-          delete systemItem.cache_control
-          return true
+    if (Array.isArray(body.system)) {
+      for (let i = 0; i < body.system.length; i++) {
+        if (body.system[i]?.cache_control) {
+          total++
         }
       }
-
-      return false
     }
 
-    let total = countCacheControlBlocks()
+    if (total <= MAX_CACHE_CONTROL_BLOCKS) {
+      return
+    }
 
-    while (total > MAX_CACHE_CONTROL_BLOCKS) {
-      // 优先从 messages 中移除 cache_control，再从 system 中移除
-      if (removeCacheControlFromMessages()) {
-        total -= 1
-        continue
-      }
+    let toRemove = total - MAX_CACHE_CONTROL_BLOCKS
 
-      if (removeCacheControlFromSystem()) {
-        total -= 1
-        continue
-      }
+    if (toRemove > 0 && Array.isArray(body.messages)) {
+      body.messages = body.messages.map((message) => {
+        if (toRemove <= 0 || !message || !Array.isArray(message.content)) {
+          return message
+        }
+        let msgChanged = false
+        const nextContent = message.content.map((item) => {
+          if (toRemove > 0 && item && item.cache_control) {
+            toRemove--
+            msgChanged = true
+            const { cache_control: _removed, ...restItem } = item
+            return restItem
+          }
+          return item
+        })
+        return msgChanged ? { ...message, content: nextContent } : message
+      })
+    }
 
-      break
+    if (toRemove > 0 && Array.isArray(body.system)) {
+      body.system = body.system.map((systemItem) => {
+        if (toRemove > 0 && systemItem && systemItem.cache_control) {
+          toRemove--
+          const { cache_control: _removed, ...restItem } = systemItem
+          return restItem
+        }
+        return systemItem
+      })
     }
   }
 
@@ -1641,13 +1852,22 @@ class ClaudeRelayService {
 
     let toolNameMap = null
     if (!isRealClaudeCode) {
+      // Ensure we do not mutate the shared processedBody object in place before tool renaming
+      if (requestPayload === body) {
+        requestPayload = { ...requestPayload }
+      }
       toolNameMap = this._transformToolNamesInRequestBody(requestPayload, {
         useRandomizedToolNames: requestOptions.useRandomizedToolNames === true
       })
     }
 
-    // 序列化请求体，计算 content-length
-    const bodyString = JSON.stringify(requestPayload)
+    // 序列化请求体（若 requestPayload 未发生任何引用变更且已存在于 bodyStore，直接复用已序列化字符串避免双倍 JSON.stringify）
+    const cachedBodyString =
+      requestPayload === body &&
+      !toolNameMap &&
+      requestOptions.bodyStoreId &&
+      this.bodyStore.get(requestOptions.bodyStoreId)
+    const bodyString = cachedBodyString || JSON.stringify(requestPayload)
     const contentLength = Buffer.byteLength(bodyString, 'utf8')
 
     // 构建最终请求头（包含认证、版本、User-Agent、Beta 等）
@@ -1670,8 +1890,9 @@ class ClaudeRelayService {
     // 必须在 spread 后覆盖回 identity，因为 https.request 的手动解压只支持 gzip/deflate
     headers['accept-encoding'] = 'identity'
 
-    // 使用统一 User-Agent 或客户端提供的，最后使用默认值
-    const userAgent = unifiedUA || headers['user-agent'] || 'claude-cli/1.0.119 (external, cli)'
+    // 使用统一 User-Agent 或客户端提供的，最后使用现代 Claude Code v2.1.x 默认值
+    const userAgent =
+      unifiedUA || headers['user-agent'] || claudeCodeHeadersService.DEFAULT_CLAUDE_CODE_USER_AGENT
     const acceptHeader = headers['accept'] || 'application/json'
     delete headers['user-agent']
     delete headers['accept']
@@ -1680,10 +1901,23 @@ class ClaudeRelayService {
 
     logger.debug(`🔗 Request User-Agent: ${headers['User-Agent']}`)
 
-    // 根据模型和客户端传递的 anthropic-beta 动态设置 header
+    // 根据模型、路由选项和客户端传递的 anthropic-beta 动态合并 header（不剥离客户端合法 beta 标志）
     const modelId = requestPayload?.model || body?.model
     const clientBetaHeader = this._getHeaderValueCaseInsensitive(clientHeaders, 'anthropic-beta')
-    headers['anthropic-beta'] = this._getBetaHeader(modelId, clientBetaHeader)
+    let effortBeta = null
+    if (requestPayload?.output_config?.effort) {
+      const caps = this._parseClaudeModelCapabilities(modelId)
+      if (caps.major === 4 && caps.minor === 5) {
+        effortBeta = claudeCodeHeadersService.ANTHROPIC_BETA_FLAGS.EFFORT
+      }
+    }
+    headers['anthropic-beta'] = this._getBetaHeader(
+      modelId,
+      clientBetaHeader,
+      requestOptions.betaHeader,
+      finalHeaders['anthropic-beta'],
+      effortBeta
+    )
     return {
       requestPayload,
       bodyString,
@@ -1733,10 +1967,10 @@ class ClaudeRelayService {
     onRequest,
     requestOptions = {}
   ) {
-    const url = new URL(this.claudeApiUrl)
+    const url = this._parsedApiUrl
 
-    // 获取账户信息用于统一 User-Agent
-    const account = await claudeAccountService.getAccount(accountId)
+    // 优先复用调用方已加载的账户信息，避免重复读取 Redis
+    const account = requestOptions.account || (await claudeAccountService.getAccount(accountId))
 
     // 使用公共方法准备请求头和 payload
     const prepared = await this._prepareRequestHeadersAndPayload(
@@ -1892,6 +2126,7 @@ class ClaudeRelayService {
     let queueLockAcquired = false
     let queueRequestId = null
     let selectedAccountId = null
+    let bodyStoreId = null
 
     try {
       // 调试日志：查看API Key数据（流式请求）
@@ -1902,8 +2137,8 @@ class ClaudeRelayService {
         requestedModel: requestBody.model
       })
 
-      const isOpusModelRequest =
-        typeof requestBody?.model === 'string' && requestBody.model.toLowerCase().includes('opus')
+      const requestModelFamily = getRateLimitModelFamily(requestBody?.model)
+      const isOpusModelRequest = requestModelFamily === 'opus'
 
       // 生成会话哈希用于sticky会话
       const sessionHash = sessionHelper.generateSessionHash(requestBody)
@@ -1955,6 +2190,9 @@ class ClaudeRelayService {
       const { accountType } = accountSelection
       selectedAccountId = accountId
 
+      // 获取账户信息（供队列并发配置及后续处理复用，避免单次请求重复读取 Redis 3~5 次）
+      let account = await claudeAccountService.getAccount(accountId)
+
       // 📬 用户消息队列处理：如果是用户消息请求，需要获取队列锁
       if (userMessageQueueService.isUserMessageRequest(requestBody)) {
         // 校验 accountId 非空，避免空值污染队列锁键
@@ -1962,10 +2200,8 @@ class ClaudeRelayService {
           logger.error('❌ accountId missing for queue lock in relayStreamRequestWithUsageCapture')
           throw new Error('accountId missing for queue lock')
         }
-        // 获取账户信息以检查账户级串行队列配置
-        const accountForQueue = await claudeAccountService.getAccount(accountId)
-        const accountConfig = accountForQueue
-          ? { maxConcurrency: parseInt(accountForQueue.maxConcurrency || '0', 10) }
+        const accountConfig = account
+          ? { maxConcurrency: parseInt(account.maxConcurrency || '0', 10) }
           : null
         const queueResult = await userMessageQueueService.acquireQueueLock(
           accountId,
@@ -2035,10 +2271,7 @@ class ClaudeRelayService {
         `📡 Processing streaming API request with usage capture for key: ${apiKeyData.name || apiKeyData.id}, account: ${accountId} (${accountType})${sessionHash ? `, session: ${sessionHash}` : ''}`
       )
 
-      // 获取账户信息
-      let account = await claudeAccountService.getAccount(accountId)
-
-      if (isOpusModelRequest) {
+      if (isOpusModelRequest && account?.opusRateLimitEndAt) {
         await claudeAccountService.clearExpiredOpusRateLimit(accountId)
         account = await claudeAccountService.getAccount(accountId)
       }
@@ -2077,11 +2310,11 @@ class ClaudeRelayService {
       const processedBody = this._processRequestBody(requestBody, account, isRealClaudeCodeRequest)
       // 🧹 内存优化：存储到 bodyStore，不放入 requestOptions 避免闭包捕获
       const originalBodyString = JSON.stringify(processedBody)
-      const bodyStoreId = ++this._bodyStoreIdCounter
+      bodyStoreId = ++this._bodyStoreIdCounter
       this.bodyStore.set(bodyStoreId, originalBodyString)
 
-      // 获取代理配置
-      const proxyAgent = await this._getProxyAgent(accountId)
+      // 获取代理配置（直接复用已加载的 account）
+      const proxyAgent = await this._getProxyAgent(accountId, account)
 
       // 发送流式请求并捕获usage数据
       await this._makeClaudeStreamRequestWithUsageCapture(
@@ -2102,6 +2335,7 @@ class ClaudeRelayService {
         streamTransformer,
         {
           ...options,
+          account,
           bodyStoreId,
           isRealClaudeCodeRequest
         },
@@ -2133,6 +2367,9 @@ class ClaudeRelayService {
       }
       throw error
     } finally {
+      if (bodyStoreId !== null) {
+        this.bodyStore.delete(bodyStoreId)
+      }
       // 📬 释放用户消息队列锁（兜底，正常情况下已在收到响应头后提前释放）
       if (queueLockAcquired && queueRequestId && selectedAccountId) {
         try {
@@ -2168,8 +2405,8 @@ class ClaudeRelayService {
     retryCount = 0 // 🔄 403 重试计数器
   ) {
     const maxRetries = 2 // 最大重试次数
-    // 获取账户信息用于统一 User-Agent
-    const account = await claudeAccountService.getAccount(accountId)
+    // 优先复用调用方已加载的账户信息，避免重复读取 Redis
+    const account = requestOptions.account || (await claudeAccountService.getAccount(accountId))
 
     // 请求模型所属的限流家族（opus/sonnet/haiku/fable），决定 429 记入哪个限流桶
     const requestModelFamily = getRateLimitModelFamily(body?.model)
@@ -3279,101 +3516,83 @@ class ClaudeRelayService {
     }
   }
 
-  // 🔧 动态捕获并获取统一的 User-Agent
+  // 🔧 动态捕获并获取统一的 User-Agent（带短周期内存缓存，减少高频请求下的 Redis 往返）
   async captureAndGetUnifiedUserAgent(clientHeaders, account) {
-    if (account.useUnifiedUserAgent !== 'true') {
+    if (!account || account.useUnifiedUserAgent !== 'true') {
       return null
     }
 
     const CACHE_KEY = 'claude_code_user_agent:daily'
     const TTL = 90000 // 25小时
-
-    // ⚠️ 重要：这里通过正则表达式判断是否为 Claude Code 客户端
-    // 如果未来 Claude Code 的 User-Agent 格式发生变化，需要更新这个正则表达式
-    // 当前已知格式：claude-cli/1.0.102 (external, cli)
-    const CLAUDE_CODE_UA_PATTERN = /^claude-cli\/[\d.]+\s+\(/i
+    const LOCAL_CACHE_TTL_MS = 30000
 
     const clientUA = clientHeaders?.['user-agent'] || clientHeaders?.['User-Agent']
+    const isClientClaudeCodeUA =
+      typeof clientUA === 'string' && CLAUDE_CODE_UA_CAPTURE_PATTERN.test(clientUA)
+    const now = Date.now()
+
+    if (
+      this._unifiedUaCache.value &&
+      this._unifiedUaCache.expiresAt > now &&
+      (!isClientClaudeCodeUA ||
+        !this.compareClaudeCodeVersions(clientUA, this._unifiedUaCache.value))
+    ) {
+      return this._unifiedUaCache.value
+    }
+
     let cachedUA = await redis.client.get(CACHE_KEY)
 
-    if (clientUA && CLAUDE_CODE_UA_PATTERN.test(clientUA)) {
+    if (isClientClaudeCodeUA) {
       if (!cachedUA) {
-        // 没有缓存，直接存储
         await redis.client.setex(CACHE_KEY, TTL, clientUA)
         logger.info(`📱 Captured unified Claude Code User-Agent: ${clientUA}`)
         cachedUA = clientUA
       } else {
-        // 有缓存，比较版本号，保存更新的版本
         const shouldUpdate = this.compareClaudeCodeVersions(clientUA, cachedUA)
         if (shouldUpdate) {
           await redis.client.setex(CACHE_KEY, TTL, clientUA)
           logger.info(`🔄 Updated to newer Claude Code User-Agent: ${clientUA} (was: ${cachedUA})`)
           cachedUA = clientUA
         } else {
-          // 当前版本不比缓存版本新，仅刷新TTL
           await redis.client.expire(CACHE_KEY, TTL)
         }
       }
     }
 
-    return cachedUA // 没有缓存返回 null
+    if (cachedUA) {
+      this._unifiedUaCache = {
+        value: cachedUA,
+        expiresAt: now + LOCAL_CACHE_TTL_MS
+      }
+    }
+
+    return cachedUA
   }
 
   // 🔄 比较Claude Code版本号，判断是否需要更新
   // 返回 true 表示 newUA 版本更新，需要更新缓存
   compareClaudeCodeVersions(newUA, cachedUA) {
     try {
-      // 提取版本号：claude-cli/1.0.102 (external, cli) -> 1.0.102
-      // 支持多段版本号格式，如 1.0.102、2.1.0.beta1 等
-      const newVersionMatch = newUA.match(/claude-cli\/([\d.]+(?:[a-zA-Z0-9-]*)?)/i)
-      const cachedVersionMatch = cachedUA.match(/claude-cli\/([\d.]+(?:[a-zA-Z0-9-]*)?)/i)
+      const newVersion = claudeCodeHeadersService.extractVersionFromUserAgent(newUA)
+      const cachedVersion = claudeCodeHeadersService.extractVersionFromUserAgent(cachedUA)
 
-      if (!newVersionMatch || !cachedVersionMatch) {
-        // 无法解析版本号，优先使用新的
+      if (!newVersion || !cachedVersion) {
         logger.warn(`⚠️ Unable to parse Claude Code versions: new=${newUA}, cached=${cachedUA}`)
         return true
       }
 
-      const newVersion = newVersionMatch[1]
-      const cachedVersion = cachedVersionMatch[1]
-
-      // 比较版本号 (semantic version)
-      const compareResult = this.compareSemanticVersions(newVersion, cachedVersion)
-
+      const compareResult = claudeCodeHeadersService.compareVersions(newVersion, cachedVersion)
       logger.debug(`🔍 Version comparison: ${newVersion} vs ${cachedVersion} = ${compareResult}`)
-
-      return compareResult > 0 // 新版本更大则返回 true
+      return compareResult > 0
     } catch (error) {
       logger.warn(`⚠️ Error comparing Claude Code versions, defaulting to update: ${error.message}`)
-      return true // 出错时优先使用新的
+      return true
     }
   }
 
-  // 🔢 比较版本号
-  // 返回：1 表示 v1 > v2，-1 表示 v1 < v2，0 表示相等
+  // 🔢 比较版本号（兼容多段版本号与 -beta / -rc 预发布后缀）
   compareSemanticVersions(version1, version2) {
-    // 将版本号字符串按"."分割成数字数组
-    const arr1 = version1.split('.')
-    const arr2 = version2.split('.')
-
-    // 获取两个版本号数组中的最大长度
-    const maxLength = Math.max(arr1.length, arr2.length)
-
-    // 循环遍历，逐段比较版本号
-    for (let i = 0; i < maxLength; i++) {
-      // 如果某个版本号的某一段不存在，则视为0
-      const num1 = parseInt(arr1[i] || 0, 10)
-      const num2 = parseInt(arr2[i] || 0, 10)
-
-      if (num1 > num2) {
-        return 1 // version1 大于 version2
-      }
-      if (num1 < num2) {
-        return -1 // version1 小于 version2
-      }
-    }
-
-    return 0 // 两个版本号相等
+    return claudeCodeHeadersService.compareVersions(version1, version2)
   }
 
   // 🧪 创建测试用的流转换器，将 Claude API SSE 格式转换为前端期望的格式
@@ -3449,14 +3668,14 @@ class ClaudeRelayService {
       throw new Error('Failed to get valid access token')
     }
 
-    // 获取代理配置
-    const proxyAgent = await this._getProxyAgent(accountId)
+    // 获取代理配置（复用已查询的 account）
+    const proxyAgent = await this._getProxyAgent(accountId, account)
 
     return { account, accessToken, proxyAgent }
   }
 
   // 🧪 测试账号连接（供Admin API使用，直接复用 _makeClaudeStreamRequestWithUsageCapture）
-  async testAccountConnection(accountId, responseStream, model = 'claude-sonnet-4-5-20250929') {
+  async testAccountConnection(accountId, responseStream, model = DEFAULT_CLAUDE_TEST_MODEL) {
     const testRequestBody = createClaudeTestPayload(model, { stream: true })
 
     try {
@@ -3514,7 +3733,7 @@ class ClaudeRelayService {
 
   // 🧪 非流式测试账号连接（供定时任务使用）
   // 复用流式请求方法，收集结果后返回
-  async testAccountConnectionSync(accountId, model = 'claude-sonnet-4-5-20250929') {
+  async testAccountConnectionSync(accountId, model = DEFAULT_CLAUDE_TEST_MODEL) {
     const testRequestBody = createClaudeTestPayload(model, { stream: true })
     const startTime = Date.now()
 

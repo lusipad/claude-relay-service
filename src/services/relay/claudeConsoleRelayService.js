@@ -1,3 +1,5 @@
+const http = require('http')
+const https = require('https')
 const axios = require('axios')
 const { v4: uuidv4 } = require('uuid')
 const claudeConsoleAccountService = require('../account/claudeConsoleAccountService')
@@ -13,10 +15,235 @@ const upstreamErrorHelper = require('../../utils/upstreamErrorHelper')
 const userMessageQueueService = require('../userMessageQueueService')
 const { isStreamWritable } = require('../../utils/streamHelper')
 const { filterForClaude } = require('../../utils/headerFilter')
+const {
+  DEFAULT_CLAUDE_CODE_USER_AGENT,
+  DEFAULT_ANTHROPIC_VERSION,
+  ANTHROPIC_BETA_FLAGS,
+  mergeBetaHeaders
+} = require('../claudeCodeHeadersService')
+
+// Persistent keep-alive agents for direct (non-proxy) axios calls to eliminate per-request TLS handshakes
+const directConsoleHttpsAgent = new https.Agent({
+  keepAlive: true,
+  maxSockets: 256,
+  maxFreeSockets: 64
+})
+
+const directConsoleHttpAgent = new http.Agent({
+  keepAlive: true,
+  maxSockets: 256,
+  maxFreeSockets: 64
+})
+
+const MODERN_CLAUDE_MODEL_REGEX =
+  /claude-(opus|sonnet|haiku|fable)-(\d{1,2})(?:[.-](\d{1,2})(?!\d))?/i
+const LEGACY_CLAUDE_MODEL_REGEX =
+  /claude-(\d{1,2})(?:[.-](\d{1,2})(?!\d))?-(opus|sonnet|haiku|fable)/i
 
 class ClaudeConsoleRelayService {
   constructor() {
-    this.defaultUserAgent = 'claude-cli/2.0.52 (external, cli)'
+    this.defaultUserAgent = DEFAULT_CLAUDE_CODE_USER_AGENT
+    this.directHttpsAgent = directConsoleHttpsAgent
+    this.directHttpAgent = directConsoleHttpAgent
+  }
+
+  _isDebugEnabled() {
+    return typeof logger.isLevelEnabled === 'function' ? logger.isLevelEnabled('debug') : false
+  }
+
+  /**
+   * Parse Claude model family & version (supports Claude 3.x, 4.x, 4.6, 5.x, and Fable)
+   * @param {string|undefined|null} modelId
+   * @returns {{ family: string|null, major: number|null, minor: number, supportsAdaptiveThinking: boolean, isPre46Claude: boolean }}
+   */
+  _parseClaudeModelCapabilities(modelId) {
+    if (typeof modelId !== 'string' || !modelId) {
+      return {
+        family: null,
+        major: null,
+        minor: 0,
+        supportsAdaptiveThinking: false,
+        isPre46Claude: false
+      }
+    }
+    const lower = modelId.toLowerCase()
+    const modernMatch = lower.match(MODERN_CLAUDE_MODEL_REGEX)
+    if (modernMatch) {
+      const family = modernMatch[1]
+      const major = parseInt(modernMatch[2], 10)
+      const minor = modernMatch[3] !== undefined ? parseInt(modernMatch[3], 10) : 0
+      const supportsAdaptive = family === 'fable' || major >= 5 || (major === 4 && minor >= 6)
+      return {
+        family,
+        major,
+        minor,
+        supportsAdaptiveThinking: supportsAdaptive,
+        isPre46Claude: !supportsAdaptive
+      }
+    }
+    const legacyMatch = lower.match(LEGACY_CLAUDE_MODEL_REGEX)
+    if (legacyMatch) {
+      const major = parseInt(legacyMatch[1], 10)
+      const minor = legacyMatch[2] !== undefined ? parseInt(legacyMatch[2], 10) : 0
+      const family = legacyMatch[3]
+      const supportsAdaptive = family === 'fable' || major >= 5 || (major === 4 && minor >= 6)
+      return {
+        family,
+        major,
+        minor,
+        supportsAdaptiveThinking: supportsAdaptive,
+        isPre46Claude: !supportsAdaptive
+      }
+    }
+    if (lower.includes('fable')) {
+      return {
+        family: 'fable',
+        major: 5,
+        minor: 0,
+        supportsAdaptiveThinking: true,
+        isPre46Claude: false
+      }
+    }
+    return {
+      family: null,
+      major: null,
+      minor: 0,
+      supportsAdaptiveThinking: false,
+      isPre46Claude: false
+    }
+  }
+
+  /**
+   * Copy-on-write normalization for Claude 4.6 / 5.x thinking, effort, and sampling params
+   */
+  _prepareConsoleRequestBody(requestBody, mappedModel) {
+    if (!requestBody || typeof requestBody !== 'object') {
+      return requestBody
+    }
+    const payload = {
+      ...requestBody,
+      model: mappedModel
+    }
+
+    // Normalize top-level `effort` into `output_config.effort` for Anthropic /v1/messages
+    if (payload.effort !== undefined) {
+      const rawEffort = payload.effort
+      delete payload.effort
+      if (typeof rawEffort === 'string' && rawEffort.trim()) {
+        const existingOutputConfig =
+          payload.output_config && typeof payload.output_config === 'object'
+            ? payload.output_config
+            : {}
+        if (existingOutputConfig.effort === undefined) {
+          payload.output_config = {
+            ...existingOutputConfig,
+            effort: rawEffort.trim()
+          }
+        }
+      }
+    }
+
+    if (payload.thinking && typeof payload.thinking === 'object') {
+      const caps = this._parseClaudeModelCapabilities(mappedModel)
+      if (payload.thinking.type === 'adaptive') {
+        if (caps.isPre46Claude) {
+          // Downgrade adaptive thinking when mapped onto a pre-4.6 Claude model
+          const maxTok = typeof payload.max_tokens === 'number' ? payload.max_tokens : 8192
+          if (maxTok > 1024) {
+            payload.thinking = {
+              type: 'enabled',
+              budget_tokens: Math.min(16000, maxTok - 1)
+            }
+          } else {
+            delete payload.thinking
+          }
+        } else if (payload.thinking.budget_tokens !== undefined) {
+          const { budget_tokens: _ignored, ...restThinking } = payload.thinking
+          payload.thinking = restThinking
+        }
+      }
+
+      const isThinkingActive =
+        payload.thinking &&
+        (payload.thinking.type === 'enabled' || payload.thinking.type === 'adaptive')
+
+      if (isThinkingActive) {
+        delete payload.top_p
+        delete payload.top_k
+        if (payload.temperature !== undefined && payload.temperature !== 1) {
+          delete payload.temperature
+        }
+        if (
+          payload.thinking.type === 'enabled' &&
+          typeof payload.thinking.budget_tokens === 'number' &&
+          typeof payload.max_tokens === 'number' &&
+          payload.max_tokens > 1024 &&
+          payload.max_tokens <= payload.thinking.budget_tokens
+        ) {
+          payload.thinking = {
+            ...payload.thinking,
+            budget_tokens: payload.max_tokens - 1
+          }
+        }
+      }
+    } else if (payload.top_p === null) {
+      delete payload.top_p
+    } else if (
+      payload.temperature !== undefined &&
+      payload.temperature !== null &&
+      payload.top_p !== undefined
+    ) {
+      delete payload.top_p
+    }
+
+    return payload
+  }
+
+  /**
+   * Build clean upstream headers without duplicate mixed-case keys or overwritten client beta flags
+   */
+  _buildConsoleUpstreamHeaders(account, clientHeaders, filteredHeaders, betaOption, payload) {
+    const cleanFiltered = { ...filteredHeaders }
+    const clientBeta = cleanFiltered['anthropic-beta']
+    const clientVersion = cleanFiltered['anthropic-version']
+    delete cleanFiltered['user-agent']
+    delete cleanFiltered['content-type']
+    delete cleanFiltered['anthropic-version']
+    delete cleanFiltered['anthropic-beta']
+
+    const userAgent =
+      account.userAgent ||
+      clientHeaders?.['user-agent'] ||
+      clientHeaders?.['User-Agent'] ||
+      this.defaultUserAgent
+
+    const headers = {
+      'Content-Type': 'application/json',
+      'anthropic-version': clientVersion || config?.claude?.apiVersion || DEFAULT_ANTHROPIC_VERSION,
+      'User-Agent': userAgent,
+      ...cleanFiltered
+    }
+
+    if (account.apiKey && account.apiKey.startsWith('sk-ant-')) {
+      headers['x-api-key'] = account.apiKey
+    } else {
+      headers['Authorization'] = `Bearer ${account.apiKey}`
+    }
+
+    // Preserve and merge both route-supplied betaHeader and client-supplied anthropic-beta flags
+    let effortBeta = null
+    if (payload?.output_config?.effort) {
+      const caps = this._parseClaudeModelCapabilities(payload.model)
+      if (caps.major === 4 && caps.minor === 5) {
+        effortBeta = ANTHROPIC_BETA_FLAGS.EFFORT
+      }
+    }
+    const mergedBeta = mergeBetaHeaders(betaOption, clientBeta, effortBeta)
+    if (mergedBeta) {
+      headers['anthropic-beta'] = mergedBeta
+    }
+
+    return headers
   }
 
   // 🚀 转发请求到Claude Console API
@@ -157,11 +384,8 @@ class ClaudeConsoleRelayService {
         }
       }
 
-      // 创建修改后的请求体
-      const modifiedRequestBody = {
-        ...requestBody,
-        model: mappedModel
-      }
+      // 创建修改后的请求体（含 Claude 4.6 / 5.x thinking & effort 参数规范化）
+      const modifiedRequestBody = this._prepareConsoleRequestBody(requestBody, mappedModel)
 
       // 模型兼容性检查已经在调度器中完成，这里不需要再检查
 
@@ -200,32 +424,27 @@ class ClaudeConsoleRelayService {
         apiEndpoint = cleanUrl.endsWith('/v1/messages') ? cleanUrl : `${cleanUrl}/v1/messages`
       }
 
-      logger.debug(`🎯 Final API endpoint: ${apiEndpoint}`)
-      logger.debug(`[DEBUG] Options passed to relayRequest: ${JSON.stringify(options)}`)
-      logger.debug(`[DEBUG] Client headers received: ${JSON.stringify(clientHeaders)}`)
-
-      // 过滤客户端请求头
+      // 过滤客户端请求头并构建上游请求头
       const filteredHeaders = this._filterClientHeaders(clientHeaders)
-      logger.debug(`[DEBUG] Filtered client headers: ${JSON.stringify(filteredHeaders)}`)
+      const upstreamHeaders = this._buildConsoleUpstreamHeaders(
+        account,
+        clientHeaders,
+        filteredHeaders,
+        options.betaHeader,
+        modifiedRequestBody
+      )
 
-      // 决定使用的 User-Agent：优先使用账户自定义的，否则透传客户端的，最后才使用默认值
-      const userAgent =
-        account.userAgent ||
-        clientHeaders?.['user-agent'] ||
-        clientHeaders?.['User-Agent'] ||
-        this.defaultUserAgent
+      if (this._isDebugEnabled()) {
+        logger.debug(`🎯 Final API endpoint: ${apiEndpoint}`)
+        logger.debug(`[DEBUG] Filtered client headers: ${JSON.stringify(filteredHeaders)}`)
+      }
 
       // 准备请求配置
       const requestConfig = {
         method: 'POST',
         url: apiEndpoint,
         data: modifiedRequestBody,
-        headers: {
-          'Content-Type': 'application/json',
-          'anthropic-version': '2023-06-01',
-          'User-Agent': userAgent,
-          ...filteredHeaders
-        },
+        headers: upstreamHeaders,
         timeout: config.requestTimeout || 600000,
         signal: abortController.signal,
         validateStatus: () => true // 接受所有状态码
@@ -235,36 +454,11 @@ class ClaudeConsoleRelayService {
         requestConfig.httpAgent = proxyAgent
         requestConfig.httpsAgent = proxyAgent
         requestConfig.proxy = false
-      }
-
-      // 根据 API Key 格式选择认证方式
-      if (account.apiKey && account.apiKey.startsWith('sk-ant-')) {
-        // Anthropic 官方 API Key 使用 x-api-key
-        requestConfig.headers['x-api-key'] = account.apiKey
-        logger.debug('[DEBUG] Using x-api-key authentication for sk-ant-* API key')
       } else {
-        // 其他 API Key 使用 Authorization Bearer
-        requestConfig.headers['Authorization'] = `Bearer ${account.apiKey}`
-        logger.debug('[DEBUG] Using Authorization Bearer authentication')
+        requestConfig.httpAgent = this.directHttpAgent
+        requestConfig.httpsAgent = this.directHttpsAgent
       }
 
-      logger.debug(
-        `[DEBUG] Initial headers before beta: ${JSON.stringify(requestConfig.headers, null, 2)}`
-      )
-
-      // 添加beta header如果需要
-      if (options.betaHeader) {
-        logger.debug(`[DEBUG] Adding beta header: ${options.betaHeader}`)
-        requestConfig.headers['anthropic-beta'] = options.betaHeader
-      } else {
-        logger.debug('[DEBUG] No beta header to add')
-      }
-
-      // 发送请求
-      logger.debug(
-        '📤 Sending request to Claude Console API with headers:',
-        JSON.stringify(requestConfig.headers, null, 2)
-      )
       const response = await axios(requestConfig)
 
       // 📬 请求已发送成功，立即释放队列锁（无需等待响应处理完成）
@@ -293,11 +487,6 @@ class ClaudeConsoleRelayService {
       }
 
       logger.debug(`🔗 Claude Console API response: ${response.status}`)
-      logger.debug(`[DEBUG] Response headers: ${JSON.stringify(response.headers)}`)
-      logger.debug(`[DEBUG] Response data type: ${typeof response.data}`)
-      logger.debug(
-        `[DEBUG] Response data length: ${response.data ? (typeof response.data === 'string' ? response.data.length : JSON.stringify(response.data).length) : 0}`
-      )
 
       // 对于错误响应，记录原始错误和清理后的预览
       if (response.status < 200 || response.status >= 300) {
@@ -315,15 +504,15 @@ class ClaudeConsoleRelayService {
           const sanitizedData = sanitizeUpstreamError(responseData)
           logger.error(`🧹 [SANITIZED] Error response to client: ${JSON.stringify(sanitizedData)}`)
         } catch (e) {
-          const rawText =
-            typeof response.data === 'string' ? response.data : JSON.stringify(response.data)
-          const sanitizedText = sanitizeErrorMessage(rawText)
+          const sanitizedText = sanitizeErrorMessage(rawData)
           logger.error(`🧹 [SANITIZED] Error response to client: ${sanitizedText}`)
         }
-      } else {
-        logger.debug(
-          `[DEBUG] Response data preview: ${typeof response.data === 'string' ? response.data.substring(0, 200) : JSON.stringify(response.data).substring(0, 200)}`
-        )
+      } else if (this._isDebugEnabled()) {
+        const preview =
+          typeof response.data === 'string'
+            ? response.data.substring(0, 200)
+            : JSON.stringify(response.data).substring(0, 200)
+        logger.debug(`[DEBUG] Response data preview: ${preview}`)
       }
 
       // 检查是否为账户禁用/不可用的 400 错误
@@ -643,11 +832,8 @@ class ClaudeConsoleRelayService {
         }
       }
 
-      // 创建修改后的请求体
-      const modifiedRequestBody = {
-        ...requestBody,
-        model: mappedModel
-      }
+      // 创建修改后的请求体（含 Claude 4.6 / 5.x thinking & effort 参数规范化）
+      const modifiedRequestBody = this._prepareConsoleRequestBody(requestBody, mappedModel)
 
       // 模型兼容性检查已经在调度器中完成，这里不需要再检查
 
@@ -760,30 +946,27 @@ class ClaudeConsoleRelayService {
       const cleanUrl = account.apiUrl.replace(/\/$/, '') // 移除末尾斜杠
       const apiEndpoint = cleanUrl.endsWith('/v1/messages') ? cleanUrl : `${cleanUrl}/v1/messages`
 
-      logger.debug(`🎯 Final API endpoint for stream: ${apiEndpoint}`)
-
-      // 过滤客户端请求头
+      // 过滤客户端请求头并构建上游请求头
       const filteredHeaders = this._filterClientHeaders(clientHeaders)
-      logger.debug(`[DEBUG] Filtered client headers: ${JSON.stringify(filteredHeaders)}`)
+      const upstreamHeaders = this._buildConsoleUpstreamHeaders(
+        account,
+        clientHeaders,
+        filteredHeaders,
+        requestOptions.betaHeader,
+        body
+      )
 
-      // 决定使用的 User-Agent：优先使用账户自定义的，否则透传客户端的，最后才使用默认值
-      const userAgent =
-        account.userAgent ||
-        clientHeaders?.['user-agent'] ||
-        clientHeaders?.['User-Agent'] ||
-        this.defaultUserAgent
+      if (this._isDebugEnabled()) {
+        logger.debug(`🎯 Final API endpoint for stream: ${apiEndpoint}`)
+        logger.debug(`[DEBUG] Filtered client headers: ${JSON.stringify(filteredHeaders)}`)
+      }
 
       // 准备请求配置
       const requestConfig = {
         method: 'POST',
         url: apiEndpoint,
         data: body,
-        headers: {
-          'Content-Type': 'application/json',
-          'anthropic-version': '2023-06-01',
-          'User-Agent': userAgent,
-          ...filteredHeaders
-        },
+        headers: upstreamHeaders,
         timeout: config.requestTimeout || 600000,
         responseType: 'stream',
         validateStatus: () => true // 接受所有状态码
@@ -793,22 +976,9 @@ class ClaudeConsoleRelayService {
         requestConfig.httpAgent = proxyAgent
         requestConfig.httpsAgent = proxyAgent
         requestConfig.proxy = false
-      }
-
-      // 根据 API Key 格式选择认证方式
-      if (account.apiKey && account.apiKey.startsWith('sk-ant-')) {
-        // Anthropic 官方 API Key 使用 x-api-key
-        requestConfig.headers['x-api-key'] = account.apiKey
-        logger.debug('[DEBUG] Using x-api-key authentication for sk-ant-* API key')
       } else {
-        // 其他 API Key 使用 Authorization Bearer
-        requestConfig.headers['Authorization'] = `Bearer ${account.apiKey}`
-        logger.debug('[DEBUG] Using Authorization Bearer authentication')
-      }
-
-      // 添加beta header如果需要
-      if (requestOptions.betaHeader) {
-        requestConfig.headers['anthropic-beta'] = requestOptions.betaHeader
+        requestConfig.httpAgent = this.directHttpAgent
+        requestConfig.httpsAgent = this.directHttpsAgent
       }
 
       // 发送请求
