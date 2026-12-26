@@ -7,7 +7,7 @@
             账户管理
           </h3>
           <p class="text-sm text-gray-600 dark:text-gray-400 sm:text-base">
-            管理 Claude、Gemini、OpenAI 等账户与代理配置
+            管理 Claude 和 Codex 账户与代理配置
           </p>
         </div>
         <div class="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
@@ -391,31 +391,6 @@
                           <div class="h-px bg-gray-200 dark:bg-gray-600/50"></div>
                           <div class="space-y-2">
                             <div class="text-sm font-semibold text-white dark:text-gray-900">
-                              Grok
-                            </div>
-                            <div class="text-gray-200 dark:text-gray-600">
-                              OAuth 订阅显示 xAI 配额窗口（tokens / requests）和套餐名（如 SuperGrok
-                              Heavy）。自定义中转没有官方会话额度，下面的 5h / 1d / 7d / 30d 是 CRS
-                              本地滚动用量。
-                            </div>
-                            <div class="space-y-1 text-gray-200 dark:text-gray-600">
-                              <div class="flex items-start gap-2">
-                                <i class="fas fa-clock mt-[2px] text-[10px] text-indigo-500"></i>
-                                <span class="font-medium text-white dark:text-gray-900"
-                                  >5h / 1d：按小时桶汇总，费用来自 model_pricing.json。</span
-                                >
-                              </div>
-                              <div class="flex items-start gap-2">
-                                <i class="fas fa-history mt-[2px] text-[10px] text-emerald-500"></i>
-                                <span class="font-medium text-white dark:text-gray-900"
-                                  >7d / 30d：按天桶汇总，覆盖最近一周和一个月。</span
-                                >
-                              </div>
-                            </div>
-                          </div>
-                          <div class="h-px bg-gray-200 dark:bg-gray-600/50"></div>
-                          <div class="space-y-2">
-                            <div class="text-sm font-semibold text-white dark:text-gray-900">
                               Claude OAuth 账户
                             </div>
                             <div class="text-gray-200 dark:text-gray-600">
@@ -589,18 +564,7 @@
                   <div class="flex items-center gap-1">
                     <!-- 平台图标和名称 -->
                     <div
-                      v-if="account.platform === 'gemini'"
-                      class="flex items-center gap-1.5 rounded-lg border border-yellow-200 bg-gradient-to-r from-yellow-100 to-amber-100 px-2.5 py-1"
-                    >
-                      <i class="fas fa-robot text-xs text-yellow-700" />
-                      <span class="text-xs font-semibold text-yellow-800">Gemini</span>
-                      <span class="mx-1 h-4 w-px bg-yellow-300" />
-                      <span class="text-xs font-medium text-yellow-700">
-                        {{ getGeminiAuthType() }}
-                      </span>
-                    </div>
-                    <div
-                      v-else-if="account.platform === 'claude-console'"
+                      v-if="account.platform === 'claude-console'"
                       class="flex items-center gap-1.5 rounded-lg border border-purple-200 bg-gradient-to-r from-purple-100 to-pink-100 px-2.5 py-1"
                     >
                       <i class="fas fa-terminal text-xs text-purple-700" />
@@ -609,37 +573,15 @@
                       <span class="text-xs font-medium text-purple-700">API Key</span>
                     </div>
                     <div
-                      v-else-if="account.platform === 'bedrock'"
-                      class="flex items-center gap-1.5 rounded-lg border border-orange-200 bg-gradient-to-r from-orange-100 to-red-100 px-2.5 py-1"
-                    >
-                      <i class="fab fa-aws text-xs text-orange-700" />
-                      <span class="text-xs font-semibold text-orange-800">Bedrock</span>
-                      <span class="mx-1 h-4 w-px bg-orange-300" />
-                      <span class="text-xs font-medium text-orange-700">AWS</span>
-                    </div>
-                    <div
                       v-else-if="account.platform === 'openai'"
                       class="flex items-center gap-1.5 rounded-lg border border-gray-700 bg-gray-100 bg-gradient-to-r from-gray-100 to-gray-100 px-2.5 py-1"
                     >
                       <div class="fa-openai" />
-                      <span class="text-xs font-semibold text-gray-950">OpenAi</span>
+                      <span class="text-xs font-semibold text-gray-950">Codex</span>
                       <span class="mx-1 h-4 w-px bg-gray-400" />
                       <span class="text-xs font-medium text-gray-950">{{
                         getOpenAIAuthType()
                       }}</span>
-                    </div>
-                    <div
-                      v-else-if="account.platform === 'azure_openai'"
-                      class="flex items-center gap-1.5 rounded-lg border border-blue-200 bg-gradient-to-r from-blue-100 to-cyan-100 px-2.5 py-1 dark:border-blue-700 dark:from-blue-900/20 dark:to-cyan-900/20"
-                    >
-                      <i class="fab fa-microsoft text-xs text-blue-700 dark:text-blue-400" />
-                      <span class="text-xs font-semibold text-blue-800 dark:text-blue-300"
-                        >Azure OpenAI</span
-                      >
-                      <span class="mx-1 h-4 w-px bg-blue-300 dark:bg-blue-600" />
-                      <span class="text-xs font-medium text-blue-700 dark:text-blue-400"
-                        >API Key</span
-                      >
                     </div>
                     <div
                       v-else-if="account.platform === 'openai-responses'"
@@ -647,7 +589,7 @@
                     >
                       <i class="fas fa-server text-xs text-teal-700 dark:text-teal-400" />
                       <span class="text-xs font-semibold text-teal-800 dark:text-teal-300"
-                        >OpenAI-Api</span
+                        >Responses</span
                       >
                       <span class="mx-1 h-4 w-px bg-teal-300 dark:bg-teal-600" />
                       <span class="text-xs font-medium text-teal-700 dark:text-teal-400"
@@ -668,71 +610,6 @@
                       <span class="text-xs font-medium text-indigo-700">
                         {{ getClaudeAuthType(account) }}
                       </span>
-                    </div>
-                    <div
-                      v-else-if="account.platform === 'ccr'"
-                      class="flex items-center gap-1.5 rounded-lg border border-teal-200 bg-gradient-to-r from-teal-100 to-emerald-100 px-2.5 py-1 dark:border-teal-700 dark:from-teal-900/20 dark:to-emerald-900/20"
-                    >
-                      <i class="fas fa-code-branch text-xs text-teal-700 dark:text-teal-400" />
-                      <span class="text-xs font-semibold text-teal-800 dark:text-teal-300"
-                        >CCR</span
-                      >
-                      <span class="mx-1 h-4 w-px bg-teal-300 dark:bg-teal-600" />
-                      <span class="text-xs font-medium text-teal-700 dark:text-teal-300"
-                        >Relay</span
-                      >
-                    </div>
-                    <div
-                      v-else-if="account.platform === 'grok'"
-                      class="flex items-center gap-1.5 rounded-lg border border-zinc-300 bg-gradient-to-r from-zinc-100 to-neutral-100 px-2.5 py-1 dark:border-zinc-700 dark:from-zinc-900/30 dark:to-neutral-900/30"
-                    >
-                      <i class="fas fa-bolt text-xs text-zinc-800 dark:text-zinc-300" />
-                      <span class="text-xs font-semibold text-zinc-800 dark:text-zinc-200"
-                        >Grok</span
-                      >
-                      <span class="mx-1 h-4 w-px bg-zinc-300 dark:bg-zinc-600" />
-                      <span class="text-xs font-medium text-zinc-700 dark:text-zinc-300">
-                        {{
-                          account.authType === 'api_key'
-                            ? account.customUpstream
-                              ? '自定义中转'
-                              : '官方 API'
-                            : 'OAuth'
-                        }}
-                      </span>
-                    </div>
-                    <div
-                      v-else-if="account.platform === 'droid'"
-                      class="flex items-center gap-1.5 rounded-lg border border-cyan-200 bg-gradient-to-r from-cyan-100 to-sky-100 px-2.5 py-1 dark:border-cyan-700 dark:from-cyan-900/20 dark:to-sky-900/20"
-                    >
-                      <i class="fas fa-robot text-xs text-cyan-700 dark:text-cyan-400" />
-                      <span class="text-xs font-semibold text-cyan-800 dark:text-cyan-300"
-                        >Droid</span
-                      >
-                      <span class="mx-1 h-4 w-px bg-cyan-300 dark:bg-cyan-600" />
-                      <span class="text-xs font-medium text-cyan-700 dark:text-cyan-300">
-                        {{ getDroidAuthType(account) }}
-                      </span>
-                      <span
-                        v-if="isDroidApiKeyMode(account)"
-                        :class="getDroidApiKeyBadgeClasses(account)"
-                      >
-                        <i class="fas fa-key text-[9px]" />
-                        <span>x{{ getDroidApiKeyCount(account) }}</span>
-                      </span>
-                    </div>
-                    <div
-                      v-else-if="account.platform === 'gemini-api'"
-                      class="flex items-center gap-1.5 rounded-lg border border-amber-200 bg-gradient-to-r from-amber-100 to-yellow-100 px-2.5 py-1 dark:border-amber-700 dark:from-amber-900/20 dark:to-yellow-900/20"
-                    >
-                      <i class="fas fa-robot text-xs text-amber-700 dark:text-amber-400" />
-                      <span class="text-xs font-semibold text-amber-800 dark:text-amber-300"
-                        >Gemini-API</span
-                      >
-                      <span class="mx-1 h-4 w-px bg-amber-300 dark:bg-amber-600" />
-                      <span class="text-xs font-medium text-amber-700 dark:text-amber-400"
-                        >API Key</span
-                      >
                     </div>
                     <div
                       v-else
@@ -912,21 +789,15 @@
                 <td class="whitespace-nowrap px-3 py-4">
                   <BalanceDisplay
                     :account-id="account.id"
+                    :auto-load="false"
                     :initial-balance="account.balanceInfo"
                     :platform="account.platform"
-                    :query-mode="
-                      account.platform === 'gemini' && account.oauthProvider === 'antigravity'
-                        ? 'auto'
-                        : 'local'
-                    "
+                    query-mode="local"
                     @error="(error) => handleBalanceError(account.id, error)"
                     @refreshed="(data) => handleBalanceRefreshed(account.id, data)"
                   />
                   <div class="mt-1 text-xs">
                     <button
-                      v-if="
-                        !(account.platform === 'gemini' && account.oauthProvider === 'antigravity')
-                      "
                       class="text-blue-500 hover:underline dark:text-blue-300"
                       @click="openBalanceScriptModal(account)"
                     >
@@ -1309,92 +1180,6 @@
                       <span class="text-xs">N/A</span>
                     </div>
                   </div>
-                  <div v-else-if="account.platform === 'grok'" class="space-y-1.5">
-                    <div
-                      v-if="account.authType === 'oauth' && account.grokUsage"
-                      class="space-y-1.5"
-                    >
-                      <div class="text-[11px] font-medium text-zinc-700 dark:text-zinc-200">
-                        {{ account.grokUsage.planLabel || 'Grok OAuth' }}
-                        <span
-                          v-if="!account.grokUsage.headersObserved"
-                          class="ml-1 font-normal text-gray-400"
-                          >（配额需一次成功请求后显示）</span
-                        >
-                      </div>
-                      <div
-                        v-for="window in grokQuotaWindows(account)"
-                        :key="window.key"
-                        class="rounded-lg bg-gray-50 p-2 dark:bg-gray-700/70"
-                      >
-                        <div class="flex items-center gap-2">
-                          <span
-                            class="inline-flex min-w-[32px] justify-center rounded-full bg-indigo-100 px-2 py-0.5 text-[11px] font-medium text-indigo-600 dark:bg-indigo-500/20 dark:text-indigo-300"
-                          >
-                            {{ window.label }}
-                          </span>
-                          <div class="flex-1">
-                            <div class="flex items-center gap-2">
-                              <div class="h-2 flex-1 rounded-full bg-gray-200 dark:bg-gray-600">
-                                <div
-                                  :class="[
-                                    'h-2 rounded-full transition-all duration-300',
-                                    getClaudeUsageBarClass(window)
-                                  ]"
-                                  :style="{ width: getClaudeUsageWidth(window) }"
-                                />
-                              </div>
-                              <span
-                                class="w-12 text-right text-xs font-semibold text-gray-800 dark:text-gray-100"
-                              >
-                                {{ formatClaudeUsagePercent(window) }}
-                              </span>
-                            </div>
-                          </div>
-                        </div>
-                        <div class="mt-1 text-[11px] text-gray-500 dark:text-gray-400">
-                          <span v-if="window.used !== null && window.limit">
-                            {{ formatNumber(window.used) }} / {{ formatNumber(window.limit) }}
-                          </span>
-                          <span v-if="window.remainingSeconds !== null" class="ml-1">
-                            重置剩余 {{ formatClaudeRemaining(window) }}
-                          </span>
-                          <span v-if="window.used === null && !window.limit">等待上游配额头</span>
-                        </div>
-                      </div>
-                    </div>
-                    <div class="space-y-1 rounded-lg bg-gray-50 px-2 py-1.5 dark:bg-gray-700/70">
-                      <div
-                        v-for="window in grokRollingWindows"
-                        :key="window.key"
-                        class="flex items-center gap-1.5"
-                        :title="formatGrokRollingTooltip(account.rollingUsage?.[window.key])"
-                      >
-                        <span
-                          class="w-6 shrink-0 text-[10px] font-semibold text-zinc-500 dark:text-zinc-300"
-                          >{{ window.label }}</span
-                        >
-                        <div
-                          class="h-1.5 min-w-0 flex-1 overflow-hidden rounded-full bg-zinc-200 dark:bg-zinc-600"
-                        >
-                          <div
-                            class="h-full rounded-full bg-gradient-to-r from-zinc-500 to-indigo-500 transition-all duration-300"
-                            :style="{
-                              width: grokRollingBarWidth(
-                                account.rollingUsage?.[window.key],
-                                grokRollingMaxCost(account.rollingUsage)
-                              )
-                            }"
-                          />
-                        </div>
-                        <span
-                          class="w-[52px] shrink-0 text-right text-[10px] font-semibold tabular-nums text-gray-800 dark:text-gray-100"
-                        >
-                          ${{ formatCost(account.rollingUsage?.[window.key]?.cost || 0) }}
-                        </span>
-                      </div>
-                    </div>
-                  </div>
                   <div v-else class="text-sm text-gray-400">
                     <span class="text-xs">N/A</span>
                   </div>
@@ -1404,19 +1189,7 @@
                 </td>
                 <td class="whitespace-nowrap px-3 py-4">
                   <div
-                    v-if="
-                      account.platform === 'claude' ||
-                      account.platform === 'claude-console' ||
-                      account.platform === 'bedrock' ||
-                      account.platform === 'gemini' ||
-                      account.platform === 'openai' ||
-                      account.platform === 'openai-responses' ||
-                      account.platform === 'azure_openai' ||
-                      account.platform === 'ccr' ||
-                      account.platform === 'droid' ||
-                      account.platform === 'grok' ||
-                      account.platform === 'gemini-api'
-                    "
+                    v-if="allPlatformKeys.includes(account.platform)"
                     class="flex items-center gap-2"
                   >
                     <div class="h-2 w-16 rounded-full bg-gray-200">
@@ -1632,19 +1405,9 @@
                   'flex h-10 w-10 flex-shrink-0 items-center justify-center rounded-lg',
                   account.platform === 'claude'
                     ? 'bg-gradient-to-br from-purple-500 to-purple-600'
-                    : account.platform === 'bedrock'
-                      ? 'bg-gradient-to-br from-orange-500 to-red-600'
-                      : account.platform === 'azure_openai'
-                        ? 'bg-gradient-to-br from-blue-500 to-cyan-600'
-                        : account.platform === 'openai'
-                          ? 'bg-gradient-to-br from-gray-600 to-gray-700'
-                          : account.platform === 'ccr'
-                            ? 'bg-gradient-to-br from-teal-500 to-emerald-600'
-                            : account.platform === 'droid'
-                              ? 'bg-gradient-to-br from-cyan-500 to-sky-600'
-                              : account.platform === 'grok'
-                                ? 'bg-gradient-to-br from-zinc-700 to-black'
-                                : 'bg-gradient-to-br from-blue-500 to-blue-600'
+                    : account.platform === 'openai'
+                      ? 'bg-gradient-to-br from-gray-600 to-gray-700'
+                      : 'bg-gradient-to-br from-blue-500 to-blue-600'
                 ]"
               >
                 <i
@@ -1652,19 +1415,9 @@
                     'text-sm text-white',
                     account.platform === 'claude'
                       ? 'fas fa-brain'
-                      : account.platform === 'bedrock'
-                        ? 'fab fa-aws'
-                        : account.platform === 'azure_openai'
-                          ? 'fab fa-microsoft'
-                          : account.platform === 'openai'
-                            ? 'fas fa-openai'
-                            : account.platform === 'ccr'
-                              ? 'fas fa-code-branch'
-                              : account.platform === 'droid'
-                                ? 'fas fa-robot'
-                                : account.platform === 'grok'
-                                  ? 'fas fa-bolt'
-                                  : 'fas fa-robot'
+                      : account.platform === 'openai'
+                        ? 'fas fa-openai'
+                        : 'fas fa-robot'
                   ]"
                 />
               </div>
@@ -1748,19 +1501,15 @@
             <p class="mb-1 text-xs text-gray-500 dark:text-gray-400">余额/配额</p>
             <BalanceDisplay
               :account-id="account.id"
+              :auto-load="false"
               :initial-balance="account.balanceInfo"
               :platform="account.platform"
-              :query-mode="
-                account.platform === 'gemini' && account.oauthProvider === 'antigravity'
-                  ? 'auto'
-                  : 'local'
-              "
+              query-mode="local"
               @error="(error) => handleBalanceError(account.id, error)"
               @refreshed="(data) => handleBalanceRefreshed(account.id, data)"
             />
             <div class="mt-1 text-xs">
               <button
-                v-if="!(account.platform === 'gemini' && account.oauthProvider === 'antigravity')"
                 class="text-blue-500 hover:underline dark:text-blue-300"
                 @click="openBalanceScriptModal(account)"
               >
@@ -2046,89 +1795,6 @@
                 暂无统计
               </div>
             </div>
-            <div v-else-if="account.platform === 'grok'" class="space-y-1.5">
-              <div v-if="account.authType === 'oauth' && account.grokUsage" class="space-y-1.5">
-                <div class="text-[11px] font-medium text-zinc-700 dark:text-zinc-200">
-                  {{ account.grokUsage.planLabel || 'Grok OAuth' }}
-                  <span
-                    v-if="!account.grokUsage.headersObserved"
-                    class="ml-1 font-normal text-gray-400"
-                    >（配额需一次成功请求后显示）</span
-                  >
-                </div>
-                <div
-                  v-for="window in grokQuotaWindows(account)"
-                  :key="window.key"
-                  class="rounded-lg bg-gray-50 p-2 dark:bg-gray-700"
-                >
-                  <div class="flex items-center gap-2">
-                    <span
-                      class="inline-flex min-w-[32px] justify-center rounded-full bg-indigo-100 px-2 py-0.5 text-[11px] font-medium text-indigo-600 dark:bg-indigo-500/20 dark:text-indigo-300"
-                    >
-                      {{ window.label }}
-                    </span>
-                    <div class="flex-1">
-                      <div class="flex items-center gap-2">
-                        <div class="h-2 flex-1 rounded-full bg-gray-200 dark:bg-gray-600">
-                          <div
-                            :class="[
-                              'h-2 rounded-full transition-all duration-300',
-                              getClaudeUsageBarClass(window)
-                            ]"
-                            :style="{ width: getClaudeUsageWidth(window) }"
-                          />
-                        </div>
-                        <span
-                          class="w-12 text-right text-xs font-semibold text-gray-800 dark:text-gray-100"
-                        >
-                          {{ formatClaudeUsagePercent(window) }}
-                        </span>
-                      </div>
-                    </div>
-                  </div>
-                  <div class="mt-1 text-[11px] text-gray-500 dark:text-gray-400">
-                    <span v-if="window.used !== null && window.limit">
-                      {{ formatNumber(window.used) }} / {{ formatNumber(window.limit) }}
-                    </span>
-                    <span v-if="window.remainingSeconds !== null" class="ml-1">
-                      重置剩余 {{ formatClaudeRemaining(window) }}
-                    </span>
-                    <span v-if="window.used === null && !window.limit">等待上游配额头</span>
-                  </div>
-                </div>
-              </div>
-              <div class="space-y-1 rounded-lg bg-gray-50 px-2 py-1.5 dark:bg-gray-700">
-                <div
-                  v-for="window in grokRollingWindows"
-                  :key="window.key"
-                  class="flex items-center gap-1.5"
-                  :title="formatGrokRollingTooltip(account.rollingUsage?.[window.key])"
-                >
-                  <span
-                    class="w-6 shrink-0 text-[10px] font-semibold text-zinc-500 dark:text-zinc-300"
-                    >{{ window.label }}</span
-                  >
-                  <div
-                    class="h-1.5 min-w-0 flex-1 overflow-hidden rounded-full bg-zinc-200 dark:bg-zinc-600"
-                  >
-                    <div
-                      class="h-full rounded-full bg-gradient-to-r from-zinc-500 to-indigo-500 transition-all duration-300"
-                      :style="{
-                        width: grokRollingBarWidth(
-                          account.rollingUsage?.[window.key],
-                          grokRollingMaxCost(account.rollingUsage)
-                        )
-                      }"
-                    />
-                  </div>
-                  <span
-                    class="w-[52px] shrink-0 text-right text-[10px] font-semibold tabular-nums text-gray-800 dark:text-gray-100"
-                  >
-                    ${{ formatCost(account.rollingUsage?.[window.key]?.cost || 0) }}
-                  </span>
-                </div>
-              </div>
-            </div>
 
             <!-- 最后使用时间 -->
             <div class="flex items-center justify-between text-xs">
@@ -2333,26 +1999,14 @@
 
     <!-- 添加账户模态框 -->
     <AccountForm
-      v-if="showCreateAccountModal && (!newAccountPlatform || newAccountPlatform !== 'ccr')"
-      @close="closeCreateAccountModal"
-      @platform-changed="newAccountPlatform = $event"
-      @success="handleCreateSuccess"
-    />
-    <CcrAccountForm
-      v-else-if="showCreateAccountModal && newAccountPlatform === 'ccr'"
+      v-if="showCreateAccountModal"
       @close="closeCreateAccountModal"
       @success="handleCreateSuccess"
     />
 
     <!-- 编辑账户模态框 -->
-    <CcrAccountForm
-      v-if="showEditAccountModal && editingAccount && editingAccount.platform === 'ccr'"
-      :account="editingAccount"
-      @close="showEditAccountModal = false"
-      @success="handleEditSuccess"
-    />
     <AccountForm
-      v-else-if="showEditAccountModal"
+      v-if="showEditAccountModal"
       :account="editingAccount"
       @close="showEditAccountModal = false"
       @success="handleEditSuccess"
@@ -2401,6 +2055,7 @@
 
     <!-- 账户测试弹窗 -->
     <UnifiedTestModal
+      v-if="showAccountTestModal"
       :account="testingAccount"
       mode="account"
       :show="showAccountTestModal"
@@ -2409,6 +2064,7 @@
 
     <!-- 定时测试配置弹窗 -->
     <AccountScheduledTestModal
+      v-if="showScheduledTestModal"
       :account="scheduledTestAccount"
       :show="showScheduledTestModal"
       @close="closeScheduledTestModal"
@@ -2572,23 +2228,31 @@
 </template>
 
 <script setup>
-import { ref, computed, onMounted, onUnmounted, watch, nextTick } from 'vue'
+import { defineAsyncComponent, ref, computed, onMounted, onUnmounted, watch, nextTick } from 'vue'
 import { showToast, copyText, formatNumber, formatRelativeTime } from '@/utils/tools'
 
 import * as httpApis from '@/utils/http_apis'
-import AccountForm from '@/components/accounts/AccountForm.vue'
-import CcrAccountForm from '@/components/accounts/CcrAccountForm.vue'
-import AccountUsageDetailModal from '@/components/accounts/AccountUsageDetailModal.vue'
 import AccountErrorHistoryModal from '@/components/accounts/AccountErrorHistoryModal.vue'
 import AccountExpiryEditModal from '@/components/accounts/AccountExpiryEditModal.vue'
-import UnifiedTestModal from '@/components/common/UnifiedTestModal.vue'
-import AccountScheduledTestModal from '@/components/accounts/AccountScheduledTestModal.vue'
 import ConfirmModal from '@/components/common/ConfirmModal.vue'
 import CustomDropdown from '@/components/common/CustomDropdown.vue'
 import ActionDropdown from '@/components/common/ActionDropdown.vue'
-import GroupManagementModal from '@/components/accounts/GroupManagementModal.vue'
 import BalanceDisplay from '@/components/accounts/BalanceDisplay.vue'
 import AccountBalanceScriptModal from '@/components/accounts/AccountBalanceScriptModal.vue'
+
+const AccountForm = defineAsyncComponent(() => import('@/components/accounts/AccountForm.vue'))
+const AccountUsageDetailModal = defineAsyncComponent(
+  () => import('@/components/accounts/AccountUsageDetailModal.vue')
+)
+const GroupManagementModal = defineAsyncComponent(
+  () => import('@/components/accounts/GroupManagementModal.vue')
+)
+const UnifiedTestModal = defineAsyncComponent(
+  () => import('@/components/common/UnifiedTestModal.vue')
+)
+const AccountScheduledTestModal = defineAsyncComponent(
+  () => import('@/components/accounts/AccountScheduledTestModal.vue')
+)
 
 // 确认弹窗状态
 const showConfirmModal = ref(false)
@@ -2653,23 +2317,14 @@ const errorHistoryTarget = ref({ accountType: '', accountId: '', accountName: ''
 // 前端 platform → 后端 error_history key 的 accountType 映射
 const platformToAccountType = (platform) => {
   if (platform === 'claude' || platform === 'claude-oauth') return 'claude-official'
-  if (platform === 'azure_openai') return 'azure-openai'
   return platform
 }
 
 const TEMP_UNAVAILABLE_ACCOUNT_TYPE_ALIASES = {
   claude: ['claude-official', 'claude'],
   'claude-console': ['claude-console'],
-  bedrock: ['bedrock'],
-  gemini: ['gemini'],
-  'gemini-api': ['gemini-api'],
   openai: ['openai'],
-  'openai-responses': ['openai-responses'],
-  ccr: ['ccr'],
-  droid: ['droid'],
-  grok: ['grok'],
-  azure_openai: ['azure-openai'],
-  'azure-openai': ['azure-openai']
+  'openai-responses': ['openai-responses']
 }
 
 const resolveTempUnavailableStatusForAccount = (tempStatuses, account) => {
@@ -2707,17 +2362,7 @@ const accountUsageSummary = ref({})
 const accountUsageOverview = ref({})
 const accountUsageGeneratedAt = ref('')
 
-const supportedUsagePlatforms = [
-  'claude',
-  'claude-console',
-  'openai',
-  'openai-responses',
-  'gemini',
-  'droid',
-  'grok',
-  'gemini-api',
-  'bedrock'
-]
+const supportedUsagePlatforms = ['claude', 'claude-console', 'openai', 'openai-responses']
 
 // 过期时间编辑弹窗状态
 const editingExpiryAccount = ref(null)
@@ -2766,9 +2411,7 @@ const platformHierarchy = [
     icon: 'fa-brain',
     children: [
       { value: 'claude', label: 'Claude 官方/OAuth', icon: 'fa-brain' },
-      { value: 'claude-console', label: 'Claude Console', icon: 'fa-terminal' },
-      { value: 'bedrock', label: 'Bedrock', icon: 'fab fa-aws' },
-      { value: 'ccr', label: 'CCR Relay', icon: 'fa-code-branch' }
+      { value: 'claude-console', label: 'Claude Console', icon: 'fa-terminal' }
     ]
   },
   {
@@ -2777,55 +2420,22 @@ const platformHierarchy = [
     icon: 'fa-openai',
     children: [
       { value: 'openai', label: 'OpenAI 官方', icon: 'fa-openai' },
-      { value: 'openai-responses', label: 'OpenAI-Responses (Codex)', icon: 'fa-server' },
-      { value: 'azure_openai', label: 'Azure OpenAI', icon: 'fab fa-microsoft' }
+      { value: 'openai-responses', label: 'OpenAI-Responses (Codex)', icon: 'fa-server' }
     ]
-  },
-  {
-    value: 'group-gemini',
-    label: 'Gemini（全部）',
-    icon: 'fab fa-google',
-    children: [
-      { value: 'gemini', label: 'Gemini OAuth', icon: 'fab fa-google' },
-      { value: 'gemini-api', label: 'Gemini API', icon: 'fa-key' }
-    ]
-  },
-  {
-    value: 'group-droid',
-    label: 'Droid（全部）',
-    icon: 'fa-robot',
-    children: [{ value: 'droid', label: 'Droid', icon: 'fa-robot' }]
-  },
-  {
-    value: 'group-grok',
-    label: 'Grok（全部）',
-    icon: 'fa-bolt',
-    children: [{ value: 'grok', label: 'Grok / xAI', icon: 'fa-bolt' }]
   }
 ]
 
 // 平台分组映射
-const platformGroupMap = {
-  'group-claude': ['claude', 'claude-console', 'bedrock', 'ccr'],
-  'group-openai': ['openai', 'openai-responses', 'azure_openai'],
-  'group-gemini': ['gemini', 'gemini-api'],
-  'group-droid': ['droid'],
-  'group-grok': ['grok']
-}
+const platformGroupMap = Object.fromEntries(
+  platformHierarchy.map((group) => [group.value, group.children.map((child) => child.value)])
+)
 
 // 平台请求处理器
 const platformRequestHandlers = {
   claude: () => httpApis.getClaudeAccountsApi(),
   'claude-console': () => httpApis.getClaudeConsoleAccountsApi(),
-  bedrock: () => httpApis.getBedrockAccountsApi(),
-  gemini: () => httpApis.getGeminiAccountsApi(),
   openai: () => httpApis.getOpenAIAccountsApi(),
-  azure_openai: () => httpApis.getAzureOpenAIAccountsApi(),
-  'openai-responses': () => httpApis.getOpenAIResponsesAccountsApi(),
-  ccr: () => httpApis.getCcrAccountsApi(),
-  droid: () => httpApis.getDroidAccountsApi(),
-  grok: () => httpApis.getGrokAccountsApi(),
-  'gemini-api': () => httpApis.getGeminiApiAccountsApi()
+  'openai-responses': () => httpApis.getOpenAIResponsesAccountsApi()
 }
 
 const allPlatformKeys = Object.keys(platformRequestHandlers)
@@ -2868,15 +2478,8 @@ const groupOptions = computed(() => {
   accountGroups.value.forEach((group) => {
     options.push({
       value: group.id,
-      label: `${group.name} (${group.platform === 'claude' ? 'Claude' : group.platform === 'gemini' ? 'Gemini' : group.platform === 'openai' ? 'OpenAI' : group.platform === 'grok' ? 'Grok' : 'Droid'})`,
-      icon:
-        group.platform === 'claude'
-          ? 'fa-brain'
-          : group.platform === 'gemini'
-            ? 'fa-robot'
-            : group.platform === 'openai'
-              ? 'fa-openai'
-              : 'fa-robot'
+      label: `${group.name} (${group.platform === 'claude' ? 'Claude' : 'Codex'})`,
+      icon: group.platform === 'claude' ? 'fa-brain' : 'fa-openai'
     })
   })
   return options
@@ -2886,7 +2489,6 @@ const shouldShowCheckboxes = computed(() => showCheckboxes.value)
 
 // 模态框状态
 const showCreateAccountModal = ref(false)
-const newAccountPlatform = ref(null) // 跟踪新建账户选择的平台
 const showEditAccountModal = ref(false)
 const editingAccount = ref(null)
 
@@ -2954,21 +2556,7 @@ const canViewUsage = (account) => !!account && supportedUsagePlatforms.includes(
 
 // 判断是否显示重置状态按钮
 const showResetButton = (account) => {
-  const supportedPlatforms = [
-    'claude',
-    'claude-console',
-    'openai',
-    'openai-responses',
-    'gemini',
-    'gemini-api',
-    'ccr',
-    'droid',
-    'grok',
-    'bedrock',
-    'azure-openai',
-    'azure_openai'
-  ]
-  return supportedPlatforms.includes(account.platform) && isAccountRoutingBlocked(account)
+  return allPlatformKeys.includes(account.platform) && isAccountRoutingBlocked(account)
 }
 
 // 获取账户操作菜单项（用于小屏下拉菜单）
@@ -3073,18 +2661,7 @@ const closeAccountUsageModal = () => {
 }
 
 // 测试账户连通性相关函数
-const supportedTestPlatforms = [
-  'claude',
-  'claude-console',
-  'bedrock',
-  'gemini',
-  'gemini-api',
-  'openai-responses',
-  'azure-openai',
-  'droid',
-  'grok',
-  'ccr'
-]
+const supportedTestPlatforms = ['claude', 'claude-console', 'openai-responses']
 
 const canTestAccount = (account) => {
   return !!account && supportedTestPlatforms.includes(account.platform)
@@ -3264,15 +2841,8 @@ const accountStats = computed(() => {
   const platforms = [
     { value: 'claude', label: 'Claude' },
     { value: 'claude-console', label: 'Claude Console' },
-    { value: 'gemini', label: 'Gemini' },
-    { value: 'gemini-api', label: 'Gemini API' },
     { value: 'openai', label: 'OpenAI' },
-    { value: 'azure_openai', label: 'Azure OpenAI' },
-    { value: 'bedrock', label: 'Bedrock' },
-    { value: 'openai-responses', label: 'OpenAI-Responses' },
-    { value: 'ccr', label: 'CCR' },
-    { value: 'droid', label: 'Droid' },
-    { value: 'grok', label: 'Grok' }
+    { value: 'openai-responses', label: 'OpenAI-Responses' }
   ]
 
   return platforms
@@ -3580,7 +3150,8 @@ const cleanupSelectedAccounts = () => {
 }
 
 // 异步加载余额缓存（按平台批量拉取，避免逐行请求）
-const loadBalanceCacheForAccounts = async () => {
+let loadGeneration = 0
+const loadBalanceCacheForAccounts = async (generation) => {
   const current = accounts.value
   if (!Array.isArray(current) || current.length === 0) {
     return
@@ -3603,71 +3174,44 @@ const loadBalanceCacheForAccounts = async () => {
     })
   )
 
-  const balanceMap = responses.reduce((map, item) => {
-    if (!item.success) return map
-    const list = Array.isArray(item.data) ? item.data : []
-    list.forEach((entry) => {
-      const accountId = entry?.data?.accountId
-      if (accountId) {
-        map[accountId] = entry.data
-      }
-    })
-    return map
-  }, {})
-
-  if (Object.keys(balanceMap).length === 0) {
-    return
+  if (generation !== loadGeneration) return
+  const balances = new Map()
+  for (const { platform, success, data } of responses) {
+    if (!success || !Array.isArray(data)) continue
+    for (const entry of data) {
+      if (entry?.data?.accountId) balances.set(`${platform}:${entry.data.accountId}`, entry.data)
+    }
   }
-
-  accounts.value = accounts.value.map((account) => ({
-    ...account,
-    balanceInfo: balanceMap[account.id] || account.balanceInfo || null
-  }))
+  for (const account of accounts.value) {
+    const info = balances.get(`${account.platform}:${account.id}`)
+    if (info) account.balanceInfo = info
+  }
 }
 
 // 加载账户列表
 const loadAccounts = async (forceReload = false) => {
+  const generation = ++loadGeneration
   accountsLoading.value = true
   try {
-    // 构建查询参数（用于其他筛选情况）
-    const params = {}
-    if (platformFilter.value !== 'all' && !platformGroupMap[platformFilter.value]) {
-      params.platform = platformFilter.value
-    }
-    if (groupFilter.value !== 'all') {
-      params.groupId = groupFilter.value
-    }
-
     const platformsToFetch = getPlatformsForFilter(platformFilter.value)
+    const fetchPlatform = async (platform) => {
+      try {
+        const res = await platformRequestHandlers[platform]()
+        return { platform, success: !!res?.success, data: res?.data, message: res?.message || '' }
+      } catch (error) {
+        return { platform, success: false, data: [], message: error?.message || '' }
+      }
+    }
 
-    // 使用缓存机制加载绑定计数和分组数据（不再加载完整的 API Keys 数据）
-    await Promise.all([loadBindingCounts(forceReload), loadAccountGroups(forceReload)])
+    // 各账户列表与绑定、分组、临时状态独立，可并行读取。
+    const [platformResults, tempRes] = await Promise.all([
+      Promise.all(platformsToFetch.map(fetchPlatform)),
+      httpApis.getTempUnavailableApi().catch(() => null),
+      loadBindingCounts(forceReload),
+      loadAccountGroups(forceReload)
+    ])
 
-    // 后端账户API已经包含分组信息，不需要单独加载分组成员关系
-    // await loadGroupMembers(forceReload)
-
-    const platformResults = await Promise.all(
-      platformsToFetch.map(async (platform) => {
-        const handler = platformRequestHandlers[platform]
-        if (!handler) {
-          return { platform, success: true, data: [], message: '' }
-        }
-
-        try {
-          const res = await handler(params)
-          return {
-            platform,
-            success: !!res?.success,
-            data: res?.data,
-            message: res?.message || ''
-          }
-        } catch (error) {
-          console.debug(`Failed to load ${platform} accounts:`, error)
-          return { platform, success: false, data: [], message: error?.message || '' }
-        }
-      })
-    )
-
+    if (generation !== loadGeneration) return
     const failedPlatforms = platformResults.filter((item) => !item.success)
     if (failedPlatforms.length > 0) {
       const failedLabels = failedPlatforms.map((item) => item.platform).join(', ')
@@ -3682,109 +3226,18 @@ const loadAccounts = async (forceReload = false) => {
 
     const allAccounts = []
     const counts = bindingCounts.value || {}
-    let openaiResponsesRaw = []
-
-    const appendAccounts = (platform, data) => {
-      const list = Array.isArray(data) ? data : []
-      if (list.length === 0) return
-
-      switch (platform) {
-        case 'claude': {
-          const items = list.map((acc) => {
-            const boundApiKeysCount = counts.claudeAccountId?.[acc.id] || 0
-            return { ...acc, platform: 'claude', boundApiKeysCount }
-          })
-          allAccounts.push(...items)
-          break
-        }
-        case 'claude-console': {
-          const items = list.map((acc) => {
-            const boundApiKeysCount = counts.claudeConsoleAccountId?.[acc.id] || 0
-            return { ...acc, platform: 'claude-console', boundApiKeysCount }
-          })
-          allAccounts.push(...items)
-          break
-        }
-        case 'bedrock': {
-          const items = list.map((acc) => ({ ...acc, platform: 'bedrock', boundApiKeysCount: 0 }))
-          allAccounts.push(...items)
-          break
-        }
-        case 'gemini': {
-          const items = list.map((acc) => {
-            const boundApiKeysCount = counts.geminiAccountId?.[acc.id] || 0
-            return { ...acc, platform: 'gemini', boundApiKeysCount }
-          })
-          allAccounts.push(...items)
-          break
-        }
-        case 'openai': {
-          const items = list.map((acc) => {
-            const boundApiKeysCount = counts.openaiAccountId?.[acc.id] || 0
-            return { ...acc, platform: 'openai', boundApiKeysCount }
-          })
-          allAccounts.push(...items)
-          break
-        }
-        case 'azure_openai': {
-          const items = list.map((acc) => {
-            const boundApiKeysCount = counts.azureOpenaiAccountId?.[acc.id] || 0
-            return { ...acc, platform: 'azure_openai', boundApiKeysCount }
-          })
-          allAccounts.push(...items)
-          break
-        }
-        case 'openai-responses': {
-          openaiResponsesRaw = list
-          break
-        }
-        case 'ccr': {
-          const items = list.map((acc) => ({ ...acc, platform: 'ccr', boundApiKeysCount: 0 }))
-          allAccounts.push(...items)
-          break
-        }
-        case 'droid': {
-          const items = list.map((acc) => {
-            const boundApiKeysCount = counts.droidAccountId?.[acc.id] || acc.boundApiKeysCount || 0
-            return { ...acc, platform: 'droid', boundApiKeysCount }
-          })
-          allAccounts.push(...items)
-          break
-        }
-        case 'grok': {
-          const items = list.map((acc) => {
-            const boundApiKeysCount = counts.grokAccountId?.[acc.id] || acc.boundApiKeysCount || 0
-            return { ...acc, platform: 'grok', boundApiKeysCount }
-          })
-          allAccounts.push(...items)
-          break
-        }
-        case 'gemini-api': {
-          const items = list.map((acc) => {
-            const boundApiKeysCount = counts.geminiAccountId?.[`api:${acc.id}`] || 0
-            return { ...acc, platform: 'gemini-api', boundApiKeysCount }
-          })
-          allAccounts.push(...items)
-          break
-        }
-        default:
-          break
+    for (const { platform, success, data } of platformResults) {
+      if (!success || !Array.isArray(data)) continue
+      const bindings = {
+        claude: counts.claudeAccountId,
+        'claude-console': counts.claudeConsoleAccountId,
+        openai: counts.openaiAccountId,
+        'openai-responses': counts.openaiAccountId
+      }[platform]
+      for (const account of data) {
+        const key = platform === 'openai-responses' ? `responses:${account.id}` : account.id
+        allAccounts.push({ ...account, platform, boundApiKeysCount: bindings?.[key] || 0 })
       }
-    }
-
-    platformResults.forEach(({ platform, success, data }) => {
-      if (success) {
-        appendAccounts(platform, data || [])
-      }
-    })
-
-    if (openaiResponsesRaw.length > 0) {
-      const responsesAccounts = openaiResponsesRaw.map((acc) => {
-        const boundApiKeysCount = counts.openaiAccountId?.[`responses:${acc.id}`] || 0
-        return { ...acc, platform: 'openai-responses', boundApiKeysCount }
-      })
-
-      allAccounts.push(...responsesAccounts)
     }
 
     // 根据分组筛选器过滤账户
@@ -3807,63 +3260,43 @@ const loadAccounts = async (forceReload = false) => {
       }
     }
 
-    filteredAccounts = filteredAccounts.map((account) => {
-      const proxyConfig = normalizeProxyData(account.proxyConfig || account.proxy)
+    accounts.value = filteredAccounts.map((account) => {
+      const tempStatus =
+        tempRes?.success && resolveTempUnavailableStatusForAccount(tempRes.data, account)
       return {
         ...account,
-        proxyConfig: proxyConfig || null
+        proxyConfig: normalizeProxyData(account.proxyConfig || account.proxy) || null,
+        ...(tempStatus && { tempUnavailable: tempStatus })
       }
     })
-
-    // 获取临时不可用状态并附加到账户数据
-    try {
-      const tempRes = await httpApis.getTempUnavailableApi()
-      if (tempRes?.success && tempRes.data) {
-        const tempStatuses = tempRes.data
-        filteredAccounts = filteredAccounts.map((account) => {
-          const tempStatus = resolveTempUnavailableStatusForAccount(tempStatuses, account)
-          if (tempStatus) {
-            return { ...account, tempUnavailable: tempStatus }
-          }
-          return account
-        })
-      }
-    } catch {
-      // 忽略错误，不影响账户列表显示
-    }
-
-    accounts.value = filteredAccounts
     cleanupSelectedAccounts()
 
     // 异步加载 Claude OAuth 账户的 usage 数据
     if (filteredAccounts.some((acc) => acc.platform === 'claude')) {
-      loadClaudeUsage().catch((err) => {
+      loadClaudeUsage(generation).catch((err) => {
         console.debug('Claude usage loading failed:', err)
       })
     }
 
     // 异步加载余额缓存（按平台批量）
-    loadBalanceCacheForAccounts().catch((err) => {
+    loadBalanceCacheForAccounts(generation).catch((err) => {
       console.debug('Balance cache loading failed:', err)
     })
   } catch (error) {
     showToast('加载账户失败', 'error')
   } finally {
-    accountsLoading.value = false
+    if (generation === loadGeneration) accountsLoading.value = false
   }
 }
 
 // 异步加载 Claude 账户的 Usage 数据
-const loadClaudeUsage = async () => {
+const loadClaudeUsage = async (generation) => {
   const response = await httpApis.getClaudeAccountsUsageApi()
-  if (response.success && response.data) {
-    const usageMap = response.data
-    accounts.value = accounts.value.map((account) => {
-      if (account.platform === 'claude' && usageMap[account.id]) {
-        return { ...account, claudeUsage: usageMap[account.id] }
-      }
-      return account
-    })
+  if (generation !== loadGeneration || !response.success || !response.data) return
+  for (const account of accounts.value) {
+    if (account.platform === 'claude' && response.data[account.id]) {
+      account.claudeUsage = response.data[account.id]
+    }
   }
 }
 
@@ -3944,7 +3377,9 @@ const loadAccountGroups = async (forceReload = false) => {
   if (!forceReload && groupsLoaded.value) return
   const response = await httpApis.getAccountGroupsApi()
   if (response.success) {
-    accountGroups.value = response.data || []
+    accountGroups.value = (response.data || []).filter((group) =>
+      ['claude', 'openai'].includes(group.platform)
+    )
     groupsLoaded.value = true
   }
 }
@@ -4341,14 +3776,12 @@ const getRateLimitRemainingMinutes = (account) => {
 
 // 打开创建账户模态框
 const openCreateAccountModal = () => {
-  newAccountPlatform.value = null // 重置选择的平台
   showCreateAccountModal.value = true
 }
 
 // 关闭创建账户模态框
 const closeCreateAccountModal = () => {
   showCreateAccountModal.value = false
-  newAccountPlatform.value = null
 }
 
 // 编辑账户
@@ -4364,12 +3797,8 @@ const getBoundApiKeysForAccount = (account) => {
     return (
       key.claudeAccountId === accountId ||
       key.claudeConsoleAccountId === accountId ||
-      key.geminiAccountId === accountId ||
       key.openaiAccountId === accountId ||
-      key.azureOpenaiAccountId === accountId ||
-      key.openaiAccountId === `responses:${accountId}` ||
-      key.geminiAccountId === `api:${accountId}` ||
-      key.grokAccountId === accountId
+      key.openaiAccountId === `responses:${accountId}`
     )
   })
 }
@@ -4380,24 +3809,10 @@ const resolveAccountDeleteEndpoint = (account) => {
       return `/admin/claude-accounts/${account.id}`
     case 'claude-console':
       return `/admin/claude-console-accounts/${account.id}`
-    case 'bedrock':
-      return `/admin/bedrock-accounts/${account.id}`
     case 'openai':
       return `/admin/openai-accounts/${account.id}`
-    case 'azure_openai':
-      return `/admin/azure-openai-accounts/${account.id}`
     case 'openai-responses':
       return `/admin/openai-responses-accounts/${account.id}`
-    case 'ccr':
-      return `/admin/ccr-accounts/${account.id}`
-    case 'gemini':
-      return `/admin/gemini-accounts/${account.id}`
-    case 'droid':
-      return `/admin/droid-accounts/${account.id}`
-    case 'grok':
-      return `/admin/grok-accounts/${account.id}`
-    case 'gemini-api':
-      return `/admin/gemini-api-accounts/${account.id}`
     default:
       return null
   }
@@ -4539,30 +3954,14 @@ const RESET_STATUS_ENDPOINT_MAP = {
   openai: (id) => `/admin/openai-accounts/${id}/reset-status`,
   'openai-responses': (id) => `/admin/openai-responses-accounts/${id}/reset-status`,
   claude: (id) => `/admin/claude-accounts/${id}/reset-status`,
-  'claude-console': (id) => `/admin/claude-console-accounts/${id}/reset-status`,
-  ccr: (id) => `/admin/ccr-accounts/${id}/reset-status`,
-  droid: (id) => `/admin/droid-accounts/${id}/reset-status`,
-  grok: (id) => `/admin/grok-accounts/${id}/reset-status`,
-  'gemini-api': (id) => `/admin/gemini-api-accounts/${id}/reset-status`,
-  gemini: (id) => `/admin/gemini-accounts/${id}/reset-status`,
-  bedrock: (id) => `/admin/bedrock-accounts/${id}/reset-status`,
-  'azure-openai': (id) => `/admin/azure-openai-accounts/${id}/reset-status`,
-  azure_openai: (id) => `/admin/azure-openai-accounts/${id}/reset-status`
+  'claude-console': (id) => `/admin/claude-console-accounts/${id}/reset-status`
 }
 
 const TOGGLE_SCHEDULABLE_ENDPOINT_MAP = {
   claude: (id) => `/admin/claude-accounts/${id}/toggle-schedulable`,
   'claude-console': (id) => `/admin/claude-console-accounts/${id}/toggle-schedulable`,
-  bedrock: (id) => `/admin/bedrock-accounts/${id}/toggle-schedulable`,
-  gemini: (id) => `/admin/gemini-accounts/${id}/toggle-schedulable`,
   openai: (id) => `/admin/openai-accounts/${id}/toggle-schedulable`,
-  azure_openai: (id) => `/admin/azure-openai-accounts/${id}/toggle-schedulable`,
-  'azure-openai': (id) => `/admin/azure-openai-accounts/${id}/toggle-schedulable`,
-  'openai-responses': (id) => `/admin/openai-responses-accounts/${id}/toggle-schedulable`,
-  ccr: (id) => `/admin/ccr-accounts/${id}/toggle-schedulable`,
-  droid: (id) => `/admin/droid-accounts/${id}/toggle-schedulable`,
-  grok: (id) => `/admin/grok-accounts/${id}/toggle-schedulable`,
-  'gemini-api': (id) => `/admin/gemini-api-accounts/${id}/toggle-schedulable`
+  'openai-responses': (id) => `/admin/openai-responses-accounts/${id}/toggle-schedulable`
 }
 
 const resolveEndpointByPlatform = (mapping, platform, id) => {
@@ -4665,126 +4064,10 @@ const getClaudeAuthType = (account) => {
   return 'OAuth'
 }
 
-// 获取 Gemini 账号的添加方式
-const getGeminiAuthType = () => {
-  // Gemini 统一显示 OAuth
-  return 'OAuth'
-}
-
 // 获取 OpenAI 账号的添加方式
 const getOpenAIAuthType = () => {
   // OpenAI 统一显示 OAuth
   return 'OAuth'
-}
-
-// 获取 Droid 账号的认证方式
-const getDroidAuthType = (account) => {
-  if (!account || typeof account !== 'object') {
-    return 'OAuth'
-  }
-
-  const apiKeyModeFlag =
-    account.isApiKeyMode ?? account.is_api_key_mode ?? account.apiKeyMode ?? account.api_key_mode
-
-  if (
-    apiKeyModeFlag === true ||
-    apiKeyModeFlag === 'true' ||
-    apiKeyModeFlag === 1 ||
-    apiKeyModeFlag === '1'
-  ) {
-    return 'API Key'
-  }
-
-  const methodCandidate =
-    account.authenticationMethod ||
-    account.authMethod ||
-    account.authentication_mode ||
-    account.authenticationMode ||
-    account.authentication_method ||
-    account.auth_type ||
-    account.authType ||
-    account.authentication_type ||
-    account.authenticationType ||
-    account.droidAuthType ||
-    account.droidAuthenticationMethod ||
-    account.method ||
-    account.auth ||
-    ''
-
-  if (typeof methodCandidate === 'string') {
-    const normalized = methodCandidate.trim().toLowerCase()
-    const compacted = normalized.replace(/[\s_-]/g, '')
-
-    if (compacted === 'apikey') {
-      return 'API Key'
-    }
-  }
-
-  return 'OAuth'
-}
-
-// 判断是否为 API Key 模式的 Droid 账号
-const isDroidApiKeyMode = (account) => getDroidAuthType(account) === 'API Key'
-
-// 获取 Droid 账号的 API Key 数量
-const getDroidApiKeyCount = (account) => {
-  if (!account || typeof account !== 'object') {
-    return 0
-  }
-
-  // 优先使用 apiKeys 数组来计算正常状态的 API Keys
-  if (Array.isArray(account.apiKeys)) {
-    // 只计算状态不是 'error' 的 API Keys
-    return account.apiKeys.filter((apiKey) => apiKey.status !== 'error').length
-  }
-
-  // 如果是字符串格式的 apiKeys，尝试解析
-  if (typeof account.apiKeys === 'string' && account.apiKeys.trim()) {
-    try {
-      const parsed = JSON.parse(account.apiKeys)
-      if (Array.isArray(parsed)) {
-        // 只计算状态不是 'error' 的 API Keys
-        return parsed.filter((apiKey) => apiKey.status !== 'error').length
-      }
-    } catch (error) {
-      // 忽略解析错误，继续使用其他字段
-    }
-  }
-
-  const candidates = [
-    account.apiKeyCount,
-    account.api_key_count,
-    account.apiKeysCount,
-    account.api_keys_count
-  ]
-
-  for (const candidate of candidates) {
-    const value = Number(candidate)
-    if (Number.isFinite(value) && value >= 0) {
-      return value
-    }
-  }
-
-  return 0
-}
-
-// 根据数量返回徽标样式
-const getDroidApiKeyBadgeClasses = (account) => {
-  const count = getDroidApiKeyCount(account)
-  const baseClass =
-    'ml-1 inline-flex items-center gap-1 rounded-md border px-1.5 py-[1px] text-[10px] font-medium shadow-sm backdrop-blur-sm'
-
-  if (count > 0) {
-    return [
-      baseClass,
-      'border-cyan-200 bg-cyan-50/90 text-cyan-700 dark:border-cyan-500/40 dark:bg-cyan-900/40 dark:text-cyan-200'
-    ]
-  }
-
-  return [
-    baseClass,
-    'border-rose-200 bg-rose-50/90 text-rose-600 dark:border-rose-500/40 dark:bg-rose-900/40 dark:text-rose-200'
-  ]
 }
 
 // 获取 Claude 账号类型显示
@@ -4935,7 +4218,7 @@ const dedupeRoutingReasons = (reasons) => {
 
 const isAccountExpiredForRouting = (account) => {
   if (!account || !account.expiresAt) return false
-  if (account.platform !== 'claude-console' && account.platform !== 'bedrock') return false
+  if (account.platform !== 'claude-console') return false
   return isExpired(account.expiresAt)
 }
 
@@ -5403,42 +4686,6 @@ const hasCodexWindow = (usageItem) => {
 const hasAnyCodexWindow = (codexUsage) =>
   !!codexUsage && (hasCodexWindow(codexUsage.primary) || hasCodexWindow(codexUsage.secondary))
 
-const grokRollingWindows = [
-  { key: 'fiveHour', label: '5h' },
-  { key: 'oneDay', label: '1d' },
-  { key: 'sevenDay', label: '7d' },
-  { key: 'thirtyDay', label: '30d' }
-]
-
-const grokRollingMaxCost = (rolling) =>
-  Math.max(...grokRollingWindows.map((window) => Number(rolling?.[window.key]?.cost || 0)), 0)
-
-const grokRollingBarWidth = (usage, maxCost) => {
-  const cost = Number(usage?.cost || 0)
-  if (!maxCost || cost <= 0) {
-    return '0%'
-  }
-  return `${Math.max(6, Math.min(100, (cost / maxCost) * 100))}%`
-}
-
-const formatGrokRollingTooltip = (usage) => {
-  const cost = formatCost(usage?.cost || 0)
-  const tokens = formatNumber(usage?.tokens || 0)
-  const requests = usage?.requests || 0
-  return `$${cost} · ${tokens} tokens · ${requests} 次`
-}
-
-const grokQuotaWindows = (account) => {
-  const usage = account?.grokUsage
-  if (!usage) {
-    return []
-  }
-  return [
-    { key: 'tokens', label: 'tokens', ...(usage.tokens || {}) },
-    { key: 'requests', label: 'req', ...(usage.requests || {}) }
-  ]
-}
-
 // 格式化剩余时间
 const formatCodexRemaining = (usageItem) => {
   if (!usageItem) {
@@ -5661,29 +4908,11 @@ const handleSaveAccountExpiry = async ({ accountId, expiresAt }) => {
       case 'claude-oauth':
         endpoint = `/admin/claude-accounts/${accountId}`
         break
-      case 'gemini':
-        endpoint = `/admin/gemini-accounts/${accountId}`
-        break
       case 'claude-console':
         endpoint = `/admin/claude-console-accounts/${accountId}`
         break
-      case 'bedrock':
-        endpoint = `/admin/bedrock-accounts/${accountId}`
-        break
-      case 'ccr':
-        endpoint = `/admin/ccr-accounts/${accountId}`
-        break
       case 'openai':
         endpoint = `/admin/openai-accounts/${accountId}` // 使用 :id
-        break
-      case 'droid':
-        endpoint = `/admin/droid-accounts/${accountId}` // 使用 :id
-        break
-      case 'grok':
-        endpoint = `/admin/grok-accounts/${accountId}`
-        break
-      case 'azure_openai':
-        endpoint = `/admin/azure-openai-accounts/${accountId}` // 使用 :id
         break
       case 'openai-responses':
         endpoint = `/admin/openai-responses-accounts/${accountId}` // 使用 :id

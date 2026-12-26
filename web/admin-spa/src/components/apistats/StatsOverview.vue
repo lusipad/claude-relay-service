@@ -360,12 +360,8 @@ const isApiKeyExpiringSoon = (expiresAt) => {
 const formatPermissions = (permissions) => {
   const map = {
     claude: 'Claude',
-    gemini: 'Gemini',
-    codex: 'Codex',
-    droid: 'Droid',
-    bedrock: 'Bedrock',
-    azure: 'Azure',
-    ccr: 'CCR'
+    openai: 'Codex',
+    codex: 'Codex'
   }
   // 空值 = 全部服务
   if (!permissions) return '全部服务'
@@ -383,7 +379,12 @@ const formatPermissions = (permissions) => {
   if (Array.isArray(parsed) && parsed.length === 0) return '全部服务'
   // 数组格式
   if (Array.isArray(parsed)) {
-    return parsed.map((p) => map[p] || p).join(', ')
+    return (
+      parsed
+        .map((p) => map[p])
+        .filter(Boolean)
+        .join(', ') || '无可用服务'
+    )
   }
   return map[permissions] || permissions
 }

@@ -511,80 +511,21 @@
                                 {{ getClaudeBindingInfo(key) }}
                               </span>
                             </div>
-                            <!-- Gemini 绑定 -->
-                            <div v-if="key.geminiAccountId" class="flex items-center gap-1 text-xs">
-                              <span
-                                class="inline-flex items-center rounded bg-yellow-100 px-1.5 py-0.5 text-yellow-700 dark:bg-yellow-900/30 dark:text-yellow-300"
-                              >
-                                <i class="fas fa-robot mr-1 text-[10px]" />
-                                Gemini
-                              </span>
-                              <span class="truncate text-gray-600 dark:text-gray-400">
-                                {{ getGeminiBindingInfo(key) }}
-                              </span>
-                            </div>
-                            <!-- OpenAI 绑定 -->
+                            <!-- Codex 绑定 -->
                             <div v-if="key.openaiAccountId" class="flex items-center gap-1 text-xs">
                               <span
                                 class="inline-flex items-center rounded bg-gray-100 px-1.5 py-0.5 text-gray-700 dark:bg-gray-700 dark:text-gray-300"
                               >
                                 <i class="fa-openai mr-1 text-[10px]" />
-                                OpenAI
+                                Codex
                               </span>
                               <span class="truncate text-gray-600 dark:text-gray-400">
                                 {{ getOpenAIBindingInfo(key) }}
                               </span>
                             </div>
-                            <!-- Bedrock 绑定 -->
-                            <div
-                              v-if="key.bedrockAccountId"
-                              class="flex items-center gap-1 text-xs"
-                            >
-                              <span
-                                class="inline-flex items-center rounded bg-orange-100 px-1.5 py-0.5 text-orange-700 dark:bg-orange-900/30 dark:text-orange-300"
-                              >
-                                <i class="fas fa-cloud mr-1 text-[10px]" />
-                                Bedrock
-                              </span>
-                              <span class="truncate text-gray-600 dark:text-gray-400">
-                                {{ getBedrockBindingInfo(key) }}
-                              </span>
-                            </div>
-                            <!-- Droid 绑定 -->
-                            <div v-if="key.droidAccountId" class="flex items-center gap-1 text-xs">
-                              <span
-                                class="inline-flex items-center rounded bg-cyan-100 px-1.5 py-0.5 text-cyan-700 dark:bg-cyan-900/30 dark:text-cyan-300"
-                              >
-                                <i class="fas fa-robot mr-1 text-[10px]" />
-                                Droid
-                              </span>
-                              <span class="truncate text-gray-600 dark:text-gray-400">
-                                {{ getDroidBindingInfo(key) }}
-                              </span>
-                            </div>
-                            <!-- Grok 绑定 -->
-                            <div v-if="key.grokAccountId" class="flex items-center gap-1 text-xs">
-                              <span
-                                class="inline-flex items-center rounded bg-zinc-200 px-1.5 py-0.5 text-zinc-800 dark:bg-zinc-800 dark:text-zinc-200"
-                              >
-                                <i class="fas fa-bolt mr-1 text-[10px]" />
-                                Grok
-                              </span>
-                              <span class="truncate text-gray-600 dark:text-gray-400">
-                                {{ getGrokBindingInfo(key) }}
-                              </span>
-                            </div>
                             <!-- 共享池 -->
                             <div
-                              v-if="
-                                !key.claudeAccountId &&
-                                !key.claudeConsoleAccountId &&
-                                !key.geminiAccountId &&
-                                !key.openaiAccountId &&
-                                !key.bedrockAccountId &&
-                                !key.droidAccountId &&
-                                !key.grokAccountId
-                              "
+                              v-if="!hasAnyBinding(key)"
                               class="text-xs text-gray-500 dark:text-gray-400"
                             >
                               <i class="fas fa-share-alt mr-1" />
@@ -1351,79 +1292,20 @@
                     {{ getClaudeBindingInfo(key) }}
                   </span>
                 </div>
-                <!-- Gemini 绑定 -->
-                <div v-if="key.geminiAccountId" class="flex flex-wrap items-center gap-1 text-xs">
-                  <span
-                    class="inline-flex items-center rounded bg-yellow-100 px-2 py-0.5 text-yellow-700 dark:bg-yellow-900/30 dark:text-yellow-300"
-                  >
-                    <i class="fas fa-robot mr-1" />
-                    Gemini
-                  </span>
-                  <span class="text-gray-600 dark:text-gray-400">
-                    {{ getGeminiBindingInfo(key) }}
-                  </span>
-                </div>
-                <!-- OpenAI 绑定 -->
+                <!-- Codex 绑定 -->
                 <div v-if="key.openaiAccountId" class="flex flex-wrap items-center gap-1 text-xs">
                   <span
                     class="inline-flex items-center rounded bg-gray-100 px-2 py-0.5 text-gray-700 dark:bg-gray-700 dark:text-gray-300"
                   >
                     <i class="fa-openai mr-1" />
-                    OpenAI
+                    Codex
                   </span>
                   <span class="text-gray-600 dark:text-gray-400">
                     {{ getOpenAIBindingInfo(key) }}
                   </span>
                 </div>
-                <!-- Bedrock 绑定 -->
-                <div v-if="key.bedrockAccountId" class="flex flex-wrap items-center gap-1 text-xs">
-                  <span
-                    class="inline-flex items-center rounded bg-orange-100 px-2 py-0.5 text-orange-700 dark:bg-orange-900/30 dark:text-orange-300"
-                  >
-                    <i class="fas fa-cloud mr-1" />
-                    Bedrock
-                  </span>
-                  <span class="text-gray-600 dark:text-gray-400">
-                    {{ getBedrockBindingInfo(key) }}
-                  </span>
-                </div>
-                <!-- Droid 绑定 -->
-                <div v-if="key.droidAccountId" class="flex flex-wrap items-center gap-1 text-xs">
-                  <span
-                    class="inline-flex items-center rounded bg-cyan-100 px-2 py-0.5 text-cyan-700 dark:bg-cyan-900/30 dark:text-cyan-300"
-                  >
-                    <i class="fas fa-robot mr-1" />
-                    Droid
-                  </span>
-                  <span class="text-gray-600 dark:text-gray-400">
-                    {{ getDroidBindingInfo(key) }}
-                  </span>
-                </div>
-                <!-- Grok 绑定 -->
-                <div v-if="key.grokAccountId" class="flex flex-wrap items-center gap-1 text-xs">
-                  <span
-                    class="inline-flex items-center rounded bg-zinc-200 px-2 py-0.5 text-zinc-800 dark:bg-zinc-800 dark:text-zinc-200"
-                  >
-                    <i class="fas fa-bolt mr-1" />
-                    Grok
-                  </span>
-                  <span class="text-gray-600 dark:text-gray-400">
-                    {{ getGrokBindingInfo(key) }}
-                  </span>
-                </div>
                 <!-- 无绑定时显示共享池 -->
-                <div
-                  v-if="
-                    !key.claudeAccountId &&
-                    !key.claudeConsoleAccountId &&
-                    !key.geminiAccountId &&
-                    !key.openaiAccountId &&
-                    !key.bedrockAccountId &&
-                    !key.droidAccountId &&
-                    !key.grokAccountId
-                  "
-                  class="text-xs text-gray-500 dark:text-gray-400"
-                >
+                <div v-if="!hasAnyBinding(key)" class="text-xs text-gray-500 dark:text-gray-400">
                   <i class="fas fa-share-alt mr-1" />
                   使用共享池
                 </div>
@@ -1943,20 +1825,20 @@
                               Claude Console
                             </span>
                           </div>
-                          <!-- Gemini 绑定 -->
-                          <div
-                            v-else-if="key.geminiAccountId"
-                            class="flex items-center gap-1 text-xs"
-                          >
+                          <!-- Codex 绑定 -->
+                          <div v-if="key.openaiAccountId" class="flex items-center gap-1 text-xs">
                             <span
                               class="inline-flex items-center rounded bg-purple-100 px-1.5 py-0.5 text-purple-700 dark:bg-purple-900/30 dark:text-purple-300"
                             >
-                              <i class="fa-google mr-1 text-[10px]" />
-                              Gemini
+                              <i class="fa-openai mr-1 text-[10px]" />
+                              Codex
                             </span>
                           </div>
                           <!-- 共享池 -->
-                          <div v-else class="text-xs text-gray-500 dark:text-gray-400">
+                          <div
+                            v-if="!hasAnyBinding(key)"
+                            class="text-xs text-gray-500 dark:text-gray-400"
+                          >
                             <i class="fas fa-share-alt mr-1" />
                             共享池
                           </div>
@@ -2116,16 +1998,20 @@
     <CreateApiKeyModal
       v-if="showCreateApiKeyModal"
       :accounts="accounts"
+      :accounts-loading="accountsLoading"
       @batch-success="handleBatchCreateSuccess"
       @close="showCreateApiKeyModal = false"
+      @refresh-accounts="loadAccounts(true)"
       @success="handleCreateSuccess"
     />
 
     <EditApiKeyModal
       v-if="showEditApiKeyModal"
       :accounts="accounts"
+      :accounts-loading="accountsLoading"
       :api-key="editingApiKey"
       @close="showEditApiKeyModal = false"
+      @refresh-accounts="loadAccounts(true)"
       @success="handleEditSuccess"
     />
 
@@ -2151,8 +2037,10 @@
     <BatchEditApiKeyModal
       v-if="showBatchEditModal"
       :accounts="accounts"
+      :accounts-loading="accountsLoading"
       :selected-keys="selectedApiKeys"
       @close="showBatchEditModal = false"
+      @refresh-accounts="loadAccounts(true)"
       @success="handleBatchEditSuccess"
     />
 
@@ -2192,19 +2080,21 @@
 </template>
 
 <script setup>
-import { ref, reactive, computed, onMounted, onUnmounted, watch } from 'vue'
+import {
+  ref,
+  shallowRef,
+  reactive,
+  computed,
+  defineAsyncComponent,
+  onMounted,
+  onUnmounted,
+  watch
+} from 'vue'
 import { useRouter } from 'vue-router'
 import { showToast, copyText, formatNumber, formatDate } from '@/utils/tools'
 
 import * as httpApis from '@/utils/http_apis'
 import { useAuthStore } from '@/stores/auth'
-import * as XLSX from 'xlsx-js-style'
-import CreateApiKeyModal from '@/components/apikeys/CreateApiKeyModal.vue'
-import EditApiKeyModal from '@/components/apikeys/EditApiKeyModal.vue'
-import RenewApiKeyModal from '@/components/apikeys/RenewApiKeyModal.vue'
-import NewApiKeyModal from '@/components/apikeys/NewApiKeyModal.vue'
-import BatchApiKeyModal from '@/components/apikeys/BatchApiKeyModal.vue'
-import BatchEditApiKeyModal from '@/components/apikeys/BatchEditApiKeyModal.vue'
 import ExpiryEditModal from '@/components/apikeys/ExpiryEditModal.vue'
 import UsageDetailModal from '@/components/apikeys/UsageDetailModal.vue'
 import TagManagementModal from '@/components/apikeys/TagManagementModal.vue'
@@ -2212,6 +2102,23 @@ import LimitProgressBar from '@/components/apikeys/LimitProgressBar.vue'
 import CustomDropdown from '@/components/common/CustomDropdown.vue'
 import ActionDropdown from '@/components/common/ActionDropdown.vue'
 import ConfirmModal from '@/components/common/ConfirmModal.vue'
+
+const CreateApiKeyModal = defineAsyncComponent(
+  () => import('@/components/apikeys/CreateApiKeyModal.vue')
+)
+const EditApiKeyModal = defineAsyncComponent(
+  () => import('@/components/apikeys/EditApiKeyModal.vue')
+)
+const BatchEditApiKeyModal = defineAsyncComponent(
+  () => import('@/components/apikeys/BatchEditApiKeyModal.vue')
+)
+const RenewApiKeyModal = defineAsyncComponent(
+  () => import('@/components/apikeys/RenewApiKeyModal.vue')
+)
+const NewApiKeyModal = defineAsyncComponent(() => import('@/components/apikeys/NewApiKeyModal.vue'))
+const BatchApiKeyModal = defineAsyncComponent(
+  () => import('@/components/apikeys/BatchApiKeyModal.vue')
+)
 
 // 响应式数据
 const router = useRouter()
@@ -2293,21 +2200,8 @@ const lastUsageLoading = ref(new Set())
 const apiKeyModelStats = ref({})
 const apiKeyDateFilters = ref({})
 const defaultTime = ref([new Date(2000, 1, 1, 0, 0, 0), new Date(2000, 2, 1, 23, 59, 59)])
-const accounts = ref({
-  claude: [],
-  gemini: [],
-  geminiApi: [], // 添加 Gemini-API 账号列表（用于传递给子组件初始化）
-  openai: [],
-  openaiResponses: [], // 添加 OpenAI-Responses 账号列表
-  bedrock: [],
-  droid: [],
-  grok: [],
-  claudeGroups: [],
-  geminiGroups: [],
-  openaiGroups: [],
-  droidGroups: [],
-  grokGroups: []
-})
+// 每次刷新只替换整份快照，避免为所有账号和嵌套统计创建深层响应式代理。
+const accounts = shallowRef({ claude: [], openai: [], claudeGroups: [], openaiGroups: [] })
 // 账号数据加载状态
 const accountsLoading = ref(false)
 const accountsLoaded = ref(false)
@@ -2489,143 +2383,44 @@ const paginatedApiKeys = computed(() => {
   return apiKeys.value
 })
 
-// 加载账户列表（支持缓存和强制刷新）
+// 表格和三个弹窗共用同一份数据。只有当前页有绑定或打开表单时才请求。
 const loadAccounts = async (forceRefresh = false) => {
-  // 如果已加载且不强制刷新，则跳过
-  if (accountsLoaded.value && !forceRefresh) {
-    return
-  }
-
+  if (accountsLoading.value || (accountsLoaded.value && !forceRefresh)) return
   accountsLoading.value = true
   try {
-    const [
-      claudeData,
-      claudeConsoleData,
-      geminiData,
-      geminiApiData,
-      openaiData,
-      openaiResponsesData,
-      bedrockData,
-      droidData,
-      grokData,
-      groupsData
-    ] = await Promise.all([
+    const results = await Promise.all([
       httpApis.getClaudeAccountsApi(),
       httpApis.getClaudeConsoleAccountsApi(),
-      httpApis.getGeminiAccountsApi(),
-      httpApis.getGeminiApiAccountsApi(),
       httpApis.getOpenAIAccountsApi(),
       httpApis.getOpenAIResponsesAccountsApi(),
-      httpApis.getBedrockAccountsApi(),
-      httpApis.getDroidAccountsApi(),
-      httpApis.getGrokAccountsApi(),
       httpApis.getAccountGroupsApi()
     ])
-
-    // 合并Claude OAuth账户和Claude Console账户
-    const claudeAccounts = []
-
-    if (claudeData.success) {
-      claudeData.data?.forEach((account) => {
-        claudeAccounts.push({
-          ...account,
-          platform: 'claude-oauth',
-          isDedicated: account.accountType === 'dedicated'
-        })
-      })
-    }
-
-    if (claudeConsoleData.success) {
-      claudeConsoleData.data?.forEach((account) => {
-        claudeAccounts.push({
-          ...account,
-          platform: 'claude-console',
-          isDedicated: account.accountType === 'dedicated'
-        })
-      })
-    }
-
-    accounts.value.claude = claudeAccounts
-
-    // 合并 Gemini OAuth 和 Gemini API 账户
-    const geminiAccounts = []
-
-    if (geminiData.success) {
-      ;(geminiData.data || []).forEach((account) => {
-        geminiAccounts.push({
-          ...account,
-          platform: 'gemini',
-          isDedicated: account.accountType === 'dedicated'
-        })
-      })
-    }
-
-    if (geminiApiData.success) {
-      // 保存原始 Gemini-API 账号列表供子组件初始化使用
-      accounts.value.geminiApi = (geminiApiData.data || []).map((account) => ({
-        ...account,
-        platform: 'gemini-api',
-        isDedicated: account.accountType === 'dedicated'
+    const [claude, consoleAccounts, openai, responses, groups] = results
+    const list = (result) => (result.success && Array.isArray(result.data) ? result.data : [])
+    const typed = (result, platform) =>
+      list(result).map(({ id, name, status, isActive, accountType, createdAt }) => ({
+        id,
+        name,
+        status,
+        isActive,
+        accountType,
+        createdAt,
+        platform
       }))
-      // 同时添加到合并列表
-      accounts.value.geminiApi.forEach((account) => {
-        geminiAccounts.push(account)
-      })
+    accounts.value = {
+      claude: [...typed(claude, 'claude-oauth'), ...typed(consoleAccounts, 'claude-console')],
+      openai: [...typed(openai, 'openai'), ...typed(responses, 'openai-responses')],
+      claudeGroups: list(groups).filter((g) => g.platform === 'claude'),
+      openaiGroups: list(groups).filter((g) => g.platform === 'openai')
     }
-
-    accounts.value.gemini = geminiAccounts
-
-    if (openaiData.success) {
-      accounts.value.openai = (openaiData.data || []).map((account) => ({
-        ...account,
-        isDedicated: account.accountType === 'dedicated'
-      }))
+    accountsLoaded.value = results.every((result) => result.success)
+    if (!accountsLoaded.value) {
+      showToast('部分账号数据未加载，请刷新账号列表', 'warning')
+    } else if (forceRefresh) {
+      showToast('账号列表已刷新', 'success')
     }
-
-    if (openaiResponsesData.success) {
-      accounts.value.openaiResponses = (openaiResponsesData.data || []).map((account) => ({
-        ...account,
-        isDedicated: account.accountType === 'dedicated'
-      }))
-    }
-
-    if (bedrockData.success) {
-      accounts.value.bedrock = (bedrockData.data || []).map((account) => ({
-        ...account,
-        isDedicated: account.accountType === 'dedicated'
-      }))
-    }
-
-    if (droidData.success) {
-      accounts.value.droid = (droidData.data || []).map((account) => ({
-        ...account,
-        platform: 'droid',
-        isDedicated: account.accountType === 'dedicated'
-      }))
-    }
-
-    if (grokData.success) {
-      accounts.value.grok = (grokData.data || []).map((account) => ({
-        ...account,
-        platform: 'grok',
-        isDedicated: account.accountType === 'dedicated'
-      }))
-    }
-
-    if (groupsData.success) {
-      // 处理分组数据
-      const allGroups = groupsData.data || []
-      accounts.value.claudeGroups = allGroups.filter((g) => g.platform === 'claude')
-      accounts.value.geminiGroups = allGroups.filter((g) => g.platform === 'gemini')
-      accounts.value.openaiGroups = allGroups.filter((g) => g.platform === 'openai')
-      accounts.value.droidGroups = allGroups.filter((g) => g.platform === 'droid')
-      accounts.value.grokGroups = allGroups.filter((g) => g.platform === 'grok')
-    }
-
-    // 标记账号数据已加载
-    accountsLoaded.value = true
   } catch {
-    // 静默处理错误
+    showToast('刷新账号列表失败', 'error')
   } finally {
     accountsLoading.value = false
   }
@@ -2727,6 +2522,7 @@ const loadApiKeys = async (clearStatsCache = true) => {
     if (data.success) {
       // 更新数据
       apiKeys.value = data.data?.items || []
+      if (apiKeys.value.some(hasAnyBinding)) loadAccounts()
 
       // 更新分页信息
       if (data.data?.pagination) {
@@ -3011,278 +2807,52 @@ const formatTokenCount = (count) => {
   return count.toString()
 }
 
-// 获取绑定账户名称
-const getBoundAccountName = (accountId) => {
-  if (!accountId) return '未知账户'
+const hasAnyBinding = (key) =>
+  !!(key.claudeAccountId || key.claudeConsoleAccountId || key.openaiAccountId)
 
-  // 检查是否是分组
-  if (accountId.startsWith('group:')) {
-    const groupId = accountId.substring(6) // 移除 'group:' 前缀
-
-    // 从Claude分组中查找
-    const claudeGroup = accounts.value.claudeGroups.find((g) => g.id === groupId)
-    if (claudeGroup) {
-      return `分组-${claudeGroup.name}`
+// 按绑定值构建索引，避免桌面与移动端每行多次全表扫描。
+const bindingIndex = computed(() => {
+  const index = { claude: new Map(), openai: new Map() }
+  for (const service of ['claude', 'openai']) {
+    const byId = index[service]
+    for (const group of accounts.value[service + 'Groups']) {
+      byId.set('group:' + group.id, '分组-' + group.name)
     }
-
-    // 从Gemini分组中查找
-    const geminiGroup = accounts.value.geminiGroups.find((g) => g.id === groupId)
-    if (geminiGroup) {
-      return `分组-${geminiGroup.name}`
+    for (const account of accounts.value[service]) {
+      const { id, name, platform, accountType } = account
+      if (platform === 'claude-console') {
+        byId.set('console:' + id, 'Console-' + name)
+        continue
+      }
+      const label = accountType === 'dedicated' ? '🔒 专属-' + name : name
+      if (platform === 'openai-responses') {
+        byId.set('responses:' + id, label)
+        // 旧 Responses 账号绑定可能不带前缀，优先保留同 ID 的 OAuth 账号。
+        if (!byId.has(id)) byId.set(id, label)
+      } else {
+        byId.set(id, label)
+      }
     }
-
-    // 从OpenAI分组中查找
-    const openaiGroup = accounts.value.openaiGroups.find((g) => g.id === groupId)
-    if (openaiGroup) {
-      return `分组-${openaiGroup.name}`
-    }
-
-    const droidGroup = accounts.value.droidGroups.find((g) => g.id === groupId)
-    if (droidGroup) {
-      return `分组-${droidGroup.name}`
-    }
-
-    const grokGroup = accounts.value.grokGroups.find((g) => g.id === groupId)
-    if (grokGroup) {
-      return `分组-${grokGroup.name}`
-    }
-
-    // 如果找不到分组，返回分组ID的前8位
-    return `分组-${groupId.substring(0, 8)}`
   }
+  return index
+})
 
-  // 从Claude账户列表中查找
-  const claudeAccount = accounts.value.claude.find((acc) => acc.id === accountId)
-  if (claudeAccount) {
-    return `${claudeAccount.name}`
-  }
-
-  // 处理 api: 前缀的 Gemini-API 账户
-  if (accountId.startsWith('api:')) {
-    const realAccountId = accountId.replace('api:', '')
-    const geminiApiAccount = accounts.value.gemini.find(
-      (acc) => acc.id === realAccountId && acc.platform === 'gemini-api'
-    )
-    if (geminiApiAccount) {
-      return `${geminiApiAccount.name}`
-    }
-    // 如果找不到，返回ID的前8位
-    return `${realAccountId.substring(0, 8)}`
-  }
-
-  // 从Gemini账户列表中查找
-  const geminiAccount = accounts.value.gemini.find((acc) => acc.id === accountId)
-  if (geminiAccount) {
-    return `${geminiAccount.name}`
-  }
-
-  // 处理 responses: 前缀的 OpenAI-Responses 账户
-  if (accountId.startsWith('responses:')) {
-    const realAccountId = accountId.replace('responses:', '')
-    const openaiResponsesAccount = accounts.value.openaiResponses.find(
-      (acc) => acc.id === realAccountId
-    )
-    if (openaiResponsesAccount) {
-      return `${openaiResponsesAccount.name}`
-    }
-    // 如果找不到，返回ID的前8位
-    return `${realAccountId.substring(0, 8)}`
-  }
-
-  // 从OpenAI账户列表中查找
-  const openaiAccount = accounts.value.openai.find((acc) => acc.id === accountId)
-  if (openaiAccount) {
-    return `${openaiAccount.name}`
-  }
-
-  // 从 OpenAI-Responses 账户列表中查找（兼容没有前缀的情况）
-  const openaiResponsesAccount = accounts.value.openaiResponses.find((acc) => acc.id === accountId)
-  if (openaiResponsesAccount) {
-    return `${openaiResponsesAccount.name}`
-  }
-
-  // 从Bedrock账户列表中查找
-  const bedrockAccount = accounts.value.bedrock.find((acc) => acc.id === accountId)
-  if (bedrockAccount) {
-    return `${bedrockAccount.name}`
-  }
-
-  const droidAccount = accounts.value.droid.find((acc) => acc.id === accountId)
-  if (droidAccount) {
-    return `${droidAccount.name}`
-  }
-
-  const grokAccount = accounts.value.grok.find((acc) => acc.id === accountId)
-  if (grokAccount) {
-    return `${grokAccount.name}`
-  }
-
-  // 如果找不到，返回账户ID的前8位
-  return `${accountId.substring(0, 8)}`
+const bindingLabel = (service, id) => {
+  if (!id) return ''
+  if (accountsLoading.value) return '加载中...'
+  const label = bindingIndex.value[service].get(id)
+  if (label) return label
+  if (!accountsLoaded.value) return '账号信息未加载'
+  if (id.startsWith('group:')) return '分组-' + id.slice(6, 14)
+  return '⚠️ ' + id.replace(/^(console|responses):/, '').slice(0, 8) + ' (账户不存在)'
 }
 
-// 检查 API Key 是否有任何账号绑定
-const hasAnyBinding = (key) => {
-  return !!(
-    key.claudeAccountId ||
-    key.claudeConsoleAccountId ||
-    key.geminiAccountId ||
-    key.openaiAccountId ||
-    key.bedrockAccountId ||
-    key.droidAccountId ||
-    key.grokAccountId
+const getClaudeBindingInfo = (key) =>
+  bindingLabel(
+    'claude',
+    key.claudeConsoleAccountId ? 'console:' + key.claudeConsoleAccountId : key.claudeAccountId
   )
-}
-
-// 获取Claude绑定信息
-const getClaudeBindingInfo = (key) => {
-  if (key.claudeAccountId) {
-    const info = getBoundAccountName(key.claudeAccountId)
-    if (key.claudeAccountId.startsWith('group:')) {
-      return info
-    }
-    // 检查账户是否存在
-    const account = accounts.value.claude.find((acc) => acc.id === key.claudeAccountId)
-    if (!account) {
-      return `⚠️ ${info} (账户不存在)`
-    }
-    if (account.accountType === 'dedicated') {
-      return `🔒 专属-${info}`
-    }
-    return info
-  }
-  if (key.claudeConsoleAccountId) {
-    const account = accounts.value.claude.find(
-      (acc) => acc.id === key.claudeConsoleAccountId && acc.platform === 'claude-console'
-    )
-    if (!account) {
-      return `⚠️ Console账户不存在`
-    }
-    return `Console-${account.name}`
-  }
-  return ''
-}
-
-// 获取Gemini绑定信息
-const getGeminiBindingInfo = (key) => {
-  if (key.geminiAccountId) {
-    const info = getBoundAccountName(key.geminiAccountId)
-    if (key.geminiAccountId.startsWith('group:')) {
-      return info
-    }
-
-    // 处理 api: 前缀的 Gemini-API 账户
-    if (key.geminiAccountId.startsWith('api:')) {
-      const realAccountId = key.geminiAccountId.replace('api:', '')
-      const account = accounts.value.gemini.find(
-        (acc) => acc.id === realAccountId && acc.platform === 'gemini-api'
-      )
-      if (!account) {
-        return `⚠️ ${info} (账户不存在)`
-      }
-      if (account.accountType === 'dedicated') {
-        return `🔒 API专属-${info}`
-      }
-      return `API-${info}`
-    }
-
-    // 检查 Gemini OAuth 账户是否存在
-    const account = accounts.value.gemini.find((acc) => acc.id === key.geminiAccountId)
-    if (!account) {
-      return `⚠️ ${info} (账户不存在)`
-    }
-    if (account.accountType === 'dedicated') {
-      return `🔒 专属-${info}`
-    }
-    return info
-  }
-  return ''
-}
-
-// 获取OpenAI绑定信息
-const getOpenAIBindingInfo = (key) => {
-  if (key.openaiAccountId) {
-    const info = getBoundAccountName(key.openaiAccountId)
-    if (key.openaiAccountId.startsWith('group:')) {
-      return info
-    }
-
-    // 处理 responses: 前缀的 OpenAI-Responses 账户
-    let account = null
-    if (key.openaiAccountId.startsWith('responses:')) {
-      const realAccountId = key.openaiAccountId.replace('responses:', '')
-      account = accounts.value.openaiResponses.find((acc) => acc.id === realAccountId)
-    } else {
-      // 查找普通 OpenAI 账户
-      account = accounts.value.openai.find((acc) => acc.id === key.openaiAccountId)
-    }
-
-    if (!account) {
-      return `⚠️ ${info} (账户不存在)`
-    }
-    if (account.accountType === 'dedicated') {
-      return `🔒 专属-${info}`
-    }
-    return info
-  }
-  return ''
-}
-
-// 获取Bedrock绑定信息
-const getBedrockBindingInfo = (key) => {
-  if (key.bedrockAccountId) {
-    const info = getBoundAccountName(key.bedrockAccountId)
-    if (key.bedrockAccountId.startsWith('group:')) {
-      return info
-    }
-    // 检查账户是否存在
-    const account = accounts.value.bedrock.find((acc) => acc.id === key.bedrockAccountId)
-    if (!account) {
-      return `⚠️ ${info} (账户不存在)`
-    }
-    if (account.accountType === 'dedicated') {
-      return `🔒 专属-${info}`
-    }
-    return info
-  }
-  return ''
-}
-
-const getDroidBindingInfo = (key) => {
-  if (key.droidAccountId) {
-    const info = getBoundAccountName(key.droidAccountId)
-    if (key.droidAccountId.startsWith('group:')) {
-      return info
-    }
-    const account = accounts.value.droid.find((acc) => acc.id === key.droidAccountId)
-    if (!account) {
-      return `⚠️ ${info} (账户不存在)`
-    }
-    if (account.accountType === 'dedicated') {
-      return `🔒 专属-${info}`
-    }
-    return info
-  }
-  return ''
-}
-
-const getGrokBindingInfo = (key) => {
-  if (key.grokAccountId) {
-    const info = getBoundAccountName(key.grokAccountId)
-    if (key.grokAccountId.startsWith('group:')) {
-      return info
-    }
-    const account = accounts.value.grok.find((acc) => acc.id === key.grokAccountId)
-    if (!account) {
-      return `⚠️ ${info} (账户不存在)`
-    }
-    if (account.accountType === 'dedicated') {
-      return `🔒 专属-${info}`
-    }
-    return info
-  }
-  return ''
-}
+const getOpenAIBindingInfo = (key) => bindingLabel('openai', key.openaiAccountId)
 
 // 检查API Key是否过期
 const isApiKeyExpired = (expiresAt) => {
@@ -4411,10 +3981,7 @@ const formatLastUsed = (dateString) => {
 
 const ACCOUNT_TYPE_LABELS = {
   claude: 'Claude',
-  openai: 'OpenAI',
-  gemini: 'Gemini',
-  droid: 'Droid',
-  grok: 'Grok',
+  openai: 'Codex',
   deleted: '已删除',
   other: '其他'
 }
@@ -4429,23 +3996,8 @@ const normalizeFrontendAccountCategory = (type) => {
   if (lower === 'claude-console' || lower === 'claude_console' || lower === 'claude') {
     return 'claude'
   }
-  if (
-    lower === 'openai' ||
-    lower === 'openai-responses' ||
-    lower === 'openai_responses' ||
-    lower === 'azure-openai' ||
-    lower === 'azure_openai'
-  ) {
+  if (lower === 'openai' || lower === 'openai-responses' || lower === 'openai_responses') {
     return 'openai'
-  }
-  if (lower === 'gemini' || lower === 'gemini-api' || lower === 'gemini_api') {
-    return 'gemini'
-  }
-  if (lower === 'droid') {
-    return 'droid'
-  }
-  if (lower === 'grok') {
-    return 'grok'
   }
   return 'other'
 }
@@ -4524,8 +4076,10 @@ const clearSearch = () => {
 }
 
 // 导出数据到Excel
-const exportToExcel = () => {
+const exportToExcel = async () => {
   try {
+    const module = await import('xlsx-js-style')
+    const XLSX = module.default || module
     // 准备导出的数据 - 简化版本
     const exportData = sortedApiKeys.value.map((key) => {
       // 获取当前时间段的数据
@@ -4591,12 +4145,7 @@ const exportToExcel = () => {
         // 账户绑定
         Claude专属账户: key.claudeAccountId || '',
         Claude控制台账户: key.claudeConsoleAccountId || '',
-        Gemini专属账户: key.geminiAccountId || '',
         OpenAI专属账户: key.openaiAccountId || '',
-        'Azure OpenAI专属账户': key.azureOpenaiAccountId || '',
-        Bedrock专属账户: key.bedrockAccountId || '',
-        Droid专属账户: key.droidAccountId || '',
-        Grok专属账户: key.grokAccountId || '',
 
         // 模型和客户端限制
         启用模型限制: key.enableModelRestriction ? '是' : '否',
@@ -4903,9 +4452,6 @@ onMounted(async () => {
 
   // 初始化全选状态
   updateSelectAllState()
-
-  // 异步加载账号数据（不阻塞页面显示）
-  loadAccounts()
 })
 
 // 组件卸载时清理定时器

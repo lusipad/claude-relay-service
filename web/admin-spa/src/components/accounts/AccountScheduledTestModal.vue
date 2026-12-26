@@ -387,6 +387,7 @@ watch(
       testHistory.value = []
       loadConfig()
     }
-  }
+  },
+  { immediate: true }
 )
 </script>

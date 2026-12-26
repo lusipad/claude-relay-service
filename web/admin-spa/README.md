@@ -66,10 +66,10 @@ web/admin-spa/
 
 - ✅ 登录认证
 - ✅ 仪表板（系统统计、使用趋势、模型分布）
-- 🚧 API Keys 管理
-- 🚧 账户管理（Claude/Gemini）
-- 🚧 使用教程
-- 🚧 系统设置
+- ✅ API Keys 管理（Claude / Codex 权限与专属账户绑定）
+- ✅ 账户管理（Claude OAuth / Claude Console / OpenAI Codex OAuth / OpenAI Responses）
+- ✅ 使用教程（Claude Code 与 Codex CLI / Desktop 原生接入）
+- ✅ 系统设置与模型价格管理
 
 ## 技术栈
 

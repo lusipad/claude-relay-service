@@ -63,34 +63,6 @@
                     dashboardData.accountsByPlatform['claude-console'].total
                   }}</span>
                 </div>
-                <!-- Gemini账户 -->
-                <div
-                  v-if="
-                    dashboardData.accountsByPlatform.gemini &&
-                    dashboardData.accountsByPlatform.gemini.total > 0
-                  "
-                  class="inline-flex items-center gap-0.5"
-                  :title="`Gemini: ${dashboardData.accountsByPlatform.gemini.total} 个 (正常: ${dashboardData.accountsByPlatform.gemini.normal})`"
-                >
-                  <i class="fas fa-robot text-xs text-yellow-600" />
-                  <span class="text-xs font-medium text-gray-700 dark:text-gray-300">{{
-                    dashboardData.accountsByPlatform.gemini.total
-                  }}</span>
-                </div>
-                <!-- Bedrock账户 -->
-                <div
-                  v-if="
-                    dashboardData.accountsByPlatform.bedrock &&
-                    dashboardData.accountsByPlatform.bedrock.total > 0
-                  "
-                  class="inline-flex items-center gap-0.5"
-                  :title="`Bedrock: ${dashboardData.accountsByPlatform.bedrock.total} 个 (正常: ${dashboardData.accountsByPlatform.bedrock.normal})`"
-                >
-                  <i class="fab fa-aws text-xs text-orange-600" />
-                  <span class="text-xs font-medium text-gray-700 dark:text-gray-300">{{
-                    dashboardData.accountsByPlatform.bedrock.total
-                  }}</span>
-                </div>
                 <!-- OpenAI账户 -->
                 <div
                   v-if="
@@ -105,20 +77,6 @@
                     dashboardData.accountsByPlatform.openai.total
                   }}</span>
                 </div>
-                <!-- Azure OpenAI账户 -->
-                <div
-                  v-if="
-                    dashboardData.accountsByPlatform.azure_openai &&
-                    dashboardData.accountsByPlatform.azure_openai.total > 0
-                  "
-                  class="inline-flex items-center gap-0.5"
-                  :title="`Azure OpenAI: ${dashboardData.accountsByPlatform.azure_openai.total} 个 (正常: ${dashboardData.accountsByPlatform.azure_openai.normal})`"
-                >
-                  <i class="fab fa-microsoft text-xs text-blue-600" />
-                  <span class="text-xs font-medium text-gray-700 dark:text-gray-300">{{
-                    dashboardData.accountsByPlatform.azure_openai.total
-                  }}</span>
-                </div>
                 <!-- OpenAI-Responses账户 -->
                 <div
                   v-if="
@@ -131,19 +89,6 @@
                   <i class="fas fa-server text-xs text-cyan-600" />
                   <span class="text-xs font-medium text-gray-700 dark:text-gray-300">{{
                     dashboardData.accountsByPlatform['openai-responses'].total
-                  }}</span>
-                </div>
-                <div
-                  v-if="
-                    dashboardData.accountsByPlatform.grok &&
-                    dashboardData.accountsByPlatform.grok.total > 0
-                  "
-                  class="inline-flex items-center gap-0.5"
-                  :title="`Grok: ${dashboardData.accountsByPlatform.grok.total} 个 (正常: ${dashboardData.accountsByPlatform.grok.normal})`"
-                >
-                  <i class="fas fa-bolt text-xs text-zinc-700" />
-                  <span class="text-xs font-medium text-gray-700 dark:text-gray-300">{{
-                    dashboardData.accountsByPlatform.grok.total
                   }}</span>
                 </div>
               </div>
@@ -843,10 +788,7 @@ let accountUsageTrendChartInstance = null
 
 const accountGroupOptions = [
   { value: 'claude', label: 'Claude' },
-  { value: 'openai', label: 'OpenAI' },
-  { value: 'gemini', label: 'Gemini' },
-  { value: 'droid', label: 'Droid' },
-  { value: 'grok', label: 'Grok' }
+  { value: 'openai', label: 'OpenAI' }
 ]
 
 const accountTrendUpdating = ref(false)
@@ -865,15 +807,8 @@ const getBalancePlatformLabel = (platform) => {
   const map = {
     claude: 'Claude',
     'claude-console': 'Claude Console',
-    gemini: 'Gemini',
-    'gemini-api': 'Gemini API',
     openai: 'OpenAI',
-    'openai-responses': 'OpenAI Responses',
-    azure_openai: 'Azure OpenAI',
-    bedrock: 'Bedrock',
-    droid: 'Droid',
-    grok: 'Grok',
-    ccr: 'CCR'
+    'openai-responses': 'OpenAI Responses'
   }
   return map[platform] || platform
 }
