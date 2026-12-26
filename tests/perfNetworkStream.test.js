@@ -370,7 +370,7 @@ describe('headerFilter O(1) Set-backed filtering', () => {
   })
 })
 
-describe('bench-hotpath InMemoryRedisClient harness', () => {
+describe('bench-hotpath InMemoryRedisClient & native HTTP SSE harness', () => {
   it('accurately counts standalone commands, pipelined commands, round-trips, and TTL semantics', async () => {
     const { InMemoryRedisClient } = require('../scripts/bench-hotpath')
     const client = new InMemoryRedisClient()
@@ -397,6 +397,95 @@ describe('bench-hotpath InMemoryRedisClient harness', () => {
     expect(client.stats.commands).toBe(4)
     expect(client.stats.roundTrips).toBe(2)
     expect(client.stats.pipelineExecs).toBe(1)
+  })
+
+  it('simulates sub-millisecond networked Redis RTTs and streams SSE over native http.request with backpressure', async () => {
+    const { EventEmitter } = require('events')
+    const {
+      InMemoryRedisClient,
+      forwardNativeHttpSSE,
+      buildMultiTurn256KBPayloads
+    } = require('../scripts/bench-hotpath')
+
+    // 1) 256 KB 40-message + 12-tool multi-turn payload builder
+    const fixtures = buildMultiTurn256KBPayloads({ stickyCount: 2, newSessionCount: 1 })
+    expect(fixtures.messageCount).toBe(40)
+    expect(fixtures.toolCount).toBe(12)
+    expect(fixtures.payloadBytes).toBeGreaterThan(220 * 1024)
+    expect(fixtures.payloadBytes).toBeLessThan(300 * 1024)
+    const parsedSample = JSON.parse(fixtures.stickyBufs[0].toString('utf8'))
+    expect(parsedSample.messages).toHaveLength(40)
+    expect(parsedSample.tools).toHaveLength(12)
+
+    // 2) Simulated 0.4ms network RTT charges 1 RTT per standalone cmd and 1 RTT for an entire pipeline
+    const netClient = new InMemoryRedisClient({ simulatedRttMs: 0.4 })
+    const t0 = process.hrtime.bigint()
+    await netClient.set('net:k1', 'hello')
+    const pipe = netClient.pipeline()
+    for (let i = 0; i < 10; i++) {
+      pipe.hincrby('net:hash', `f${i}`, 1)
+    }
+    await pipe.exec()
+    const elapsedMs = Number(process.hrtime.bigint() - t0) / 1e6
+    expect(elapsedMs).toBeGreaterThanOrEqual(0.6)
+    expect(netClient.stats.commands).toBe(11)
+    expect(netClient.stats.roundTrips).toBe(2)
+
+    // 3) Native HTTP SSE relay with pause/drain backpressure
+    const upstream = http.createServer((req, res) => {
+      req.resume()
+      req.on('end', () => {
+        res.writeHead(200, { 'Content-Type': 'text/event-stream' })
+        res.write(Buffer.from('data: {"seq":1}\n\n'))
+        res.write(Buffer.from('data: {"seq":2}\n\n'))
+        res.end()
+      })
+    })
+    await new Promise((resolve) => upstream.listen(0, '127.0.0.1', resolve))
+    const { port } = upstream.address()
+    const agent = new http.Agent({ keepAlive: true, maxSockets: 4 })
+
+    try {
+      const mockRes = new EventEmitter()
+      const received = []
+      let writeCalls = 0
+      mockRes.writableEnded = false
+      mockRes.destroyed = false
+      mockRes.writeHead = jest.fn()
+      mockRes.write = jest.fn((chunk) => {
+        writeCalls++
+        received.push(chunk)
+        if (writeCalls === 1) {
+          // Simulate backpressure on first chunk, then emit drain asynchronously
+          setImmediate(() => mockRes.emit('drain'))
+          return false
+        }
+        return true
+      })
+      mockRes.end = jest.fn(() => {
+        mockRes.writableEnded = true
+      })
+
+      await forwardNativeHttpSSE({
+        port,
+        headers: { 'content-type': 'application/json' },
+        bodyBuf: Buffer.from('{"stream":true}'),
+        agent,
+        res: mockRes
+      })
+
+      expect(mockRes.writeHead).toHaveBeenCalledWith(
+        200,
+        expect.objectContaining({ 'Content-Type': 'text/event-stream' })
+      )
+      expect(Buffer.concat(received).toString('utf8')).toBe(
+        'data: {"seq":1}\n\ndata: {"seq":2}\n\n'
+      )
+      expect(mockRes.end).toHaveBeenCalledTimes(1)
+    } finally {
+      agent.destroy()
+      await new Promise((resolve) => upstream.close(resolve))
+    }
   })
 })
 
@@ -532,6 +621,194 @@ describe('logger safeStringify zero-regex fast path & sanitization safety', () =
     expect(parsedHuge._totalChars).toBeGreaterThan(50000)
     expect(parsedHuge.small).toBe('keep-me')
     expect(parsedHuge.bigField.endsWith('...[truncated]')).toBe(true)
+  })
+
+  it('fast-gates logger.debug / logger.api / logger.database before touching metadata or Winston and updates on level / LOG_VERBOSE_API changes', () => {
+    const winston = require('winston')
+    const prevLevel = realLogger.level
+    const prevVerboseEnv = process.env.LOG_VERBOSE_API
+    delete process.env.LOG_VERBOSE_API
+
+    const captured = []
+    class CaptureTransport extends winston.Transport {
+      log(info, callback) {
+        captured.push(info)
+        callback()
+      }
+    }
+    const captureTransport = new CaptureTransport({ level: 'silly' })
+    realLogger.add(captureTransport)
+
+    try {
+      realLogger.level = 'info'
+      realLogger.resetStats()
+      expect(realLogger.isDebugEnabled()).toBe(false)
+      expect(realLogger.isApiTraceEnabled()).toBe(false)
+
+      // Metadata getter trap proves fast-gated calls return BEFORE touching metadata properties
+      const poisonMeta = Object.defineProperty({}, 'expensive', {
+        enumerable: true,
+        get() {
+          throw new Error('Metadata must not be evaluated when trace/debug is gated off')
+        }
+      })
+
+      realLogger.debug('dropped debug', poisonMeta)
+      realLogger.api('dropped api', poisonMeta)
+      realLogger.database('dropped db', poisonMeta)
+
+      expect(captured).toHaveLength(0)
+      expect(realLogger.getStats()).toMatchObject({
+        debug: 1,
+        api: 1,
+        database: 1,
+        errors: 0,
+        warnings: 0,
+        requests: 0
+      })
+
+      // Dynamic logger.level = 'debug' immediately opens all three gates
+      realLogger.level = 'debug'
+      expect(realLogger.isDebugEnabled()).toBe(true)
+      expect(realLogger.isApiTraceEnabled()).toBe(true)
+
+      realLogger.debug('live debug', { step: 1 })
+      realLogger.api('live api', { step: 2 })
+      realLogger.database('live db', { step: 3 })
+
+      expect(captured).toHaveLength(3)
+      expect(captured[0].message).toBe('live debug')
+      expect(captured[1].message).toBe('🔗 live api')
+      expect(captured[1].type).toBe('api')
+      expect(captured[2].message).toBe('💾 live db')
+      expect(captured[2].type).toBe('database')
+
+      // LOG_VERBOSE_API=true at info level emits api & database traces while keeping debug gated off
+      captured.length = 0
+      realLogger.level = 'info'
+      process.env.LOG_VERBOSE_API = 'true'
+      realLogger.syncLevelFlags()
+      expect(realLogger.isDebugEnabled()).toBe(false)
+      expect(realLogger.isApiTraceEnabled()).toBe(true)
+
+      realLogger.debug('still gated debug', poisonMeta)
+      realLogger.api('verbose api enabled', { ok: true })
+      realLogger.database('verbose db enabled', { ok: true })
+
+      expect(captured).toHaveLength(2)
+      expect(captured[0].message).toBe('🔗 verbose api enabled')
+      expect(captured[1].message).toBe('💾 verbose db enabled')
+      expect(realLogger.healthCheck().healthy).toBe(true)
+    } finally {
+      realLogger.remove(captureTransport)
+      if (prevVerboseEnv === undefined) {
+        delete process.env.LOG_VERBOSE_API
+      } else {
+        process.env.LOG_VERBOSE_API = prevVerboseEnv
+      }
+      realLogger.level = prevLevel
+    }
+  })
+
+  it('fast-paths createConsoleFormat and createFileFormat without Object.entries and configures 64KB file buffers + LOG_CONSOLE=false', () => {
+    const winston = require('winston')
+    const DailyRotateFile = require('winston-daily-rotate-file')
+    const MESSAGE_SYM = Symbol.for('message')
+
+    // 1) Verify 64KB highWaterMark on DailyRotateFile transports
+    expect(realLogger.FILE_STREAM_BUFFER_SIZE).toBe(64 * 1024)
+    const rotateTransports = realLogger.transports.filter((t) => t instanceof DailyRotateFile)
+    expect(rotateTransports.length).toBeGreaterThanOrEqual(2)
+    for (const t of rotateTransports) {
+      expect(t.options.options).toEqual({
+        flags: 'a',
+        highWaterMark: 64 * 1024
+      })
+    }
+
+    // 2) Verify zero Object.entries calls on plain & typed console/file formatters
+    const consoleFmt = realLogger.createConsoleFormat()
+    const fileFmt = realLogger.createFileFormat()
+    const entriesSpy = jest.spyOn(Object, 'entries')
+    try {
+      entriesSpy.mockClear()
+      const plainConsole = consoleFmt.transform({
+        level: 'info',
+        message: '🚀 Ready',
+        timestamp: '2026-12-26 22:30:45',
+        type: 'startup'
+      })
+      const plainFile = fileFmt.transform({
+        level: 'info',
+        message: '🚀 Ready "quoted"',
+        timestamp: '2026-12-26 22:30:45'
+      })
+      const typedFile = fileFmt.transform({
+        level: 'info',
+        message: '✅ Connected',
+        timestamp: '2026-12-26 22:30:45',
+        type: 'success'
+      })
+
+      expect(entriesSpy).not.toHaveBeenCalled()
+      expect(plainConsole[MESSAGE_SYM]).toBe('22:30:45 🚀 Ready')
+      expect(plainFile[MESSAGE_SYM]).toBe(
+        '{"ts":"2026-12-26 22:30:45","lvl":"info","msg":"🚀 Ready \\"quoted\\""}'
+      )
+      expect(JSON.parse(typedFile[MESSAGE_SYM])).toEqual({
+        ts: '2026-12-26 22:30:45',
+        lvl: 'info',
+        msg: '✅ Connected',
+        type: 'success'
+      })
+    } finally {
+      entriesSpy.mockRestore()
+    }
+
+    // Extra metadata & dirty control chars still render tree / sanitized NDJSON accurately
+    const richConsole = consoleFmt.transform({
+      level: 'info',
+      message: 'Req done',
+      timestamp: '2026-12-26 22:30:45',
+      keyId: 'k1',
+      detail: { ok: true }
+    })
+    expect(richConsole[MESSAGE_SYM]).toContain('├─ keyId: k1')
+    expect(richConsole[MESSAGE_SYM]).toContain('└─ detail: {"ok":true}')
+
+    const dirtyFile = fileFmt.transform({
+      level: 'warn',
+      message: 'dirty\u0000msg',
+      timestamp: '2026-12-26 22:30:45',
+      extra: 'v1'
+    })
+    expect(JSON.parse(dirtyFile[MESSAGE_SYM])).toEqual({
+      ts: '2026-12-26 22:30:45',
+      lvl: 'warn',
+      msg: 'dirtymsg',
+      extra: 'v1'
+    })
+
+    // 3) Verify LOG_CONSOLE=false disables Console transport while default enables it
+    const prevLogConsole = process.env.LOG_CONSOLE
+    try {
+      process.env.LOG_CONSOLE = 'false'
+      let quietLogger
+      jest.isolateModules(() => {
+        quietLogger = jest.requireActual('../src/utils/logger')
+      })
+      expect(quietLogger.consoleTransport).toBeNull()
+      expect(quietLogger.transports.some((t) => t instanceof winston.transports.Console)).toBe(
+        false
+      )
+      quietLogger.close()
+    } finally {
+      if (prevLogConsole === undefined) {
+        delete process.env.LOG_CONSOLE
+      } else {
+        process.env.LOG_CONSOLE = prevLogConsole
+      }
+    }
   })
 })
 
