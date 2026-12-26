@@ -82,9 +82,9 @@ class AccountGroupService {
         throw new Error('分组名称和平台类型为必填项')
       }
 
-      // 验证平台类型
-      if (!['claude', 'gemini', 'openai', 'droid', 'grok'].includes(platform)) {
-        throw new Error('平台类型必须是 claude、gemini、openai、droid 或 grok')
+      // 验证平台类型（仅支持原生 Claude 与 OpenAI）
+      if (!['claude', 'openai'].includes(platform)) {
+        throw new Error('平台类型必须是 claude 或 openai')
       }
 
       const client = redis.getClientSafe()
@@ -280,9 +280,13 @@ class AccountGroupService {
         throw new Error('分组不存在')
       }
 
-      // 验证平台一致性 (Claude和Claude Console视为同一平台)
+      // 验证平台一致性 (Claude/Claude Console 归为 claude，OpenAI/OpenAI Responses 归为 openai)
       const normalizedAccountPlatform =
-        accountPlatform === 'claude-console' ? 'claude' : accountPlatform
+        accountPlatform === 'claude-console'
+          ? 'claude'
+          : accountPlatform === 'openai-responses'
+            ? 'openai'
+            : accountPlatform
       if (normalizedAccountPlatform !== group.platform) {
         throw new Error('账户平台与分组平台不匹配')
       }
@@ -379,10 +383,7 @@ class AccountGroupService {
         const keyData = await client.hgetall(`api_key:${keyId}`)
         if (
           keyData &&
-          (keyData.claudeAccountId === groupKey ||
-            keyData.geminiAccountId === groupKey ||
-            keyData.openaiAccountId === groupKey ||
-            keyData.droidAccountId === groupKey)
+          (keyData.claudeAccountId === groupKey || keyData.openaiAccountId === groupKey)
         ) {
           boundApiKeys.push({
             id: keyId,
@@ -495,7 +496,7 @@ class AccountGroupService {
         await client.del(`account_groups_reverse:${platform}:${accountId}`)
       } else {
         // 如果没有指定平台，清理所有可能的平台
-        const platforms = ['claude', 'gemini', 'openai', 'droid', 'grok']
+        const platforms = ['claude', 'openai']
         const pipeline = client.pipeline()
         for (const p of platforms) {
           pipeline.del(`account_groups_reverse:${p}:${accountId}`)

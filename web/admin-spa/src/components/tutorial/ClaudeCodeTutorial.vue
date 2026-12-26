@@ -107,7 +107,19 @@
           配置 Claude Code 环境变量
         </h5>
         <p class="mb-3 text-sm text-gray-700 dark:text-gray-300 sm:mb-4 sm:text-base">
-          为了让 Claude Code 连接到你的中转服务，需要设置两个环境变量：
+          为了让 Claude Code 原生连接到你的中转服务，需要设置以下两个环境变量（<code
+            class="rounded bg-purple-100 px-1 text-xs dark:bg-purple-900/50"
+            >ANTHROPIC_BASE_URL</code
+          >
+          支持
+          <code class="rounded bg-purple-100 px-1 text-xs dark:bg-purple-900/50">{{
+            currentBaseUrl
+          }}</code>
+          或
+          <code class="rounded bg-purple-100 px-1 text-xs dark:bg-purple-900/50">{{
+            claudeBaseUrl
+          }}</code>
+          原生端点）：
         </p>
 
         <div class="space-y-4">
@@ -486,7 +498,7 @@ const props = defineProps({
   }
 })
 
-const { currentBaseUrl } = useTutorialUrls()
+const { currentBaseUrl, claudeBaseUrl } = useTutorialUrls()
 
 const platformName = computed(() => {
   const names = { windows: 'Windows', macos: 'macOS', linux: 'Linux / WSL2' }

@@ -348,15 +348,10 @@ const activeRecord = ref(null)
 const accountDisplayName = computed(() => accountInfo.name || accountInfo.id || accountId.value)
 const platformDisplayName = computed(() => {
   const map = {
-    claude: 'Claude官方',
+    claude: 'Claude 官方',
     'claude-console': 'Claude Console',
-    ccr: 'Claude Console Relay',
-    openai: 'OpenAI',
+    openai: 'OpenAI Codex',
     'openai-responses': 'OpenAI Responses',
-    gemini: 'Gemini',
-    'gemini-api': 'Gemini API',
-    droid: 'Droid',
-    grok: 'Grok',
     unknown: '未知渠道'
   }
   const key = accountInfo.platform || platform.value || 'unknown'

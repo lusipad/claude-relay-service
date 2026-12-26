@@ -3,14 +3,8 @@ const logger = require('../utils/logger')
 const claudeRelayConfigService = require('./claudeRelayConfigService')
 const claudeAccountService = require('./account/claudeAccountService')
 const claudeConsoleAccountService = require('./account/claudeConsoleAccountService')
-const ccrAccountService = require('./account/ccrAccountService')
-const geminiAccountService = require('./account/geminiAccountService')
-const geminiApiAccountService = require('./account/geminiApiAccountService')
 const openaiAccountService = require('./account/openaiAccountService')
 const openaiResponsesAccountService = require('./account/openaiResponsesAccountService')
-const azureOpenaiAccountService = require('./account/azureOpenaiAccountService')
-const droidAccountService = require('./account/droidAccountService')
-const bedrockAccountService = require('./account/bedrockAccountService')
 const CostCalculator = require('../utils/costCalculator')
 const {
   sanitizeRequestBodySnapshot,
@@ -35,28 +29,17 @@ const accountTypeNames = {
   claude: 'Claude官方',
   'claude-official': 'Claude官方',
   'claude-console': 'Claude Console',
-  ccr: 'Claude Console Relay',
   openai: 'OpenAI',
   'openai-responses': 'OpenAI Responses',
-  'azure-openai': 'Azure OpenAI',
-  gemini: 'Gemini',
-  'gemini-api': 'Gemini API',
-  droid: 'Droid',
-  bedrock: 'AWS Bedrock',
   unknown: '未知渠道'
 }
 
 const accountServices = {
   claude: claudeAccountService,
+  'claude-official': claudeAccountService,
   'claude-console': claudeConsoleAccountService,
-  ccr: ccrAccountService,
   openai: openaiAccountService,
-  'openai-responses': openaiResponsesAccountService,
-  'azure-openai': azureOpenaiAccountService,
-  gemini: geminiAccountService,
-  'gemini-api': geminiApiAccountService,
-  droid: droidAccountService,
-  bedrock: bedrockAccountService
+  'openai-responses': openaiResponsesAccountService
 }
 
 function clampRetentionHours(value) {

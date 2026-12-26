@@ -341,20 +341,8 @@
                 <span class="text-sm text-gray-700">仅 Claude</span>
               </label>
               <label class="flex cursor-pointer items-center">
-                <input v-model="form.permissions" class="mr-2" type="radio" value="gemini" />
-                <span class="text-sm text-gray-700">仅 Gemini</span>
-              </label>
-              <label class="flex cursor-pointer items-center">
                 <input v-model="form.permissions" class="mr-2" type="radio" value="openai" />
-                <span class="text-sm text-gray-700">仅 OpenAI</span>
-              </label>
-              <label class="flex cursor-pointer items-center">
-                <input v-model="form.permissions" class="mr-2" type="radio" value="droid" />
-                <span class="text-sm text-gray-700">仅 Droid</span>
-              </label>
-              <label class="flex cursor-pointer items-center">
-                <input v-model="form.permissions" class="mr-2" type="radio" value="grok" />
-                <span class="text-sm text-gray-700">仅 Grok</span>
+                <span class="text-sm text-gray-700">仅 Codex（OpenAI）</span>
               </label>
             </div>
           </div>
@@ -370,7 +358,7 @@
                 :disabled="accountsLoading"
                 title="刷新账号列表"
                 type="button"
-                @click="refreshAccounts"
+                @click="emit('refresh-accounts')"
               >
                 <i
                   :class="[
@@ -389,10 +377,10 @@
                 >
                 <AccountSelector
                   v-model="claudeAccountSelectorValue"
-                  :accounts="localAccounts.claude"
+                  :accounts="accounts.claude"
                   default-option-text="请选择Claude账号"
                   :disabled="!isServiceSelectable('claude')"
-                  :groups="localAccounts.claudeGroups"
+                  :groups="accounts.claudeGroups"
                   placeholder="请选择Claude账号"
                   platform="claude"
                   :special-options="accountSpecialOptions"
@@ -400,76 +388,16 @@
               </div>
               <div>
                 <label class="mb-1 block text-sm font-medium text-gray-600 dark:text-gray-400"
-                  >Gemini 专属账号</label
-                >
-                <AccountSelector
-                  v-model="geminiAccountSelectorValue"
-                  :accounts="localAccounts.gemini"
-                  default-option-text="请选择Gemini账号"
-                  :disabled="!isServiceSelectable('gemini')"
-                  :groups="localAccounts.geminiGroups"
-                  placeholder="请选择Gemini账号"
-                  platform="gemini"
-                  :special-options="accountSpecialOptions"
-                />
-              </div>
-              <div>
-                <label class="mb-1 block text-sm font-medium text-gray-600 dark:text-gray-400"
-                  >OpenAI 专属账号</label
+                  >Codex（OpenAI）专属账号</label
                 >
                 <AccountSelector
                   v-model="openaiAccountSelectorValue"
-                  :accounts="localAccounts.openai"
+                  :accounts="accounts.openai"
                   default-option-text="请选择OpenAI账号"
                   :disabled="!isServiceSelectable('openai')"
-                  :groups="localAccounts.openaiGroups"
+                  :groups="accounts.openaiGroups"
                   placeholder="请选择OpenAI账号"
                   platform="openai"
-                  :special-options="accountSpecialOptions"
-                />
-              </div>
-              <div>
-                <label class="mb-1 block text-sm font-medium text-gray-600 dark:text-gray-400"
-                  >Bedrock 专属账号</label
-                >
-                <AccountSelector
-                  v-model="bedrockAccountSelectorValue"
-                  :accounts="localAccounts.bedrock"
-                  default-option-text="请选择Bedrock账号"
-                  :disabled="!isServiceSelectable('openai')"
-                  :groups="[]"
-                  placeholder="请选择Bedrock账号"
-                  platform="bedrock"
-                  :special-options="accountSpecialOptions"
-                />
-              </div>
-              <div>
-                <label class="mb-1 block text-sm font-medium text-gray-600 dark:text-gray-400"
-                  >Droid 专属账号</label
-                >
-                <AccountSelector
-                  v-model="droidAccountSelectorValue"
-                  :accounts="localAccounts.droid"
-                  default-option-text="请选择Droid账号"
-                  :disabled="!isServiceSelectable('droid')"
-                  :groups="localAccounts.droidGroups"
-                  placeholder="请选择Droid账号"
-                  platform="droid"
-                  :special-options="accountSpecialOptions"
-                />
-              </div>
-              <div>
-                <label class="mb-1 block text-sm font-medium text-gray-600 dark:text-gray-400"
-                  >Grok 专属账号</label
-                >
-                <AccountSelector
-                  v-model="grokAccountSelectorValue"
-                  :accounts="localAccounts.grok"
-                  default-option-text="请选择Grok账号"
-                  :disabled="!isServiceSelectable('grok')"
-                  :groups="localAccounts.grokGroups"
-                  placeholder="请选择Grok账号"
-                  platform="grok"
                   :special-options="accountSpecialOptions"
                 />
               </div>
@@ -512,42 +440,14 @@ const props = defineProps({
     type: Array,
     required: true
   },
-  accounts: {
-    type: Object,
-    default: () => ({
-      claude: [],
-      gemini: [],
-      openai: [],
-      openaiResponses: [],
-      bedrock: [],
-      droid: [],
-      claudeGroups: [],
-      geminiGroups: [],
-      openaiGroups: [],
-      droidGroups: []
-    })
-  }
+  accounts: { type: Object, required: true },
+  accountsLoading: Boolean
 })
 
-const emit = defineEmits(['close', 'success'])
+const emit = defineEmits(['refresh-accounts', 'close', 'success'])
 
 const apiKeysStore = useApiKeysStore()
 const loading = ref(false)
-const accountsLoading = ref(false)
-const localAccounts = ref({
-  claude: [],
-  gemini: [],
-  openai: [],
-  bedrock: [],
-  droid: [],
-  grok: [],
-  claudeGroups: [],
-  geminiGroups: [],
-  openaiGroups: [],
-  droidGroups: [],
-  grokGroups: []
-})
-
 // 标签相关
 const newTag = ref('')
 const availableTags = ref([])
@@ -573,11 +473,7 @@ const form = reactive({
   weeklyResetHour: '',
   permissions: '', // 空字符串表示不修改
   claudeAccountId: '',
-  geminiAccountId: '',
   openaiAccountId: '',
-  bedrockAccountId: '',
-  droidAccountId: '',
-  grokAccountId: '',
   tags: [],
   isActive: null // null表示不修改
 })
@@ -602,11 +498,7 @@ const createAccountSelectorModel = (field) =>
   })
 
 const claudeAccountSelectorValue = createAccountSelectorModel('claudeAccountId')
-const geminiAccountSelectorValue = createAccountSelectorModel('geminiAccountId')
 const openaiAccountSelectorValue = createAccountSelectorModel('openaiAccountId')
-const bedrockAccountSelectorValue = createAccountSelectorModel('bedrockAccountId')
-const droidAccountSelectorValue = createAccountSelectorModel('droidAccountId')
-const grokAccountSelectorValue = createAccountSelectorModel('grokAccountId')
 
 const isServiceSelectable = (service) => {
   if (!form.permissions) return true
@@ -635,149 +527,6 @@ const selectTag = (tag) => {
 
 const removeTag = (index) => {
   form.tags.splice(index, 1)
-}
-
-// 刷新账号列表
-const refreshAccounts = async () => {
-  accountsLoading.value = true
-  try {
-    const [
-      claudeData,
-      claudeConsoleData,
-      geminiData,
-      geminiApiData,
-      openaiData,
-      openaiResponsesData,
-      bedrockData,
-      droidData,
-      grokData,
-      groupsData
-    ] = await Promise.all([
-      httpApis.getClaudeAccountsApi(),
-      httpApis.getClaudeConsoleAccountsApi(),
-      httpApis.getGeminiAccountsApi(),
-      httpApis.getGeminiApiAccountsApi(), // 获取 Gemini-API 账号
-      httpApis.getOpenAIAccountsApi(),
-      httpApis.getOpenAIResponsesAccountsApi(),
-      httpApis.getBedrockAccountsApi(),
-      httpApis.getDroidAccountsApi(),
-      httpApis.getGrokAccountsApi(),
-      httpApis.getAccountGroupsApi()
-    ])
-
-    // 合并Claude OAuth账户和Claude Console账户
-    const claudeAccounts = []
-
-    if (claudeData.success) {
-      claudeData.data?.forEach((account) => {
-        claudeAccounts.push({
-          ...account,
-          platform: 'claude-oauth',
-          isDedicated: account.accountType === 'dedicated'
-        })
-      })
-    }
-
-    if (claudeConsoleData.success) {
-      claudeConsoleData.data?.forEach((account) => {
-        claudeAccounts.push({
-          ...account,
-          platform: 'claude-console',
-          isDedicated: account.accountType === 'dedicated'
-        })
-      })
-    }
-
-    localAccounts.value.claude = claudeAccounts
-
-    // 合并 Gemini OAuth 和 Gemini API 账号
-    const geminiAccounts = []
-
-    if (geminiData.success) {
-      ;(geminiData.data || []).forEach((account) => {
-        geminiAccounts.push({
-          ...account,
-          platform: 'gemini',
-          isDedicated: account.accountType === 'dedicated'
-        })
-      })
-    }
-
-    if (geminiApiData.success) {
-      ;(geminiApiData.data || []).forEach((account) => {
-        geminiAccounts.push({
-          ...account,
-          platform: 'gemini-api',
-          isDedicated: account.accountType === 'dedicated'
-        })
-      })
-    }
-
-    localAccounts.value.gemini = geminiAccounts
-
-    const openaiAccounts = []
-
-    if (openaiData.success) {
-      ;(openaiData.data || []).forEach((account) => {
-        openaiAccounts.push({
-          ...account,
-          platform: 'openai',
-          isDedicated: account.accountType === 'dedicated'
-        })
-      })
-    }
-
-    if (openaiResponsesData.success) {
-      ;(openaiResponsesData.data || []).forEach((account) => {
-        openaiAccounts.push({
-          ...account,
-          platform: 'openai-responses',
-          isDedicated: account.accountType === 'dedicated'
-        })
-      })
-    }
-
-    localAccounts.value.openai = openaiAccounts
-
-    if (bedrockData.success) {
-      localAccounts.value.bedrock = (bedrockData.data || []).map((account) => ({
-        ...account,
-        isDedicated: account.accountType === 'dedicated'
-      }))
-    }
-
-    if (droidData.success) {
-      localAccounts.value.droid = (droidData.data || []).map((account) => ({
-        ...account,
-        platform: 'droid',
-        isDedicated: account.accountType === 'dedicated'
-      }))
-    }
-
-    if (grokData.success) {
-      localAccounts.value.grok = (grokData.data || []).map((account) => ({
-        ...account,
-        platform: 'grok',
-        isDedicated: account.accountType === 'dedicated'
-      }))
-    }
-
-    // 处理分组数据
-    if (groupsData.success) {
-      const allGroups = groupsData.data || []
-      localAccounts.value.claudeGroups = allGroups.filter((g) => g.platform === 'claude')
-      localAccounts.value.geminiGroups = allGroups.filter((g) => g.platform === 'gemini')
-      localAccounts.value.openaiGroups = allGroups.filter((g) => g.platform === 'openai')
-      localAccounts.value.droidGroups = allGroups.filter((g) => g.platform === 'droid')
-      localAccounts.value.grokGroups = allGroups.filter((g) => g.platform === 'grok')
-    }
-
-    showToast('账号列表已刷新', 'success')
-  } catch (error) {
-    showToast('刷新账号列表失败', 'error')
-  } finally {
-    accountsLoading.value = false
-  }
 }
 
 // 批量更新API Keys
@@ -839,43 +588,11 @@ const batchUpdateApiKeys = async () => {
       }
     }
 
-    if (form.geminiAccountId !== '') {
-      if (form.geminiAccountId === 'SHARED_POOL') {
-        updates.geminiAccountId = null
-      } else {
-        updates.geminiAccountId = form.geminiAccountId
-      }
-    }
-
     if (form.openaiAccountId !== '') {
       if (form.openaiAccountId === 'SHARED_POOL') {
         updates.openaiAccountId = null
       } else {
         updates.openaiAccountId = form.openaiAccountId
-      }
-    }
-
-    if (form.bedrockAccountId !== '') {
-      if (form.bedrockAccountId === 'SHARED_POOL') {
-        updates.bedrockAccountId = null
-      } else {
-        updates.bedrockAccountId = form.bedrockAccountId
-      }
-    }
-
-    if (form.droidAccountId !== '') {
-      if (form.droidAccountId === 'SHARED_POOL') {
-        updates.droidAccountId = null
-      } else {
-        updates.droidAccountId = form.droidAccountId
-      }
-    }
-
-    if (form.grokAccountId !== '') {
-      if (form.grokAccountId === 'SHARED_POOL') {
-        updates.grokAccountId = null
-      } else {
-        updates.grokAccountId = form.grokAccountId
       }
     }
 
@@ -925,49 +642,5 @@ const batchUpdateApiKeys = async () => {
 onMounted(async () => {
   // 加载已存在的标签
   availableTags.value = await apiKeysStore.fetchTags()
-
-  // 初始化账号数据
-  if (props.accounts) {
-    // props.accounts.gemini 已经包含了 OAuth 和 API 两种类型的账号（父组件已合并）
-    // 保留原有的 platform 属性，不要覆盖
-    const geminiAccounts = (props.accounts.gemini || []).map((account) => ({
-      ...account,
-      platform: account.platform || 'gemini' // 保留原有 platform，只在没有时设默认值
-    }))
-
-    // props.accounts.openai 只包含 openai 类型，openaiResponses 需要单独处理
-    const openaiAccounts = []
-    if (props.accounts.openai) {
-      props.accounts.openai.forEach((account) => {
-        openaiAccounts.push({
-          ...account,
-          platform: account.platform || 'openai'
-        })
-      })
-    }
-    if (props.accounts.openaiResponses) {
-      props.accounts.openaiResponses.forEach((account) => {
-        openaiAccounts.push({
-          ...account,
-          platform: account.platform || 'openai-responses'
-        })
-      })
-    }
-
-    localAccounts.value = {
-      claude: props.accounts.claude || [],
-      gemini: geminiAccounts,
-      openai: openaiAccounts,
-      bedrock: props.accounts.bedrock || [],
-      droid: (props.accounts.droid || []).map((account) => ({
-        ...account,
-        platform: account.platform || 'droid'
-      })),
-      claudeGroups: props.accounts.claudeGroups || [],
-      geminiGroups: props.accounts.geminiGroups || [],
-      openaiGroups: props.accounts.openaiGroups || [],
-      droidGroups: props.accounts.droidGroups || []
-    }
-  }
 })
 </script>

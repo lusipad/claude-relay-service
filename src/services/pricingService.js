@@ -124,65 +124,6 @@ const SYNTHETIC_FAMILY_PRICING = {
     cache_read_input_token_cost: 0.000000005,
     litellm_provider: 'openai',
     mode: 'chat'
-  },
-  gemini3Pro: {
-    input_cost_per_token: 0.000002,
-    output_cost_per_token: 0.000012,
-    cache_read_input_token_cost: 0.0000002,
-    input_cost_per_token_above_200k_tokens: 0.000004,
-    output_cost_per_token_above_200k_tokens: 0.000018,
-    cache_read_input_token_cost_above_200k_tokens: 0.0000004,
-    litellm_provider: 'vertex_ai-language-models',
-    mode: 'chat'
-  },
-  gemini3Flash: {
-    input_cost_per_token: 0.0000005,
-    output_cost_per_token: 0.000003,
-    cache_read_input_token_cost: 0.00000005,
-    litellm_provider: 'vertex_ai-language-models',
-    mode: 'chat'
-  },
-  gemini25Pro: {
-    input_cost_per_token: 0.00000125,
-    output_cost_per_token: 0.00001,
-    cache_read_input_token_cost: 0.000000125,
-    litellm_provider: 'vertex_ai-language-models',
-    mode: 'chat'
-  },
-  gemini25Flash: {
-    input_cost_per_token: 0.0000003,
-    output_cost_per_token: 0.0000025,
-    cache_read_input_token_cost: 0.00000003,
-    litellm_provider: 'vertex_ai-language-models',
-    mode: 'chat'
-  },
-  geminiFlashLite: {
-    input_cost_per_token: 0.0000001,
-    output_cost_per_token: 0.0000004,
-    cache_read_input_token_cost: 0.00000001,
-    litellm_provider: 'vertex_ai-language-models',
-    mode: 'chat'
-  },
-  grok4: {
-    input_cost_per_token: 0.000003,
-    output_cost_per_token: 0.000015,
-    cache_read_input_token_cost: 0.00000075,
-    litellm_provider: 'xai',
-    mode: 'chat'
-  },
-  grokFast: {
-    input_cost_per_token: 0.0000002,
-    output_cost_per_token: 0.0000015,
-    cache_read_input_token_cost: 0.00000005,
-    litellm_provider: 'xai',
-    mode: 'chat'
-  },
-  grok3Mini: {
-    input_cost_per_token: 0.0000003,
-    output_cost_per_token: 0.0000005,
-    cache_read_input_token_cost: 0.000000075,
-    litellm_provider: 'xai',
-    mode: 'chat'
   }
 }
 
@@ -600,12 +541,11 @@ class PricingService {
       push(current)
     }
 
-    // 去掉 models/ 或 xai/ 等上游前缀
-    current = current.replace(/^(?:models|xai|x-ai|grok|openai|anthropic|google)\//i, '')
+    // 去掉 models/、openai/ 或 anthropic/ 等上游前缀
+    current = current.replace(/^(?:models|openai|anthropic)\//i, '')
     push(current)
-    push(`xai/${current}`)
 
-    // Bedrock 区域前缀与 anthropic. 前缀
+    // 兼容区域前缀与 anthropic. 前缀
     if (current.includes('.anthropic.') || current.includes('.claude') || current.includes(':')) {
       const withoutRegion = current.replace(/^(?:us|eu|apac|global)\./i, '')
       push(withoutRegion)
@@ -614,15 +554,6 @@ class PricingService {
       const withoutBedrockVersion = withoutAnthropic.replace(/-v\d+:\d+$/i, '')
       push(withoutBedrockVersion)
       current = withoutBedrockVersion
-    }
-
-    // Antigravity gemini-claude-* 前缀及思考等级后缀
-    if (current.toLowerCase().startsWith('gemini-claude-')) {
-      current = current.slice('gemini-'.length)
-      push(current)
-      if (current.toLowerCase().endsWith('-thinking')) {
-        push(current.slice(0, -'-thinking'.length))
-      }
     }
 
     if (THINKING_LEVEL_SUFFIX_RE.test(current)) {
@@ -741,66 +672,6 @@ class PricingService {
         ['gpt-5', 'gpt-5.1', 'gpt-5-2025-08-07'],
         SYNTHETIC_FAMILY_PRICING.gpt5Base
       )
-    }
-
-    // 3. Google Gemini 2.5+ / 3.x / 4.x 系列
-    const geminiMatch = /^gemini-(\d+)(?:\.(\d+))?-([a-z0-9-]+)$/.exec(canonical)
-    if (geminiMatch) {
-      const major = parseInt(geminiMatch[1], 10)
-      const minor = geminiMatch[2] ? parseInt(geminiMatch[2], 10) : 0
-      const variant = geminiMatch[3]
-
-      if (major >= 3 || (major === 2 && minor >= 5)) {
-        if (
-          /(?:^|-)flash-lite(?:-|$)/.test(variant) ||
-          (major >= 4 && /(?:^|-)(?:hydrogen|lite)(?:-|$)/.test(variant))
-        ) {
-          return this._pickReferenceOrSynthetic(
-            ['gemini-2.5-flash-lite', 'gemini-flash-lite-latest'],
-            SYNTHETIC_FAMILY_PRICING.geminiFlashLite
-          )
-        }
-        if (
-          /(?:^|-)flash(?:-|$)/.test(variant) ||
-          (major >= 4 && /(?:^|-)neon(?:-|$)/.test(variant))
-        ) {
-          return major >= 3
-            ? this._pickReferenceOrSynthetic(
-                ['gemini-3-flash-preview', 'gemini-3-flash'],
-                SYNTHETIC_FAMILY_PRICING.gemini3Flash
-              )
-            : this._pickReferenceOrSynthetic(
-                ['gemini-2.5-flash'],
-                SYNTHETIC_FAMILY_PRICING.gemini25Flash
-              )
-        }
-        if (/(?:^|-)(?:pro|ultra|carbon)(?:-|$)/.test(variant) || major >= 4) {
-          return major >= 3
-            ? this._pickReferenceOrSynthetic(
-                ['gemini-3.1-pro-preview', 'gemini-3-pro-preview'],
-                SYNTHETIC_FAMILY_PRICING.gemini3Pro
-              )
-            : this._pickReferenceOrSynthetic(
-                ['gemini-2.5-pro'],
-                SYNTHETIC_FAMILY_PRICING.gemini25Pro
-              )
-        }
-      }
-    }
-
-    // 4. xAI Grok 3.x / 4.x 及构建/快速模型
-    const grokMatch = /^grok-(.+)$/.exec(canonical)
-    if (grokMatch) {
-      const variant = grokMatch[1]
-      if (/^3-mini(?:-|$)/.test(variant)) {
-        return { ...SYNTHETIC_FAMILY_PRICING.grok3Mini }
-      }
-      if (/(?:^|-)(?:fast|composer|build|code|mini)(?:-|$)/.test(variant)) {
-        return { ...SYNTHETIC_FAMILY_PRICING.grokFast }
-      }
-      if (/^[3-9](?:[.-]|$)/.test(variant)) {
-        return { ...SYNTHETIC_FAMILY_PRICING.grok4 }
-      }
     }
 
     return null
@@ -1322,11 +1193,8 @@ class PricingService {
       // 显示一些统计信息
       const claudeModels = Object.keys(jsonData).filter((k) => k.includes('claude')).length
       const gptModels = Object.keys(jsonData).filter((k) => k.includes('gpt')).length
-      const geminiModels = Object.keys(jsonData).filter((k) => k.includes('gemini')).length
 
-      logger.debug(
-        `💰 Model breakdown: Claude=${claudeModels}, GPT=${gptModels}, Gemini=${geminiModels}`
-      )
+      logger.debug(`💰 Model breakdown: Claude=${claudeModels}, GPT=${gptModels}`)
     } catch (error) {
       logger.error('❌ Failed to reload pricing data:', error)
       logger.warn('💰 Keeping existing pricing data in memory')

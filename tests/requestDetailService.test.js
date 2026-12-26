@@ -17,16 +17,10 @@ jest.mock('../src/utils/logger', () => ({
 
 jest.mock('../src/services/account/claudeAccountService', () => ({ getAccount: jest.fn() }))
 jest.mock('../src/services/account/claudeConsoleAccountService', () => ({ getAccount: jest.fn() }))
-jest.mock('../src/services/account/ccrAccountService', () => ({ getAccount: jest.fn() }))
-jest.mock('../src/services/account/geminiAccountService', () => ({ getAccount: jest.fn() }))
-jest.mock('../src/services/account/geminiApiAccountService', () => ({ getAccount: jest.fn() }))
 jest.mock('../src/services/account/openaiAccountService', () => ({ getAccount: jest.fn() }))
 jest.mock('../src/services/account/openaiResponsesAccountService', () => ({
   getAccount: jest.fn()
 }))
-jest.mock('../src/services/account/azureOpenaiAccountService', () => ({ getAccount: jest.fn() }))
-jest.mock('../src/services/account/droidAccountService', () => ({ getAccount: jest.fn() }))
-jest.mock('../src/services/account/bedrockAccountService', () => ({ getAccount: jest.fn() }))
 jest.mock('../src/utils/costCalculator', () => ({
   calculateCost: jest.fn()
 }))
@@ -36,7 +30,6 @@ const claudeRelayConfigService = require('../src/services/claudeRelayConfigServi
 const claudeAccountService = require('../src/services/account/claudeAccountService')
 const claudeConsoleAccountService = require('../src/services/account/claudeConsoleAccountService')
 const openaiAccountService = require('../src/services/account/openaiAccountService')
-const bedrockAccountService = require('../src/services/account/bedrockAccountService')
 const CostCalculator = require('../src/utils/costCalculator')
 const requestDetailService = require('../src/services/requestDetailService')
 
@@ -686,31 +679,31 @@ describe('requestDetailService', () => {
     expect(result.record).toBeNull()
   })
 
-  test('resolves bedrock account name from { success, data } wrapper', async () => {
+  test('resolves account name from { success, data } wrapper', async () => {
     claudeRelayConfigService.getConfig.mockResolvedValue({
       requestDetailCaptureEnabled: true,
       requestDetailRetentionHours: 6,
       requestDetailBodyPreviewEnabled: true
     })
 
-    redis.getApiKey.mockResolvedValue({ name: 'Bedrock Key' })
-    bedrockAccountService.getAccount.mockResolvedValue({
+    redis.getApiKey.mockResolvedValue({ name: 'Console Key' })
+    claudeConsoleAccountService.getAccount.mockResolvedValue({
       success: true,
-      data: { name: 'My Bedrock Account' }
+      data: { name: 'My Console Account' }
     })
 
     redis.getClient.mockReturnValue({
-      zrangebyscore: jest.fn().mockResolvedValue(['req_bedrock', '1775563200000']),
+      zrangebyscore: jest.fn().mockResolvedValue(['req_console', '1775563200000']),
       mget: jest.fn().mockResolvedValue([
         JSON.stringify({
-          requestId: 'req_bedrock',
+          requestId: 'req_console',
           timestamp: '2026-04-07T12:00:00.000Z',
           endpoint: '/v1/messages',
           method: 'POST',
-          apiKeyId: 'key_bedrock',
-          accountId: 'acct_bedrock',
-          accountType: 'bedrock',
-          model: 'anthropic.claude-sonnet-4-6',
+          apiKeyId: 'key_console',
+          accountId: 'acct_console',
+          accountType: 'claude-console',
+          model: 'claude-sonnet-5-6',
           inputTokens: 100,
           outputTokens: 50,
           cost: 0.5,
@@ -725,11 +718,11 @@ describe('requestDetailService', () => {
     })
 
     expect(result.records).toHaveLength(1)
-    expect(result.records[0].accountName).toBe('My Bedrock Account')
-    expect(result.records[0].accountTypeName).toBe('AWS Bedrock')
+    expect(result.records[0].accountName).toBe('My Console Account')
+    expect(result.records[0].accountTypeName).toBe('Claude Console')
   })
 
-  test('handles bedrock { success: false } wrapper gracefully', async () => {
+  test('handles { success: false } wrapper gracefully', async () => {
     claudeRelayConfigService.getConfig.mockResolvedValue({
       requestDetailCaptureEnabled: true,
       requestDetailRetentionHours: 6,
@@ -739,7 +732,7 @@ describe('requestDetailService', () => {
     redis.getApiKey.mockResolvedValue({ name: 'Some Key' })
     claudeAccountService.getAccount.mockResolvedValue(null)
     openaiAccountService.getAccount.mockResolvedValue(null)
-    bedrockAccountService.getAccount.mockResolvedValue({
+    claudeConsoleAccountService.getAccount.mockResolvedValue({
       success: false,
       error: 'Account not found'
     })
@@ -754,8 +747,8 @@ describe('requestDetailService', () => {
           method: 'POST',
           apiKeyId: 'key_1',
           accountId: 'acct_gone',
-          accountType: 'bedrock',
-          model: 'anthropic.claude-sonnet-4-6',
+          accountType: 'claude-console',
+          model: 'claude-sonnet-5-6',
           inputTokens: 100,
           outputTokens: 50,
           cost: 0.5,
@@ -771,7 +764,7 @@ describe('requestDetailService', () => {
 
     expect(result.records).toHaveLength(1)
     expect(result.records[0].accountName).toBe('acct_gone')
-    expect(result.records[0].accountTypeName).toBe('AWS Bedrock')
+    expect(result.records[0].accountTypeName).toBe('Claude Console')
   })
 
   test('listRequestDetails without keyword uses deferred enrichment for page records only', async () => {

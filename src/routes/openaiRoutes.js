@@ -1,6 +1,8 @@
 const express = require('express')
 const axios = require('axios')
 const router = express.Router()
+const crypto = require('crypto')
+const https = require('https')
 const logger = require('../utils/logger')
 const config = require('../../config/config')
 const { authenticateApiKey } = require('../middleware/auth')
@@ -10,7 +12,6 @@ const openaiResponsesAccountService = require('../services/account/openaiRespons
 const openaiResponsesRelayService = require('../services/relay/openaiResponsesRelayService')
 const apiKeyService = require('../services/apiKeyService')
 const redis = require('../models/redis')
-const crypto = require('crypto')
 const ProxyHelper = require('../utils/proxyHelper')
 const { updateRateLimitCounters } = require('../utils/rateLimitHelper')
 const { IncrementalSSEParser } = require('../utils/sseParser')
@@ -19,20 +20,18 @@ const {
   createRequestDetailMeta,
   extractOpenAICacheReadTokens
 } = require('../utils/requestDetailHelper')
-const requestBodyRuleService = require('../services/requestBodyRuleService')
-const https = require('https')
-// Codex 内置提示词、客户端识别、模型归一化等统一来源（原先内嵌在本文件中）
-const {
-  CODEX_CLI_INSTRUCTIONS,
-  CODEX_RESPONSES_ENDPOINT,
-  CODEX_RESPONSES_COMPACT_ENDPOINT,
-  CODEX_IMAGES_BRIDGE_MODEL,
-  getDefaultCodexHeaders,
-  detectCodexClient,
-  getCodexCompatibleModel,
-  normalizeGpt5ModelForCodex: normalizeCodexModel,
-  applyCodexCliAdaptation
-} = require('../utils/codexInstructions')
+
+const CODEX_RESPONSES_ENDPOINT = 'https://chatgpt.com/backend-api/codex/responses'
+const CODEX_RESPONSES_COMPACT_ENDPOINT = 'https://chatgpt.com/backend-api/codex/responses/compact'
+const DEFAULT_CODEX_ORIGINATOR = 'codex_cli_rs'
+const DEFAULT_CODEX_USER_AGENT = 'codex_cli_rs/0.144.5'
+const PASSTHROUGH_CLIENT_HEADER_KEYS = [
+  'user-agent',
+  'originator',
+  'version',
+  'openai-beta',
+  'session_id'
+]
 
 // 直连（无代理）ChatGPT Codex 后端时复用的持久 keep-alive Agent，避免每个请求重新握手 TLS
 const codexKeepAliveAgent = new https.Agent({
@@ -41,12 +40,10 @@ const codexKeepAliveAgent = new https.Agent({
   maxFreeSockets: 64
 })
 
-// 创建代理 Agent（使用统一的代理工具）
 function createProxyAgent(proxy) {
   return ProxyHelper.createProxyAgent(proxy)
 }
 
-// 检查 API Key 是否具备 OpenAI 权限
 function checkOpenAIPermissions(apiKeyData) {
   return apiKeyService.hasPermission(apiKeyData?.permissions, 'openai')
 }
@@ -99,23 +96,10 @@ function isCompactResponsesRoute(req) {
   return (
     req.path === '/responses/compact' ||
     req.path === '/v1/responses/compact' ||
-    (req.originalUrl && req.originalUrl.includes('/responses/compact'))
+    Boolean(req.originalUrl && req.originalUrl.includes('/responses/compact'))
   )
 }
 
-function isStandardResponsesRoute(req) {
-  if (req._fromUnifiedEndpoint) {
-    return false
-  }
-
-  return req.path === '/responses' || req.path === '/v1/responses'
-}
-
-function normalizeGpt5ModelForCodex(body = {}) {
-  return normalizeCodexModel(body, logger)
-}
-
-// 为直连 ChatGPT Codex 后端的 axios 请求挂载 Agent：有代理用代理，否则复用持久 keep-alive Agent
 function applyUpstreamAgent(axiosConfig, proxy) {
   const proxyAgent = createProxyAgent(proxy)
   if (proxyAgent) {
@@ -128,28 +112,50 @@ function applyUpstreamAgent(axiosConfig, proxy) {
   return false
 }
 
-// 构造发往 Codex 后端的客户端身份头：
-// - 官方 Codex 客户端（CLI / VS Code / exec / Desktop ...）透传其真实 user-agent / originator
-// - 其他客户端统一使用集中定义的默认 Codex CLI 身份（不再散落硬编码版本号）
-function buildCodexIdentityHeaders(incomingHeaders = {}, codexClient = null) {
-  const identity = {}
-  if (codexClient) {
-    if (incomingHeaders['user-agent']) {
-      identity['user-agent'] = incomingHeaders['user-agent']
+// 构造发往 ChatGPT Codex OAuth 后端的请求头：
+// 原样透传客户端头（user-agent, originator, version, openai-beta, session_id），
+// 仅在客户端完全未提供 originator 或 user-agent 时补充最小回退值以满足 Codex OAuth 校验。
+function buildCodexUpstreamHeaders(
+  normalizedIncoming,
+  { accessToken, account, accountId, isStream }
+) {
+  const headers = {}
+
+  for (const key of PASSTHROUGH_CLIENT_HEADER_KEYS) {
+    const value = normalizedIncoming[key]
+    if (value !== undefined && value !== null && String(value).trim() !== '') {
+      headers[key] = value
     }
-    if (incomingHeaders['originator']) {
-      identity['originator'] = incomingHeaders['originator']
-    }
-    return identity
   }
 
-  const defaults = getDefaultCodexHeaders()
-  identity['user-agent'] = defaults['user-agent']
-  identity['originator'] = defaults.originator
-  if (incomingHeaders['version'] === undefined) {
-    identity['version'] = defaults.version
+  if (!headers.originator) {
+    headers.originator = DEFAULT_CODEX_ORIGINATOR
   }
-  return identity
+  if (!headers['user-agent']) {
+    headers['user-agent'] = DEFAULT_CODEX_USER_AGENT
+  }
+
+  headers.authorization = `Bearer ${accessToken}`
+  headers['chatgpt-account-id'] = account.accountId || account.chatgptUserId || accountId
+  headers.host = 'chatgpt.com'
+  headers.accept = isStream ? 'text/event-stream' : 'application/json'
+  headers['content-type'] = 'application/json'
+
+  return headers
+}
+
+// 构造发往 ChatGPT Codex OAuth 后端的请求体（不修改入参 req.body，不注入提示词，不改写模型）：
+// 非 compact 路由唯一协议约束为 store: false；compact 路由禁止携带 store 字段。
+function buildCodexOutboundPayload(body, compactRoute) {
+  const source = body && typeof body === 'object' ? body : {}
+  if (compactRoute) {
+    if (Object.prototype.hasOwnProperty.call(source, 'store')) {
+      const { store: _omittedStore, ...rest } = source
+      return rest
+    }
+    return { ...source }
+  }
+  return { ...source, store: false }
 }
 
 async function applyRateLimitTracking(
@@ -187,15 +193,9 @@ async function applyRateLimitTracking(
   }
 }
 
-// 使用统一调度器选择 OpenAI 账户
-async function getOpenAIAuthToken(apiKeyData, sessionId = null, requestedModel = null) {
+// 使用统一调度器选择 OpenAI / OpenAI-Responses 账户
+async function selectOpenAIAccount(apiKeyData, sessionHash = null, requestedModel = null) {
   try {
-    // 生成会话哈希（如果有会话ID）
-    const sessionHash = sessionId
-      ? crypto.createHash('sha256').update(sessionId).digest('hex')
-      : null
-
-    // 使用统一调度器选择账户
     const result = await unifiedOpenAIScheduler.selectAccountForApiKey(
       apiKeyData,
       sessionHash,
@@ -203,29 +203,25 @@ async function getOpenAIAuthToken(apiKeyData, sessionId = null, requestedModel =
     )
 
     if (!result || !result.accountId) {
-      const error = new Error('No available OpenAI account found')
-      error.statusCode = 402 // Payment Required - 资源耗尽
-      throw error
+      const noAccountError = new Error('No available OpenAI account found')
+      noAccountError.statusCode = 402
+      throw noAccountError
     }
 
-    // 根据账户类型获取账户详情
-    let account,
-      accessToken,
-      proxy = null
+    let account = null
+    let accessToken = null
+    let proxy = null
 
     if (result.accountType === 'openai-responses') {
-      // 处理 OpenAI-Responses 账户
       account = await openaiResponsesAccountService.getAccount(result.accountId)
       if (!account || !account.apiKey) {
-        const error = new Error(`OpenAI-Responses account ${result.accountId} has no valid apiKey`)
-        error.statusCode = 403 // Forbidden - 账户配置错误
-        throw error
+        const configError = new Error(
+          `OpenAI-Responses account ${result.accountId} has no valid apiKey`
+        )
+        configError.statusCode = 403
+        throw configError
       }
 
-      // OpenAI-Responses 账户不需要 accessToken，直接返回账户信息
-      accessToken = null // OpenAI-Responses 使用账户内的 apiKey
-
-      // 解析代理配置
       if (account.proxy) {
         try {
           proxy = typeof account.proxy === 'string' ? JSON.parse(account.proxy) : account.proxy
@@ -236,47 +232,42 @@ async function getOpenAIAuthToken(apiKeyData, sessionId = null, requestedModel =
 
       logger.info(`Selected OpenAI-Responses account: ${account.name} (${result.accountId})`)
     } else {
-      // 处理普通 OpenAI 账户
       account = await openaiAccountService.getAccount(result.accountId)
       if (!account || !account.accessToken) {
-        const error = new Error(`OpenAI account ${result.accountId} has no valid accessToken`)
-        error.statusCode = 403 // Forbidden - 账户配置错误
-        throw error
+        const configError = new Error(`OpenAI account ${result.accountId} has no valid accessToken`)
+        configError.statusCode = 403
+        throw configError
       }
 
-      // 检查 token 是否过期并自动刷新（双重保护）
       if (openaiAccountService.isTokenExpired(account)) {
         if (account.refreshToken) {
           logger.info(`🔄 Token expired, auto-refreshing for account ${account.name} (fallback)`)
           try {
             await openaiAccountService.refreshAccountToken(result.accountId)
-            // 重新获取更新后的账户
             account = await openaiAccountService.getAccount(result.accountId)
-            logger.info(`✅ Token refreshed successfully in route handler`)
+            logger.info('✅ Token refreshed successfully in route handler')
           } catch (refreshError) {
             logger.error(`Failed to refresh token for ${account.name}:`, refreshError)
-            const error = new Error(`Token expired and refresh failed: ${refreshError.message}`)
-            error.statusCode = 403 // Forbidden - 认证失败
-            throw error
+            const authError = new Error(`Token expired and refresh failed: ${refreshError.message}`)
+            authError.statusCode = 403
+            throw authError
           }
         } else {
-          const error = new Error(
+          const authError = new Error(
             `Token expired and no refresh token available for account ${account.name}`
           )
-          error.statusCode = 403 // Forbidden - 认证失败
-          throw error
+          authError.statusCode = 403
+          throw authError
         }
       }
 
-      // 解密 accessToken（account.accessToken 是加密的）
       accessToken = openaiAccountService.decrypt(account.accessToken)
       if (!accessToken) {
-        const error = new Error('Failed to decrypt OpenAI accessToken')
-        error.statusCode = 403 // Forbidden - 配置/权限错误
-        throw error
+        const decryptError = new Error('Failed to decrypt OpenAI accessToken')
+        decryptError.statusCode = 403
+        throw decryptError
       }
 
-      // 解析代理配置
       if (account.proxy) {
         try {
           proxy = typeof account.proxy === 'string' ? JSON.parse(account.proxy) : account.proxy
@@ -297,12 +288,12 @@ async function getOpenAIAuthToken(apiKeyData, sessionId = null, requestedModel =
       account
     }
   } catch (error) {
-    logger.error('Failed to get OpenAI auth token:', error)
+    logger.error('Failed to select OpenAI account:', error)
     throw error
   }
 }
 
-// 主处理函数，供两个路由共享
+// 原生 OpenAI Responses & Compact 纯透传处理函数
 const handleResponses = async (req, res) => {
   let upstream = null
   let accountId = null
@@ -313,7 +304,6 @@ const handleResponses = async (req, res) => {
   let accessToken = null
 
   try {
-    // 从中间件获取 API Key 数据
     const apiKeyData = req.apiKey || {}
 
     if (!checkOpenAIPermissions(apiKeyData)) {
@@ -329,138 +319,50 @@ const handleResponses = async (req, res) => {
       })
     }
 
-    // 判断是否为官方 Codex 客户端的请求（基于 User-Agent，统一由 codexInstructions 识别）
-    // 支持: codex_cli_rs, codex_vscode, codex_exec, codex_desktop / Codex Desktop(含 web-gateway),
-    //       codex-tui, codex_app, codex_sdk_ts
-    // Codex Desktop 被识别为 Codex 客户端后，会保留其 service_tier(Fast 模式) 与内置 instructions
-    const userAgent = req.headers['user-agent'] || ''
-    const codexClient = detectCodexClient(userAgent)
-    const isCodexCLI = codexClient !== null
-    if (codexClient?.isDesktop) {
-      logger.info(
-        `🖥️ Codex Desktop client detected (${codexClient.version || 'unknown'}), preserving service_tier & instructions`
-      )
-    }
-
-    const standardResponsesRoute = isStandardResponsesRoute(req)
     const compactRoute = isCompactResponsesRoute(req)
-    const shouldUseToggleControlledFlow = standardResponsesRoute && !compactRoute
+    const normalizedIncoming = normalizeHeaders(req.headers)
 
-    if (shouldUseToggleControlledFlow) {
-      const shouldApplyCodexAdaptation =
-        apiKeyData.enableOpenAIResponsesCodexAdaptation === true && !isCodexCLI
-      const shouldApplyPayloadRules = apiKeyData.enableOpenAIResponsesPayloadRules === true
-
-      if (shouldApplyCodexAdaptation) {
-        normalizeGpt5ModelForCodex(req.body)
-        applyCodexCliAdaptation(req.body)
-        logger.info('📝 Standard Responses request applied Codex CLI adaptation')
-      } else if (isCodexCLI) {
-        logger.info('✅ Codex CLI request detected, forwarding current payload')
-      } else {
-        logger.info('📦 Standard Responses request is passing through without Codex adaptation')
-      }
-
-      if (shouldApplyPayloadRules) {
-        req.body = requestBodyRuleService.applyRules(
-          req.body,
-          apiKeyData.openaiResponsesPayloadRules
-        )
-        logger.info('🧩 Standard Responses request applied API key payload rules')
-      }
-    } else {
-      normalizeGpt5ModelForCodex(req.body)
-
-      if (!isCodexCLI && !req._fromUnifiedEndpoint) {
-        applyCodexCliAdaptation(req.body)
-        logger.info('📝 Non-Codex CLI request detected, applying Codex CLI adaptation')
-      } else {
-        logger.info('✅ Codex CLI request detected, forwarding as-is')
-      }
-    }
-
-    // 从最终请求体中提取 service_tier，用于后续费用计算
-    req._serviceTier = req.body?.service_tier || null
-
-    // 从最终请求体中提取模型、会话 ID 和流式标志
-    // NOTE: For some clients, prompt_cache_key is the only stable per-session key.
     const sessionId =
-      req.headers['session_id'] ||
-      req.headers['x-session-id'] ||
+      normalizedIncoming.session_id ||
+      normalizedIncoming['x-session-id'] ||
       req.body?.session_id ||
       req.body?.conversation_id ||
       req.body?.prompt_cache_key ||
       null
 
-    sessionHash = sessionId ? crypto.createHash('sha256').update(sessionId).digest('hex') : null
+    sessionHash = sessionId
+      ? crypto.createHash('sha256').update(String(sessionId)).digest('hex')
+      : null
 
     const requestedModel = req.body?.model || null
-    const schedulerModel = getCodexCompatibleModel(requestedModel)
-    // /responses/compact 是同步 JSON 压缩接口（请求体通常不含 stream 字段），默认按非流式处理；
-    // 标准 /responses 保持 stream !== false 默认为流式的既有行为
-    const isStream = compactRoute ? Boolean(req.body?.stream) : req.body?.stream !== false
+    req._serviceTier = req.body?.service_tier || null
+    const isStream = compactRoute ? req.body?.stream === true : req.body?.stream !== false
 
-    if (schedulerModel !== requestedModel) {
-      logger.info(
-        `🧭 Using Codex-compatible model ${schedulerModel} for account selection (requested: ${requestedModel})`
-      )
-    }
-
-    // 使用调度器选择账户
-    ;({ accessToken, accountId, accountType, proxy, account } = await getOpenAIAuthToken(
+    ;({ accessToken, accountId, accountType, proxy, account } = await selectOpenAIAccount(
       apiKeyData,
-      sessionId,
-      schedulerModel
+      sessionHash,
+      requestedModel
     ))
 
-    // 如果是 OpenAI-Responses 账户，使用专门的中继服务处理
     if (accountType === 'openai-responses') {
       logger.info(`🔀 Using OpenAI-Responses relay service for account: ${account.name}`)
       return await openaiResponsesRelayService.handleRequest(req, res, account, apiKeyData)
     }
 
-    if (schedulerModel !== requestedModel) {
-      logger.info(
-        `📝 Standard Responses request normalized model ${requestedModel} -> ${schedulerModel} for OpenAI Codex backend`
-      )
-      req.body.model = schedulerModel
-    }
+    const headers = buildCodexUpstreamHeaders(normalizedIncoming, {
+      accessToken,
+      account,
+      accountId,
+      isStream
+    })
+    const outboundBody = buildCodexOutboundPayload(req.body, compactRoute)
 
-    const upstreamRequestedModel = req.body?.model || requestedModel
-
-    // 基于白名单构造上游所需的请求头，确保键为小写且值受控
-    const incoming = req.headers || {}
-
-    const allowedKeys = ['version', 'openai-beta', 'session_id']
-
-    const headers = {}
-    for (const key of allowedKeys) {
-      if (incoming[key] !== undefined) {
-        headers[key] = incoming[key]
-      }
-    }
-
-    // 覆盖或新增必要头部
-    Object.assign(headers, buildCodexIdentityHeaders(incoming, codexClient))
-    headers['authorization'] = `Bearer ${accessToken}`
-    headers['chatgpt-account-id'] = account.accountId || account.chatgptUserId || accountId
-    headers['host'] = 'chatgpt.com'
-    headers['accept'] = isStream ? 'text/event-stream' : 'application/json'
-    headers['content-type'] = 'application/json'
-    if (!compactRoute) {
-      req.body['store'] = false
-    } else if (req.body && Object.prototype.hasOwnProperty.call(req.body, 'store')) {
-      delete req.body['store']
-    }
-
-    // 配置请求选项
     const axiosConfig = {
       headers,
       timeout: config.requestTimeout || 600000,
       validateStatus: () => true
     }
 
-    // 有代理时使用代理 agent，否则复用持久 keep-alive agent
     if (applyUpstreamAgent(axiosConfig, proxy)) {
       logger.info(`🌐 Using proxy for OpenAI request: ${ProxyHelper.getProxyDescription(proxy)}`)
     } else {
@@ -469,16 +371,13 @@ const handleResponses = async (req, res) => {
 
     const codexEndpoint = compactRoute ? CODEX_RESPONSES_COMPACT_ENDPOINT : CODEX_RESPONSES_ENDPOINT
 
-    // 根据 stream 参数决定请求类型
     if (isStream) {
-      // 流式请求
-      upstream = await axios.post(codexEndpoint, req.body, {
+      upstream = await axios.post(codexEndpoint, outboundBody, {
         ...axiosConfig,
         responseType: 'stream'
       })
     } else {
-      // 非流式请求
-      upstream = await axios.post(codexEndpoint, req.body, axiosConfig)
+      upstream = await axios.post(codexEndpoint, outboundBody, axiosConfig)
     }
 
     const codexUsageSnapshot = extractCodexUsageHeaders(upstream.headers)
@@ -490,40 +389,33 @@ const handleResponses = async (req, res) => {
       }
     }
 
-    // 处理 429 限流错误
     if (upstream.status === 429) {
       logger.warn(`🚫 Rate limit detected for OpenAI account ${accountId} (Codex API)`)
 
-      // 解析响应体中的限流信息
       let resetsInSeconds = null
       let errorData = null
 
       try {
-        // 对于429错误，无论是否是流式请求，响应都会是完整的JSON错误对象
-        if (isStream && upstream.data) {
-          // 流式响应需要先收集数据
+        if (isStream && upstream.data && typeof upstream.data.on === 'function') {
           const chunks = []
           await new Promise((resolve, reject) => {
             upstream.data.on('data', (chunk) => chunks.push(chunk))
             upstream.data.on('end', resolve)
             upstream.data.on('error', reject)
-            // 设置超时防止无限等待
             setTimeout(resolve, 5000)
           })
 
           const fullResponse = Buffer.concat(chunks).toString()
           try {
             errorData = JSON.parse(fullResponse)
-          } catch (e) {
-            logger.error('Failed to parse 429 error response:', e)
+          } catch (parseError) {
+            logger.error('Failed to parse 429 error response:', parseError)
             logger.debug('Raw response:', fullResponse)
           }
         } else {
-          // 非流式响应直接使用data
           errorData = upstream.data
         }
 
-        // 提取重置时间
         if (errorData && errorData.error && errorData.error.resets_in_seconds) {
           resetsInSeconds = errorData.error.resets_in_seconds
           logger.info(
@@ -534,11 +426,10 @@ const handleResponses = async (req, res) => {
             '⚠️ Could not extract resets_in_seconds from 429 response, using default 60 minutes'
           )
         }
-      } catch (e) {
-        logger.error('⚠️ Failed to parse rate limit error:', e)
+      } catch (parseErr) {
+        logger.error('⚠️ Failed to parse rate limit error:', parseErr)
       }
 
-      // 标记账户为限流状态
       await unifiedOpenAIScheduler.markAccountRateLimited(
         accountId,
         'openai',
@@ -546,7 +437,6 @@ const handleResponses = async (req, res) => {
         resetsInSeconds
       )
 
-      // 返回错误响应给客户端
       const errorResponse = errorData || {
         error: {
           type: 'usage_limit_reached',
@@ -556,7 +446,6 @@ const handleResponses = async (req, res) => {
       }
 
       if (isStream) {
-        // 流式响应也需要设置正确的状态码
         res.status(429)
         res.setHeader('Content-Type', 'text/event-stream')
         res.setHeader('Cache-Control', 'no-cache')
@@ -649,7 +538,6 @@ const handleResponses = async (req, res) => {
       res.status(unauthorizedStatus).json(errorResponse)
       return
     } else if (upstream.status === 200 || upstream.status === 201) {
-      // 请求成功，检查并移除限流状态
       const isRateLimited = await unifiedOpenAIScheduler.isAccountRateLimited(accountId)
       if (isRateLimited) {
         logger.info(
@@ -662,17 +550,14 @@ const handleResponses = async (req, res) => {
     res.status(upstream.status)
 
     if (isStream) {
-      // 流式响应头
       res.setHeader('Content-Type', 'text/event-stream')
       res.setHeader('Cache-Control', 'no-cache')
       res.setHeader('Connection', 'keep-alive')
       res.setHeader('X-Accel-Buffering', 'no')
     } else {
-      // 非流式响应头
       res.setHeader('Content-Type', 'application/json')
     }
 
-    // 透传关键诊断头，避免传递不安全或与传输相关的头
     const passThroughHeaderKeys = ['openai-version', 'x-request-id', 'openai-processing-ms']
     for (const key of passThroughHeaderKeys) {
       const val = upstream.headers?.[key]
@@ -681,14 +566,10 @@ const handleResponses = async (req, res) => {
       }
     }
 
-    if (isStream) {
-      // 立即刷新响应头，开始 SSE
-      if (typeof res.flushHeaders === 'function') {
-        res.flushHeaders()
-      }
+    if (isStream && typeof res.flushHeaders === 'function') {
+      res.flushHeaders()
     }
 
-    // 处理响应并捕获 usage 数据和真实的 model
     let usageData = null
     let actualModel = null
     let usageReported = false
@@ -696,32 +577,26 @@ const handleResponses = async (req, res) => {
     let rateLimitResetsInSeconds = null
 
     if (!isStream) {
-      // 非流式响应处理
       try {
-        logger.info(`📄 Processing OpenAI non-stream response for model: ${upstreamRequestedModel}`)
+        logger.info(`📄 Processing OpenAI non-stream response for model: ${requestedModel}`)
 
-        // 直接获取完整响应
         const responseData = upstream.data
-
-        // 从响应中获取实际的 model 和 usage
-        actualModel = responseData.model || upstreamRequestedModel || 'gpt-4'
-        usageData = responseData.usage
+        actualModel = responseData?.model || requestedModel || 'gpt-4'
+        usageData = responseData?.usage
 
         logger.debug(`📊 Non-stream response - Model: ${actualModel}, Usage:`, usageData)
 
-        // 记录使用统计
         if (usageData) {
           const totalInputTokens = usageData.input_tokens || usageData.prompt_tokens || 0
           const outputTokens = usageData.output_tokens || usageData.completion_tokens || 0
           const cacheReadTokens = extractOpenAICacheReadTokens(usageData)
-          // 计算实际输入token（总输入减去缓存部分）
           const actualInputTokens = Math.max(0, totalInputTokens - cacheReadTokens)
 
           const nonStreamCosts = await apiKeyService.recordUsage(
             apiKeyData.id,
-            actualInputTokens, // 传递实际输入（不含缓存）
+            actualInputTokens,
             outputTokens,
-            0, // OpenAI没有cache_creation_tokens
+            0,
             cacheReadTokens,
             actualModel,
             accountId,
@@ -753,11 +628,10 @@ const handleResponses = async (req, res) => {
           )
         }
 
-        // 返回响应
         res.json(responseData)
         return
-      } catch (error) {
-        logger.error('Failed to process non-stream response:', error)
+      } catch (nonStreamError) {
+        logger.error('Failed to process non-stream response:', nonStreamError)
         if (!res.headersSent) {
           res.status(500).json({ error: { message: 'Failed to process response' } })
         }
@@ -765,27 +639,21 @@ const handleResponses = async (req, res) => {
       }
     }
 
-    // 使用增量 SSE 解析器
     const sseParser = new IncrementalSSEParser()
 
-    // 处理解析出的事件
     const processSSEEvent = (eventData) => {
-      // 检查是否是 response.completed 事件
       if (eventData.type === 'response.completed' && eventData.response) {
-        // 从响应中获取真实的 model
         if (eventData.response.model) {
           actualModel = eventData.response.model
           logger.debug(`📊 Captured actual model: ${actualModel}`)
         }
 
-        // 获取 usage 数据
         if (eventData.response.usage) {
           usageData = eventData.response.usage
           logger.debug('📊 Captured OpenAI usage data:', usageData)
         }
       }
 
-      // 检查是否有限流错误
       if (eventData.error && eventData.error.type === 'usage_limit_reached') {
         rateLimitDetected = true
         if (eventData.error.resets_in_seconds) {
@@ -799,28 +667,25 @@ const handleResponses = async (req, res) => {
 
     upstream.data.on('data', (chunk) => {
       try {
-        // 转发数据给客户端
         if (!res.destroyed) {
           res.write(chunk)
         }
 
-        // 使用增量解析器处理数据
-        const events = sseParser.feed(chunk.toString())
+        const events = sseParser.feed(chunk)
         for (const event of events) {
           if (event.type === 'data' && event.data) {
             processSSEEvent(event.data)
           }
         }
-      } catch (error) {
-        logger.error('Error processing OpenAI stream chunk:', error)
+      } catch (chunkError) {
+        logger.error('Error processing OpenAI stream chunk:', chunkError)
       }
     })
 
     upstream.data.on('end', async () => {
-      // 处理剩余的 buffer
       const remaining = sseParser.getRemaining()
       if (remaining.trim()) {
-        const events = sseParser.feed('\n\n') // 强制刷新剩余内容
+        const events = sseParser.feed('\n\n')
         for (const event of events) {
           if (event.type === 'data' && event.data) {
             processSSEEvent(event.data)
@@ -828,23 +693,19 @@ const handleResponses = async (req, res) => {
         }
       }
 
-      // 记录使用统计
       if (!usageReported && usageData) {
         try {
           const totalInputTokens = usageData.input_tokens || 0
           const outputTokens = usageData.output_tokens || 0
           const cacheReadTokens = extractOpenAICacheReadTokens(usageData)
-          // 计算实际输入token（总输入减去缓存部分）
           const actualInputTokens = Math.max(0, totalInputTokens - cacheReadTokens)
-
-          // 使用响应中的真实 model，如果没有则使用请求中的 model，最后回退到默认值
-          const modelToRecord = actualModel || upstreamRequestedModel || 'gpt-4'
+          const modelToRecord = actualModel || requestedModel || 'gpt-4'
 
           const streamCosts = await apiKeyService.recordUsage(
             apiKeyData.id,
-            actualInputTokens, // 传递实际输入（不含缓存）
+            actualInputTokens,
             outputTokens,
-            0, // OpenAI没有cache_creation_tokens
+            0,
             cacheReadTokens,
             modelToRecord,
             accountId,
@@ -858,7 +719,7 @@ const handleResponses = async (req, res) => {
           )
 
           logger.info(
-            `📊 Recorded OpenAI usage - Input: ${totalInputTokens}(actual:${actualInputTokens}+cached:${cacheReadTokens}), Output: ${outputTokens}, Total: ${usageData.total_tokens || totalInputTokens + outputTokens}, Model: ${modelToRecord} (actual: ${actualModel}, requested: ${upstreamRequestedModel})`
+            `📊 Recorded OpenAI usage - Input: ${totalInputTokens}(actual:${actualInputTokens}+cached:${cacheReadTokens}), Output: ${outputTokens}, Total: ${usageData.total_tokens || totalInputTokens + outputTokens}, Model: ${modelToRecord} (actual: ${actualModel}, requested: ${requestedModel})`
           )
           usageReported = true
 
@@ -875,12 +736,11 @@ const handleResponses = async (req, res) => {
             'openai',
             streamCosts
           )
-        } catch (error) {
-          logger.error('Failed to record OpenAI usage:', error)
+        } catch (recordError) {
+          logger.error('Failed to record OpenAI usage:', recordError)
         }
       }
 
-      // 如果在流式响应中检测到限流
       if (rateLimitDetected) {
         logger.warn(`🚫 Processing rate limit for OpenAI account ${accountId} from stream`)
         await unifiedOpenAIScheduler.markAccountRateLimited(
@@ -890,7 +750,6 @@ const handleResponses = async (req, res) => {
           rateLimitResetsInSeconds
         )
       } else if (upstream.status === 200) {
-        // 流式请求成功，检查并移除限流状态
         const isRateLimited = await unifiedOpenAIScheduler.isAccountRateLimited(accountId)
         if (isRateLimited) {
           logger.info(
@@ -912,20 +771,18 @@ const handleResponses = async (req, res) => {
       }
     })
 
-    // 客户端断开时清理上游流
     const cleanup = () => {
       try {
         upstream.data?.unpipe?.(res)
         upstream.data?.destroy?.()
       } catch (_) {
-        //
+        // 忽略流销毁异常
       }
     }
     req.on('close', cleanup)
     req.on('aborted', cleanup)
   } catch (error) {
     logger.error('Proxy to ChatGPT codex/responses failed:', error)
-    // 优先使用主动设置的 statusCode，然后是上游响应的状态码，最后默认 500
     const status = error.statusCode || error.response?.status || 500
 
     if ((status === 401 || status === 402) && accountId) {
@@ -980,381 +837,14 @@ const handleResponses = async (req, res) => {
   }
 }
 
-// 注册两个路由路径，都使用相同的处理函数
-// OpenAI-compatible images endpoint. Bridges /v1/images/generations to the
-// Codex responses backend via the image_generation tool (gpt-image-*). See #1239.
-async function handleImages(req, res) {
-  const apiKeyData = req.apiKey || {}
-  let accountId = null
-  let sessionHash = null
-  try {
-    if (!checkOpenAIPermissions(apiKeyData)) {
-      logger.security(
-        `🚫 API Key ${apiKeyData.id || 'unknown'} 缺少 OpenAI 权限，拒绝访问 ${req.originalUrl}`
-      )
-      return res.status(403).json({
-        error: {
-          message: 'This API key does not have permission to access OpenAI',
-          type: 'permission_denied',
-          code: 'permission_denied'
-        }
-      })
-    }
-
-    const body = req.body || {}
-    const prompt = typeof body.prompt === 'string' ? body.prompt.trim() : ''
-    if (!prompt) {
-      return res
-        .status(400)
-        .json({ error: { message: 'prompt is required', type: 'invalid_request_error' } })
-    }
-    const imageModel = (body.model || 'gpt-image-2').toString().trim()
-    if (!/^gpt-image-/i.test(imageModel)) {
-      return res.status(400).json({
-        error: {
-          message: `images endpoint requires a gpt-image-* model, got "${imageModel}"`,
-          type: 'invalid_request_error'
-        }
-      })
-    }
-    // OpenAI Images API 约定：n 为 1-10 的整数
-    if (body.n !== undefined && (!Number.isInteger(body.n) || body.n < 1 || body.n > 10)) {
-      return res.status(400).json({
-        error: { message: 'n must be an integer between 1 and 10', type: 'invalid_request_error' }
-      })
-    }
-    const n = body.n || 1
-    const sessionId = req.headers['session_id'] || req.body?.session_id || null
-    sessionHash = sessionId ? crypto.createHash('sha256').update(sessionId).digest('hex') : null
-
-    const authResult = await getOpenAIAuthToken(apiKeyData, sessionId, CODEX_IMAGES_BRIDGE_MODEL)
-    const { accessToken, accountType, proxy, account } = authResult
-    ;({ accountId } = authResult)
-    if (accountType === 'openai-responses' || !accessToken) {
-      return res.status(400).json({
-        error: {
-          message: 'images bridge requires an OpenAI OAuth (Codex) account',
-          type: 'invalid_request_error'
-        }
-      })
-    }
-
-    const tool = { type: 'image_generation', action: 'generate', model: imageModel }
-    if (body.size) {
-      tool.size = String(body.size)
-    }
-    if (body.quality) {
-      tool.quality = String(body.quality)
-    }
-    if (body.background) {
-      tool.background = String(body.background)
-    }
-    if (body.output_format) {
-      tool.output_format = String(body.output_format)
-    }
-    if (body.moderation) {
-      tool.moderation = String(body.moderation)
-    }
-    if (Number.isInteger(body.output_compression)) {
-      tool.output_compression = body.output_compression
-    }
-    if (n !== 1) {
-      tool.n = n
-    }
-
-    const payload = {
-      instructions: '',
-      stream: true,
-      reasoning: { effort: 'medium', summary: 'auto' },
-      parallel_tool_calls: true,
-      include: ['reasoning.encrypted_content'],
-      model: CODEX_IMAGES_BRIDGE_MODEL,
-      store: false,
-      tool_choice: { type: 'image_generation' },
-      input: [{ type: 'message', role: 'user', content: [{ type: 'input_text', text: prompt }] }],
-      tools: [tool]
-    }
-
-    const headers = {
-      authorization: `Bearer ${accessToken}`,
-      'chatgpt-account-id': (account && (account.accountId || account.chatgptUserId)) || accountId,
-      host: 'chatgpt.com',
-      accept: 'text/event-stream',
-      'content-type': 'application/json',
-      ...getDefaultCodexHeaders()
-    }
-    const axiosConfig = {
-      headers,
-      timeout: config.requestTimeout || 600000,
-      validateStatus: () => true,
-      responseType: 'stream'
-    }
-    applyUpstreamAgent(axiosConfig, proxy)
-
-    const upstream = await axios.post(CODEX_RESPONSES_ENDPOINT, payload, axiosConfig)
-    if (upstream.status < 200 || upstream.status >= 300) {
-      // 先收集完整的错误响应体（上游以流返回）
-      const chunks = []
-      await new Promise((resolve) => {
-        upstream.data.on('data', (chunk) => chunks.push(chunk))
-        upstream.data.on('end', resolve)
-        upstream.data.on('error', resolve)
-        // 设置超时防止无限等待
-        setTimeout(resolve, 5000)
-      })
-      const rawBody = Buffer.concat(chunks).toString()
-      let errorData = null
-      try {
-        errorData = JSON.parse(rawBody)
-      } catch (parseError) {
-        logger.debug('Failed to parse images upstream error response:', parseError.message)
-      }
-
-      if (upstream.status === 429) {
-        logger.warn(`🚫 Rate limit detected for OpenAI account ${accountId} (images bridge)`)
-        const resetsInSeconds =
-          (errorData && errorData.error && errorData.error.resets_in_seconds) || null
-
-        // 标记账户为限流状态
-        await unifiedOpenAIScheduler.markAccountRateLimited(
-          accountId,
-          'openai',
-          sessionHash,
-          resetsInSeconds
-        )
-
-        const errorResponse = errorData || {
-          error: {
-            type: 'usage_limit_reached',
-            message: 'The usage limit has been reached',
-            resets_in_seconds: resetsInSeconds
-          }
-        }
-        return res.status(429).json(errorResponse)
-      }
-
-      if (upstream.status === 401 || upstream.status === 402) {
-        const statusLabel = upstream.status === 401 ? '401错误' : '402错误'
-        const extraHint = upstream.status === 402 ? '，可能欠费' : ''
-        let reason = `OpenAI账号认证失败（${statusLabel}${extraHint}）`
-        const messageCandidate =
-          errorData && errorData.error && typeof errorData.error.message === 'string'
-            ? errorData.error.message.trim()
-            : null
-        if (messageCandidate) {
-          reason = `${reason}：${messageCandidate}`
-        }
-        logger.warn(`🔐 ${statusLabel} detected for OpenAI account ${accountId} (images bridge)`)
-
-        try {
-          await unifiedOpenAIScheduler.markAccountUnauthorized(
-            accountId,
-            'openai',
-            sessionHash,
-            reason
-          )
-        } catch (markError) {
-          logger.error('❌ Failed to mark OpenAI account unauthorized (images bridge):', markError)
-        }
-
-        return res.status(upstream.status).json(
-          errorData || {
-            error: { message: 'Authentication failed', type: 'unauthorized', code: 'unauthorized' }
-          }
-        )
-      }
-
-      logger.error(`❌ Images upstream error ${upstream.status}: ${rawBody.slice(0, 500)}`)
-      return res.status(upstream.status).json(
-        errorData && errorData.error
-          ? errorData
-          : {
-              error: {
-                message: getSafeMessage(rawBody || `upstream error ${upstream.status}`),
-                type: 'upstream_error'
-              }
-            }
-      )
-    }
-
-    // 请求成功，检查并移除限流状态
-    const isRateLimited = await unifiedOpenAIScheduler.isAccountRateLimited(accountId)
-    if (isRateLimited) {
-      logger.info(`✅ Removing rate limit for OpenAI account ${accountId} after successful request`)
-      await unifiedOpenAIScheduler.removeAccountRateLimit(accountId, 'openai')
-    }
-
-    const best = {}
-    let buf = ''
-    let meta = {}
-    let usageData = null
-    let actualModel = null
-    upstream.data.on('data', (chunk) => {
-      buf += chunk.toString()
-      let idx
-      while ((idx = buf.indexOf('\n')) >= 0) {
-        const line = buf.slice(0, idx)
-        buf = buf.slice(idx + 1)
-        if (!line.startsWith('data:')) {
-          continue
-        }
-        const p = line.slice(5).trim()
-        if (!p || p === '[DONE]') {
-          continue
-        }
-        let j
-        try {
-          j = JSON.parse(p)
-        } catch (e) {
-          continue
-        }
-        if (j && typeof j.partial_image_b64 === 'string') {
-          const i = Number.isInteger(j.partial_image_index) ? j.partial_image_index : 0
-          if (!best[i] || j.partial_image_b64.length >= best[i].length) {
-            best[i] = j.partial_image_b64
-          }
-        }
-        if (j && j.type === 'response.completed' && j.response) {
-          if (Array.isArray(j.response.tools) && j.response.tools[0]) {
-            meta = j.response.tools[0]
-          }
-          if (j.response.model) {
-            actualModel = j.response.model
-          }
-          if (j.response.usage) {
-            usageData = j.response.usage
-          }
-        }
-      }
-    })
-    upstream.data.on('end', async () => {
-      const keys = Object.keys(best).sort((a, b) => Number(a) - Number(b))
-      if (!keys.length) {
-        if (!res.headersSent) {
-          res
-            .status(502)
-            .json({ error: { message: 'no image produced by upstream', type: 'upstream_error' } })
-        }
-      } else if (!res.headersSent) {
-        const data = keys.map((k) => ({ b64_json: best[k] }))
-        res.status(200).json({
-          created: Math.floor(Date.now() / 1000),
-          data,
-          size: meta.size,
-          quality: meta.quality,
-          background: meta.background,
-          output_format: meta.output_format
-        })
-      }
-
-      // 记录使用统计
-      if (usageData) {
-        try {
-          const totalInputTokens = usageData.input_tokens || 0
-          const outputTokens = usageData.output_tokens || 0
-          const cacheReadTokens = extractOpenAICacheReadTokens(usageData)
-          // 计算实际输入token（总输入减去缓存部分）
-          const actualInputTokens = Math.max(0, totalInputTokens - cacheReadTokens)
-          const modelToRecord = actualModel || imageModel
-
-          const imageCosts = await apiKeyService.recordUsage(
-            apiKeyData.id,
-            actualInputTokens,
-            outputTokens,
-            0, // OpenAI没有cache_creation_tokens
-            cacheReadTokens,
-            modelToRecord,
-            accountId,
-            'openai',
-            null,
-            createRequestDetailMeta(req, {
-              requestBody: req.body,
-              stream: false,
-              statusCode: res.statusCode
-            })
-          )
-
-          logger.info(
-            `📊 Recorded OpenAI images usage - Input: ${totalInputTokens}(actual:${actualInputTokens}+cached:${cacheReadTokens}), Output: ${outputTokens}, Model: ${modelToRecord}`
-          )
-
-          await applyRateLimitTracking(
-            req,
-            {
-              inputTokens: actualInputTokens,
-              outputTokens,
-              cacheCreateTokens: 0,
-              cacheReadTokens
-            },
-            modelToRecord,
-            'openai-images',
-            'openai',
-            imageCosts
-          )
-        } catch (usageError) {
-          logger.error('Failed to record OpenAI images usage:', usageError)
-        }
-      }
-    })
-    upstream.data.on('error', (e) => {
-      logger.error('Images upstream stream error:', e)
-      if (!res.headersSent) {
-        res.status(502).json({
-          error: { message: getSafeMessage(e), type: 'upstream_error' }
-        })
-      }
-    })
-
-    // 客户端断开时清理上游流
-    const cleanup = () => {
-      try {
-        upstream.data?.destroy?.()
-      } catch (_) {
-        //
-      }
-    }
-    req.on('close', cleanup)
-    req.on('aborted', cleanup)
-  } catch (error) {
-    logger.error('handleImages error:', error)
-    const status = error.statusCode || error.response?.status || 500
-
-    if ((status === 401 || status === 402) && accountId) {
-      const statusLabel = status === 401 ? '401错误' : '402错误'
-      const extraHint = status === 402 ? '，可能欠费' : ''
-      try {
-        await unifiedOpenAIScheduler.markAccountUnauthorized(
-          accountId,
-          'openai',
-          sessionHash,
-          `OpenAI账号认证失败（${statusLabel}${extraHint}）`
-        )
-      } catch (markError) {
-        logger.error('❌ Failed to mark OpenAI account unauthorized (images bridge):', markError)
-      }
-    }
-
-    if (!res.headersSent) {
-      res.status(status).json({
-        error: { message: getSafeMessage(error), type: 'api_error' }
-      })
-    }
-  }
-}
-
-router.post('/images/generations', authenticateApiKey, handleImages)
-router.post('/v1/images/generations', authenticateApiKey, handleImages)
-
 router.post('/responses', authenticateApiKey, handleResponses)
 router.post('/v1/responses', authenticateApiKey, handleResponses)
 router.post('/responses/compact', authenticateApiKey, handleResponses)
 router.post('/v1/responses/compact', authenticateApiKey, handleResponses)
 
-// 使用情况统计端点
 router.get('/usage', authenticateApiKey, async (req, res) => {
   try {
     const keyData = req.apiKey
-    // 按需查询 usage 数据
     const usage = await redis.getUsageStats(keyData.id)
 
     res.json({
@@ -1377,11 +867,9 @@ router.get('/usage', authenticateApiKey, async (req, res) => {
   }
 })
 
-// API Key 信息端点
 router.get('/key-info', authenticateApiKey, async (req, res) => {
   try {
     const keyData = req.apiKey
-    // 按需查询 usage 数据（仅 key-info 端点需要）
     const usage = await redis.getUsageStats(keyData.id)
     const tokensUsed = usage?.total?.tokens || 0
     res.json({
@@ -1416,5 +904,3 @@ router.get('/key-info', authenticateApiKey, async (req, res) => {
 
 module.exports = router
 module.exports.handleResponses = handleResponses
-// 向后兼容：保留从本模块导出 CODEX_CLI_INSTRUCTIONS（实际定义见 utils/codexInstructions.js）
-module.exports.CODEX_CLI_INSTRUCTIONS = CODEX_CLI_INSTRUCTIONS

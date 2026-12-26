@@ -1,4 +1,3 @@
-const { PassThrough } = require('stream')
 const http = require('http')
 const https = require('https')
 
@@ -22,12 +21,7 @@ const {
   safeEndStream,
   createIncrementalLineReader
 } = require('../src/utils/streamHelper')
-const {
-  cdnHeaders,
-  filterForOpenAI,
-  filterForClaude,
-  filterForGemini
-} = require('../src/utils/headerFilter')
+const { cdnHeaders, filterForOpenAI, filterForClaude } = require('../src/utils/headerFilter')
 
 describe('ProxyHelper keep-alive connection pooling & bounded cache', () => {
   const originalProxyConfig = { ...(config.proxy || {}) }
@@ -345,7 +339,7 @@ describe('headerFilter O(1) Set-backed filtering', () => {
     'X-Custom-Trace': 'trace-99'
   }
 
-  it('exports cdnHeaders list and strips auth + CDN headers for OpenAI and Gemini', () => {
+  it('exports cdnHeaders list and strips auth + CDN headers for OpenAI', () => {
     expect(cdnHeaders).toContain('cf-ray')
 
     const openaiFiltered = filterForOpenAI(sampleHeaders)
@@ -357,11 +351,6 @@ describe('headerFilter O(1) Set-backed filtering', () => {
     expect(openaiFiltered['X-Forwarded-For']).toBeUndefined()
     expect(openaiFiltered['User-Agent']).toBe('claude-cli/2.1.0')
     expect(openaiFiltered['X-Custom-Trace']).toBe('trace-99')
-
-    const geminiFiltered = filterForGemini(sampleHeaders)
-    expect(geminiFiltered['CF-Ray']).toBeUndefined()
-    expect(geminiFiltered.Authorization).toBeUndefined()
-    expect(geminiFiltered['X-Custom-Trace']).toBe('trace-99')
   })
 
   it('enforces strict whitelist for Claude and blocks accept-encoding / custom / CDN headers', () => {
@@ -374,259 +363,6 @@ describe('headerFilter O(1) Set-backed filtering', () => {
     })
     expect(filterForClaude(null)).toEqual({})
     expect(filterForOpenAI(undefined)).toEqual({})
-  })
-})
-
-describe('Secondary relay services pooled keep-alive agents & O(N) SSE usage parsing', () => {
-  afterEach(() => {
-    ProxyHelper.destroyAgents()
-    jest.restoreAllMocks()
-  })
-
-  it('geminiRelayService attaches pooled keep-alive agents on direct requests and parses fragmented SSE streams', async () => {
-    let geminiRelayService
-    let mockAxios
-    const mockRecordUsage = jest.fn(async () => {})
-
-    jest.isolateModules(() => {
-      jest.doMock('axios', () => jest.fn())
-      jest.doMock('../src/services/apiKeyService', () => ({
-        recordUsage: (...args) => mockRecordUsage(...args)
-      }))
-      mockAxios = require('axios')
-      geminiRelayService = require('../src/services/relay/geminiRelayService')
-    })
-
-    const sseStream = new PassThrough()
-    mockAxios.mockResolvedValueOnce({ status: 200, data: sseStream })
-
-    const generator = await geminiRelayService.sendGeminiRequest({
-      messages: [{ role: 'user', content: 'hi' }],
-      model: 'gemini-2.5-flash',
-      stream: true,
-      accessToken: 'tok',
-      proxy: null,
-      apiKeyId: 'key-1',
-      accountId: 'acc-1'
-    })
-
-    expect(mockAxios).toHaveBeenCalledTimes(1)
-    const sentCfg = mockAxios.mock.calls[0][0]
-    expect(sentCfg.httpsAgent).toBeInstanceOf(https.Agent)
-    expect(sentCfg.httpsAgent.keepAlive).toBe(true)
-    expect(sentCfg.proxy).toBe(false)
-
-    // Push fragmented multi-byte UTF-8 chunks
-    const body =
-      'data: {"candidates":[{"content":{"parts":[{"text":"你好🚀"}]}}]}\n\n' +
-      'data: {"candidates":[{"content":{"parts":[{"text":"完成"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":11,"candidatesTokenCount":7,"totalTokenCount":18}}\n\n'
-    const buf = Buffer.from(body, 'utf8')
-    for (let i = 0; i < buf.length; i += 5) {
-      sseStream.write(buf.subarray(i, i + 5))
-    }
-    sseStream.end()
-
-    const yielded = []
-    for await (const item of generator) {
-      yielded.push(item)
-    }
-
-    expect(yielded.join('')).toContain('你好🚀')
-    expect(yielded[yielded.length - 1]).toBe('data: [DONE]\n\n')
-    expect(mockRecordUsage).toHaveBeenCalledWith(
-      'key-1',
-      11,
-      7,
-      0,
-      0,
-      'models/gemini-2.5-flash',
-      'acc-1',
-      'gemini',
-      null,
-      null
-    )
-  })
-
-  it('grokRelayService attaches pooled keep-alive agents on direct requests and parses fragmented SSE usage once', async () => {
-    let grokRelayService
-    let mockAxios
-    const mockRecordUsage = jest.fn(async () => {})
-
-    jest.isolateModules(() => {
-      jest.doMock('axios', () => jest.fn())
-      jest.doMock('../src/services/scheduler/grokScheduler', () => ({
-        selectAccount: jest.fn(async () => ({ id: 'grok-1' })),
-        deleteSessionMapping: jest.fn(async () => {})
-      }))
-      jest.doMock('../src/services/account/grokAccountService', () => ({
-        getAccount: jest.fn(async () => ({
-          id: 'grok-1',
-          authType: 'api_key',
-          apiKey: 'xai-test',
-          proxy: null
-        })),
-        touchLastUsedAt: jest.fn(async () => {}),
-        recordQuotaObservation: jest.fn(async () => {})
-      }))
-      jest.doMock('../src/services/apiKeyService', () => ({
-        recordUsage: (...args) => mockRecordUsage(...args)
-      }))
-      jest.doMock('../src/utils/upstreamErrorHelper', () => ({}))
-      mockAxios = require('axios')
-      grokRelayService = require('../src/services/relay/grokRelayService')
-    })
-
-    const upstreamStream = new PassThrough()
-    mockAxios.mockResolvedValueOnce({
-      status: 200,
-      headers: { 'content-type': 'text/event-stream' },
-      data: upstreamStream
-    })
-
-    const req = Object.assign(new PassThrough(), {
-      method: 'POST',
-      path: '/v1/chat/completions',
-      headers: { 'user-agent': 'test-client' },
-      body: { model: 'grok-4', stream: true, messages: [{ role: 'user', content: 'hi' }] }
-    })
-
-    const written = []
-    let endedResolve
-    const endedPromise = new Promise((resolve) => {
-      endedResolve = resolve
-    })
-    const res = Object.assign(new PassThrough(), {
-      headers: {},
-      setHeader(k, v) {
-        this.headers[k] = v
-      },
-      write: jest.fn((chunk) => {
-        written.push(chunk)
-        return true
-      }),
-      end: jest.fn(() => {
-        endedResolve()
-      })
-    })
-
-    await grokRelayService.handleRequest(req, res, { id: 'grok-1' }, { id: 'k-grok' })
-
-    expect(mockAxios).toHaveBeenCalledTimes(1)
-    const reqOpts = mockAxios.mock.calls[0][0]
-    expect(reqOpts.httpsAgent).toBeInstanceOf(https.Agent)
-    expect(reqOpts.httpsAgent.keepAlive).toBe(true)
-    expect(reqOpts.proxy).toBe(false)
-
-    const ssePayload =
-      'data: {"id":"1","choices":[{"delta":{"content":"hello"}}]}\n\n' +
-      'data: {"id":"1","model":"grok-4-0709","usage":{"prompt_tokens":25,"completion_tokens":15}}\n\n' +
-      'data: [DONE]\n\n'
-    const buf = Buffer.from(ssePayload, 'utf8')
-    for (let i = 0; i < buf.length; i += 7) {
-      upstreamStream.write(buf.subarray(i, i + 7))
-    }
-    upstreamStream.end()
-
-    await endedPromise
-    await new Promise((r) => setImmediate(r))
-
-    expect(Buffer.concat(written).toString('utf8')).toBe(ssePayload)
-    expect(mockRecordUsage).toHaveBeenCalledTimes(1)
-    expect(mockRecordUsage.mock.calls[0].slice(0, 3)).toEqual(['k-grok', 25, 15])
-  })
-
-  it('droidRelayService attaches pooled keep-alive HTTPS agent on direct stream requests and parses Anthropic & OpenAI usage lines', async () => {
-    let droidRelayService
-    let httpsRequestSpy
-
-    jest.isolateModules(() => {
-      jest.doMock('../src/services/account/droidAccountService', () => ({}))
-      jest.doMock('../src/services/scheduler/droidScheduler', () => ({}))
-      jest.doMock('../src/services/apiKeyService', () => ({}))
-      jest.doMock('../src/models/redis', () => ({}))
-      jest.doMock('../src/utils/upstreamErrorHelper', () => ({}))
-      const httpsMod = require('https')
-      httpsRequestSpy = jest.spyOn(httpsMod, 'request').mockImplementation((options, cb) => {
-        const fakeReq = Object.assign(new PassThrough(), {
-          end: jest.fn(() => {
-            const fakeRes = Object.assign(new PassThrough(), {
-              statusCode: 200,
-              headers: { 'content-type': 'text/event-stream' }
-            })
-            cb(fakeRes)
-            const streamBody =
-              'event: message_start\n' +
-              'data: {"type":"message_start","message":{"usage":{"input_tokens":77}}}\n\n' +
-              'event: message_stop\n' +
-              'data: {"type":"message_stop"}\n\n'
-            fakeRes.write(Buffer.from(streamBody.slice(0, 31), 'utf8'))
-            fakeRes.write(Buffer.from(streamBody.slice(31), 'utf8'))
-            fakeRes.end()
-          })
-        })
-        return fakeReq
-      })
-      droidRelayService = require('../src/services/relay/droidRelayService')
-    })
-
-    const clientRes = Object.assign(new PassThrough(), {
-      statusCode: 200,
-      headers: {},
-      setHeader(k, v) {
-        this.headers[k] = v
-      }
-    })
-    const result = await droidRelayService._handleStreamRequest(
-      'https://api.factory.ai/api/llm/a/v1/messages',
-      { Authorization: 'Bearer test' },
-      { model: 'claude-sonnet-4-5', stream: true },
-      null, // no proxy -> must attach default keep-alive https.Agent
-      { headers: {} },
-      clientRes,
-      { id: 'droid-acc-1', name: 'DroidAcc' },
-      { id: 'k-droid' },
-      { model: 'claude-sonnet-4-5' },
-      'anthropic',
-      true // skipUsageRecord
-    )
-    expect(result).toEqual({ statusCode: 200, streaming: true })
-    expect(httpsRequestSpy).toHaveBeenCalledTimes(1)
-    const httpsOpts = httpsRequestSpy.mock.calls[0][0]
-    expect(httpsOpts.agent).toBeInstanceOf(https.Agent)
-    expect(httpsOpts.agent.keepAlive).toBe(true)
-
-    const anthropicUsage = {}
-    droidRelayService._parseAnthropicUsageLines(
-      [
-        'event: message_start',
-        'data: {"type":"message_start","message":{"usage":{"input_tokens":120,"cache_read_input_tokens":80,"cache_creation_input_tokens":40}}}',
-        'data: {"type":"content_block_delta","delta":{"text":"ignored fast path"}}',
-        'data: {"type":"message_delta","usage":{"output_tokens":55}}'
-      ],
-      anthropicUsage
-    )
-    expect(anthropicUsage).toMatchObject({
-      input_tokens: 120,
-      cache_read_input_tokens: 80,
-      cache_creation_input_tokens: 40,
-      output_tokens: 55
-    })
-
-    const openaiUsage = {}
-    droidRelayService._parseOpenAIUsageLines(
-      [
-        'data: {"choices":[{"delta":{"content":"fast skip"}}]}',
-        'data: {"type":"response.completed","response":{"usage":{"input_tokens":200,"output_tokens":90,"total_tokens":290,"input_tokens_details":{"cached_tokens":150}}}}',
-        'data: [DONE]'
-      ],
-      openaiUsage
-    )
-    expect(openaiUsage).toMatchObject({
-      input_tokens: 200,
-      output_tokens: 90,
-      total_tokens: 290,
-      cache_read_input_tokens: 150
-    })
   })
 })
 

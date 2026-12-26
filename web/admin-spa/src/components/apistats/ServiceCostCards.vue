@@ -123,25 +123,29 @@ const { modelStats, serviceRates, keyServiceRates, multiKeyMode } = storeToRefs(
 // 服务标签映射
 const serviceLabels = {
   claude: 'Claude',
-  codex: 'Codex',
-  gemini: 'Gemini',
-  droid: 'Droid',
-  bedrock: 'Bedrock',
-  azure: 'Azure',
-  ccr: 'CCR'
+  codex: 'Codex'
 }
 
 // 根据模型名称判断服务类型
 const getServiceFromModel = (model) => {
   if (!model) return 'claude'
   const m = model.toLowerCase()
-  if (m.includes('claude') || m.includes('sonnet') || m.includes('opus') || m.includes('haiku'))
+  if (
+    m.includes('claude') ||
+    m.includes('sonnet') ||
+    m.includes('opus') ||
+    m.includes('haiku') ||
+    m.includes('fable')
+  )
     return 'claude'
-  if (m.includes('gpt') || m.includes('o1') || m.includes('o3') || m.includes('o4')) return 'codex'
-  if (m.includes('gemini')) return 'gemini'
-  if (m.includes('droid') || m.includes('factory')) return 'droid'
-  if (m.includes('bedrock') || m.includes('amazon')) return 'bedrock'
-  if (m.includes('azure')) return 'azure'
+  if (
+    m.includes('codex') ||
+    m.includes('gpt') ||
+    m.includes('o1') ||
+    m.includes('o3') ||
+    m.includes('o4')
+  )
+    return 'codex'
   return 'claude'
 }
 
@@ -151,8 +155,8 @@ const serviceStats = computed(() => {
 
   const stats = {}
 
-  // 初始化所有服务
-  Object.keys(serviceRates.value.rates).forEach((service) => {
+  // 初始化支持的服务
+  ;['claude', 'codex'].forEach((service) => {
     stats[service] = {
       inputTokens: 0,
       outputTokens: 0,

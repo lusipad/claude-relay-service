@@ -1,138 +1,226 @@
 const logger = require('../../utils/logger')
-const { CLIENT_DEFINITIONS } = require('../clientDefinitions')
-const {
-  detectCodexClient,
-  isOriginatorCompatible,
-  isCodexInstructions,
-  isCodexFamilyModel
-} = require('../../utils/codexInstructions')
+const { CLIENT_DEFINITIONS, isPathAllowedForClient } = require('../clientDefinitions')
+
+const CODEX_CLIENT_TYPES = Object.freeze({
+  CLI: 'codex_cli_rs',
+  VSCODE: 'codex_vscode',
+  EXEC: 'codex_exec',
+  DESKTOP: 'codex_desktop',
+  TUI: 'codex_tui',
+  APP: 'codex_app',
+  SDK_TS: 'codex_sdk_ts',
+  OPENAI_CODEX: 'openai_codex'
+})
+
+// Official Codex client User-Agent formats:
+//   codex_cli_rs/0.144.5 (Ubuntu 24.04; x86_64) WindowsTerminal
+//   codex_vscode/0.35.0 (Windows 10.0.26100; x86_64) unknown (Cursor; 0.4.10)
+//   codex_exec/0.89.0 (Mac OS 26.2.0; arm64) xterm-256color
+//   codex_desktop/0.144.5 ... | Codex Desktop/0.144.5 ... | Codex Desktop/web-gateway
+//   codex-tui/0.144.5 ... | codex_app/0.144.5 ... | codex_sdk_ts/0.144.5 ...
+//   @openai/codex/0.144.5 ... | @openai/codex 0.144.5 | @openai/codex
+const CODEX_CLIENT_UA_PATTERN =
+  /^(?:(codex_cli_rs|codex_vscode|codex_exec|codex[ _-]desktop|codex[_-]tui|codex[_-]app|codex_sdk_ts)\/(\S*)|(@openai\/codex(?:-[a-z0-9_]+)?)(?:[/ ](\S*))?)/i
+
+// Originators accepted for each UA client type ('' means header may be omitted)
+const CODEX_ORIGINATOR_ALIASES = Object.freeze({
+  [CODEX_CLIENT_TYPES.CLI]: [CODEX_CLIENT_TYPES.CLI],
+  [CODEX_CLIENT_TYPES.VSCODE]: [CODEX_CLIENT_TYPES.VSCODE],
+  [CODEX_CLIENT_TYPES.EXEC]: [CODEX_CLIENT_TYPES.EXEC, CODEX_CLIENT_TYPES.CLI],
+  [CODEX_CLIENT_TYPES.DESKTOP]: [CODEX_CLIENT_TYPES.DESKTOP, CODEX_CLIENT_TYPES.CLI, ''],
+  [CODEX_CLIENT_TYPES.TUI]: [CODEX_CLIENT_TYPES.TUI, CODEX_CLIENT_TYPES.CLI],
+  [CODEX_CLIENT_TYPES.APP]: [CODEX_CLIENT_TYPES.APP, CODEX_CLIENT_TYPES.DESKTOP],
+  [CODEX_CLIENT_TYPES.SDK_TS]: [CODEX_CLIENT_TYPES.SDK_TS, CODEX_CLIENT_TYPES.EXEC, ''],
+  [CODEX_CLIENT_TYPES.OPENAI_CODEX]: [
+    CODEX_CLIENT_TYPES.OPENAI_CODEX,
+    CODEX_CLIENT_TYPES.SDK_TS,
+    CODEX_CLIENT_TYPES.EXEC,
+    CODEX_CLIENT_TYPES.CLI,
+    ''
+  ]
+})
+
+function getHeaderString(headers, lowerName) {
+  if (!headers || typeof headers !== 'object') {
+    return undefined
+  }
+  const direct = headers[lowerName]
+  if (typeof direct === 'string') {
+    return direct
+  }
+  if (Array.isArray(direct) && typeof direct[0] === 'string') {
+    return direct[0]
+  }
+  for (const key of Object.keys(headers)) {
+    if (key.toLowerCase() === lowerName) {
+      const val = headers[key]
+      if (typeof val === 'string') {
+        return val
+      }
+      if (Array.isArray(val) && typeof val[0] === 'string') {
+        return val[0]
+      }
+    }
+  }
+  return undefined
+}
+
+function canonicalizeCodexClientName(name) {
+  if (typeof name !== 'string') {
+    return ''
+  }
+  const trimmed = name.trim().toLowerCase()
+  if (!trimmed) {
+    return ''
+  }
+  if (/^@openai\/codex(?:-[a-z0-9_]+)?$/.test(trimmed)) {
+    return CODEX_CLIENT_TYPES.OPENAI_CODEX
+  }
+  return trimmed.replace(/[\s-]+/g, '_')
+}
+
+function detectCodexClient(userAgent) {
+  if (typeof userAgent !== 'string' || !userAgent) {
+    return null
+  }
+  const match = userAgent.trim().match(CODEX_CLIENT_UA_PATTERN)
+  if (!match) {
+    return null
+  }
+
+  const rawClient = match[1] || match[3]
+  const version = (match[1] ? match[2] : match[4]) || ''
+  const clientType = canonicalizeCodexClientName(rawClient)
+  const isDesktop = clientType === CODEX_CLIENT_TYPES.DESKTOP
+  const isOpenAICodexPackage = clientType === CODEX_CLIENT_TYPES.OPENAI_CODEX
+
+  if (isOpenAICodexPackage) {
+    if (version && !/^v?\d/i.test(version) && !/^\(/.test(version)) {
+      return null
+    }
+  } else if (!isDesktop && !/^\d/.test(version)) {
+    return null
+  }
+
+  const normalizedVersion = isOpenAICodexPackage && /^\(/.test(version) ? '' : version
+
+  return {
+    clientType,
+    rawClient,
+    version: normalizedVersion,
+    isDesktop,
+    isWebGateway: isDesktop && /gateway/i.test(normalizedVersion)
+  }
+}
+
+function isOriginatorCompatible(clientType, originator) {
+  const canonicalType = canonicalizeCodexClientName(clientType)
+  const canonicalOriginator = canonicalizeCodexClientName(originator || '')
+  const allowed = CODEX_ORIGINATOR_ALIASES[canonicalType] || [canonicalType]
+  return allowed.includes(canonicalOriginator)
+}
+
+function extractRequestPath(req) {
+  const combined = req.originalUrl || `${req.baseUrl || ''}${req.path || ''}`
+  return combined ? combined.split('?')[0] : ''
+}
 
 /**
- * Codex CLI 验证器
- * 验证请求是否来自官方 Codex 客户端（CLI / VS Code / exec / Desktop / TUI / SDK）
- *
- * UA / originator / instructions 规则统一由 utils/codexInstructions.js 提供，
- * 与 routes/openaiRoutes.js 的 Codex 客户端识别保持一致。
+ * Codex CLI / Desktop / SDK 验证器（纯协议与请求头校验，无 instructions 提示词匹配与模型锁定）
  */
 class CodexCliValidator {
-  /**
-   * 获取客户端ID
-   */
   static getId() {
     return CLIENT_DEFINITIONS.CODEX_CLI.id
   }
 
-  /**
-   * 获取客户端名称
-   */
   static getName() {
     return CLIENT_DEFINITIONS.CODEX_CLI.name
   }
 
-  /**
-   * 获取客户端描述
-   */
   static getDescription() {
     return CLIENT_DEFINITIONS.CODEX_CLI.description
   }
 
+  static getIcon() {
+    return CLIENT_DEFINITIONS.CODEX_CLI.icon || '🔷'
+  }
+
+  static detectCodexClient(userAgent) {
+    return detectCodexClient(userAgent)
+  }
+
+  static isOriginatorCompatible(clientType, originator) {
+    return isOriginatorCompatible(clientType, originator)
+  }
+
   /**
-   * 验证请求是否来自 Codex 客户端
+   * 验证请求是否来自官方 Codex 客户端
+   * - 纯协议/头部校验：User-Agent + 兼容 originator（允许 Codex Desktop/web-gateway 省略 originator）
+   * - 不做 instructions 提示词文本匹配，不锁定模型列表
    * @param {Object} req - Express 请求对象
-   * @returns {boolean} 验证结果
+   * @returns {boolean}
    */
   static validate(req) {
     try {
-      const headers = req.headers || {}
-      const userAgent = headers['user-agent'] || ''
-      const originator = headers['originator'] || ''
-      const sessionId = headers['session_id'] || headers['x-session-id']
-
-      // 1. 基础 User-Agent 检查
-      // Codex 客户端的 UA 格式:
-      // - codex_vscode/0.35.0 (Windows 10.0.26100; x86_64) unknown (Cursor; 0.4.10)
-      // - codex_cli_rs/0.38.0 (Ubuntu 22.4.0; x86_64) WindowsTerminal
-      // - codex_exec/0.89.0 (Mac OS 26.2.0; arm64) xterm-256color (非交互式/脚本模式)
-      // - codex_desktop/0.144.5 ... / Codex Desktop/0.144.5 ... / Codex Desktop/web-gateway
-      // - codex-tui/0.144.5 ... / codex_app/... / codex_sdk_ts/...
-      const codexClient = detectCodexClient(userAgent)
-
-      if (!codexClient) {
-        logger.debug(`Codex CLI validation failed - UA mismatch: ${userAgent}`)
+      if (!req || typeof req !== 'object') {
         return false
       }
 
-      // 2. 对于特定路径，进行额外的严格验证
-      // 对于 /openai 和 /azure 路径需要完整验证
-      const strictValidationPaths = ['/openai', '/azure']
-      const needsStrictValidation =
-        req.path && strictValidationPaths.some((path) => req.path.startsWith(path))
+      const rawPath = extractRequestPath(req)
+      if (rawPath && rawPath !== '/health') {
+        if (!isPathAllowedForClient(CLIENT_DEFINITIONS.CODEX_CLI.id, rawPath)) {
+          logger.debug(`Codex CLI validation failed - disallowed path: ${rawPath}`)
+          return false
+        }
+      }
 
-      if (!needsStrictValidation) {
-        // 其他路径，只要 User-Agent 匹配就认为是 Codex 客户端
-        logger.debug(`Codex CLI detected for path: ${req.path}, allowing access`)
+      const headers = req.headers || {}
+      const userAgent = getHeaderString(headers, 'user-agent') || ''
+      const originator = getHeaderString(headers, 'originator') || ''
+      const sessionId =
+        getHeaderString(headers, 'session_id') ?? getHeaderString(headers, 'x-session-id')
+
+      const codexClient = detectCodexClient(userAgent)
+      if (!codexClient) {
+        logger.debug(`Codex CLI validation failed - UA mismatch: "${userAgent}"`)
+        return false
+      }
+
+      const lowerPath = rawPath.toLowerCase()
+      const isResponsesPath =
+        !lowerPath || lowerPath.startsWith('/openai') || lowerPath.includes('/responses')
+
+      if (!isResponsesPath) {
+        logger.debug(`Codex CLI detected for path: ${rawPath}, allowing access`)
         return true
       }
 
-      // 3. 验证 originator 头必须与 UA 中的客户端类型兼容
-      // Codex Desktop 的 originator 可能是 codex_desktop / "Codex Desktop" / codex_cli_rs，
-      // 经 web-gateway 转发时可能缺省
       if (!isOriginatorCompatible(codexClient.clientType, originator)) {
         logger.debug(
-          `Codex CLI validation failed - originator mismatch. UA: ${codexClient.clientType}, originator: ${originator}`
+          `Codex CLI validation failed - originator mismatch. UA: ${codexClient.clientType}, originator: "${originator}"`
         )
         return false
       }
 
-      // 4. 检查 session_id - 必须存在且长度大于20
-      if (!sessionId || String(sessionId).length <= 20) {
-        logger.debug(`Codex CLI validation failed - session_id missing or too short: ${sessionId}`)
+      // 若请求携带了 session_id / x-session-id 头，校验其长度合法（拒绝伪造短 ID）
+      if (sessionId !== undefined && String(sessionId).trim().length <= 20) {
+        logger.debug(`Codex CLI validation failed - session_id too short: "${sessionId}"`)
         return false
       }
 
-      // 5. 对于 /openai/responses、/openai/v1/responses 和 /azure/response 路径，额外检查 body 中的 instructions 字段
-      if (
-        req.path &&
-        (req.path.includes('/openai/responses') ||
-          req.path.includes('/openai/v1/responses') ||
-          req.path.includes('/azure/response'))
-      ) {
-        const instructions = req.body?.instructions
-        if (!instructions || typeof instructions !== 'string') {
-          logger.debug(`Codex CLI validation failed - missing instructions in body for ${req.path}`)
-          return false
-        }
-
-        // 官方 Codex 提示词均以 "You are Codex" 开头（GPT-5 / GPT-5.x / GPT-6 及 Desktop 各版本措辞不同）
-        // Codex Desktop 可能携带自身的内置 instructions，只要求非空
-        if (!codexClient.isDesktop && !isCodexInstructions(instructions)) {
-          logger.debug(`Codex CLI validation failed - invalid instructions prefix for ${req.path}`)
-          logger.debug(`Received: "${instructions.substring(0, 100)}..."`)
-          return false
-        }
-
-        // 模型不属于 Codex 支持的系列时仅记录，不拒绝请求
-        if (req.body.model && !isCodexFamilyModel(req.body.model)) {
-          logger.debug(`Codex CLI validation warning - unexpected model: ${req.body.model}`)
-        }
-      }
-
-      // 所有必要检查通过
-      logger.debug(`Codex CLI validation passed for UA: ${userAgent}`)
+      logger.debug(`Codex CLI validation passed for UA: "${userAgent}"`)
       return true
     } catch (error) {
       logger.error('Error in CodexCliValidator:', error)
-      // 验证出错时默认拒绝
       return false
     }
   }
 
   /**
-   * 比较版本号
+   * 比较版本号（忽略预发布与构建后缀）
    * @returns {number} -1: v1 < v2, 0: v1 = v2, 1: v1 > v2
    */
   static compareVersions(v1, v2) {
-    // 忽略预发布/构建后缀（0.145.0-alpha.2 -> 0.145.0），避免 Number('alpha') 产生 NaN
     const toParts = (version) =>
       String(version || '')
         .split(/[-+]/)[0]
@@ -156,15 +244,12 @@ class CodexCliValidator {
     return 0
   }
 
-  /**
-   * 获取验证器信息
-   */
   static getInfo() {
     return {
       id: this.getId(),
       name: this.getName(),
       description: this.getDescription(),
-      icon: CLIENT_DEFINITIONS.CODEX_CLI.icon
+      icon: this.getIcon()
     }
   }
 }

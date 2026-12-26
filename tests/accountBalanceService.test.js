@@ -43,11 +43,17 @@ describe('AccountBalanceService', () => {
     getDateInTimezone: (date) => new Date(date.getTime() + 8 * 3600 * 1000)
   })
 
-  it('should normalize platform aliases', () => {
+  it('should normalize platform aliases and expose only Claude & OpenAI platforms', () => {
     const service = new AccountBalanceService({ redis: buildMockRedis(), logger: mockLogger })
+    expect(service.getSupportedPlatforms()).toEqual([
+      'claude',
+      'claude-console',
+      'openai',
+      'openai-responses'
+    ])
     expect(service.normalizePlatform('claude-official')).toBe('claude')
-    expect(service.normalizePlatform('azure-openai')).toBe('azure_openai')
-    expect(service.normalizePlatform('gemini-api')).toBe('gemini-api')
+    expect(service.normalizePlatform('claude_console')).toBe('claude-console')
+    expect(service.normalizePlatform('openai_responses')).toBe('openai-responses')
   })
 
   it('should build local quota/balance from dailyQuota and local dailyCost', async () => {

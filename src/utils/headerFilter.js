@@ -1,8 +1,7 @@
 /**
  * 统一的 CDN Headers 过滤列表
  *
- * 用于各服务在原有过滤逻辑基础上，额外移除 Cloudflare CDN 和代理相关的 headers
- * 避免触发上游 API（如 88code）的安全检查
+ * 用于 Claude 与 OpenAI 原生转发服务移除 Cloudflare CDN 和代理相关的 headers
  *
  * 性能：过滤名单在模块加载时预构建为 Set（O(1) 查找），不再在每个请求中
  * 重新分配数组并做 O(N) 的 includes 线性扫描。
@@ -65,16 +64,6 @@ const CLAUDE_ALLOWED_HEADERS = new Set([
   'connection'
 ])
 
-// Gemini API 跳过的 headers
-const GEMINI_SKIP_HEADERS = new Set([
-  'host',
-  'content-length',
-  'authorization',
-  'x-api-key',
-  'connection',
-  ...cdnHeaders
-])
-
 /**
  * 按名单过滤 headers
  * @param {object} headers - 原始 headers
@@ -113,17 +102,8 @@ function filterForClaude(headers) {
   return filterHeaders(headers, CLAUDE_ALLOWED_HEADERS, true)
 }
 
-/**
- * 为 Gemini API 过滤 headers（如果需要转发客户端 headers 时使用）
- * 目前 Gemini 服务不转发客户端 headers，仅提供此方法备用
- */
-function filterForGemini(headers) {
-  return filterHeaders(headers, GEMINI_SKIP_HEADERS, false)
-}
-
 module.exports = {
   cdnHeaders,
   filterForOpenAI,
-  filterForClaude,
-  filterForGemini
+  filterForClaude
 }

@@ -279,17 +279,12 @@ class ClaudeRelayConfigService {
 
       let accountService
       switch (accountType) {
+        case 'claude':
         case 'claude-official':
           accountService = require('./account/claudeAccountService')
           break
         case 'claude-console':
           accountService = require('./account/claudeConsoleAccountService')
-          break
-        case 'bedrock':
-          accountService = require('./account/bedrockAccountService')
-          break
-        case 'ccr':
-          accountService = require('./account/ccrAccountService')
           break
         default:
           logger.warn(`Unknown account type for validation: ${accountType}`)

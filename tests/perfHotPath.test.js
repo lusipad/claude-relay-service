@@ -631,14 +631,22 @@ describe('Core Hot-Path Performance & Correctness Suite', () => {
       jest.resetModules()
       client = createInstrumentedRedisClient()
 
-      jest.doMock('../src/services/account/bedrockAccountService', () => ({
-        getAllAccounts: jest.fn().mockResolvedValue({ success: true, data: [] }),
-        getAccount: jest.fn().mockResolvedValue({ success: false })
-      }))
-      jest.doMock('../src/services/account/ccrAccountService', () => ({
-        getAllAccounts: jest.fn().mockResolvedValue([]),
-        getAccount: jest.fn().mockResolvedValue(null)
-      }))
+      jest.doMock(
+        '../src/services/account/bedrockAccountService',
+        () => ({
+          getAllAccounts: jest.fn().mockResolvedValue({ success: true, data: [] }),
+          getAccount: jest.fn().mockResolvedValue({ success: false })
+        }),
+        { virtual: true }
+      )
+      jest.doMock(
+        '../src/services/account/ccrAccountService',
+        () => ({
+          getAllAccounts: jest.fn().mockResolvedValue([]),
+          getAccount: jest.fn().mockResolvedValue(null)
+        }),
+        { virtual: true }
+      )
 
       redis = require('../src/models/redis')
       redis.client = client

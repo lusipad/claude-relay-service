@@ -51,63 +51,24 @@ class AccountNameCacheService {
       // 延迟加载服务，避免循环依赖
       const claudeAccountService = require('./account/claudeAccountService')
       const claudeConsoleAccountService = require('./account/claudeConsoleAccountService')
-      const geminiAccountService = require('./account/geminiAccountService')
       const openaiAccountService = require('./account/openaiAccountService')
-      const azureOpenaiAccountService = require('./account/azureOpenaiAccountService')
-      const bedrockAccountService = require('./account/bedrockAccountService')
-      const droidAccountService = require('./account/droidAccountService')
-      const grokAccountService = require('./account/grokAccountService')
-      const ccrAccountService = require('./account/ccrAccountService')
+      const openaiResponsesAccountService = require('./account/openaiResponsesAccountService')
       const accountGroupService = require('./accountGroupService')
 
-      // 可选服务（可能不存在）
-      let geminiApiAccountService = null
-      let openaiResponsesAccountService = null
-      try {
-        geminiApiAccountService = require('./account/geminiApiAccountService')
-      } catch (e) {
-        // 服务不存在，忽略
-      }
-      try {
-        openaiResponsesAccountService = require('./account/openaiResponsesAccountService')
-      } catch (e) {
-        // 服务不存在，忽略
-      }
-
-      // 并行加载所有账户类型
+      // 并行加载所有原生账户类型与分组
       const results = await Promise.allSettled([
         claudeAccountService.getAllAccounts(),
         claudeConsoleAccountService.getAllAccounts(),
-        geminiAccountService.getAllAccounts(),
-        geminiApiAccountService?.getAllAccounts() || Promise.resolve([]),
         openaiAccountService.getAllAccounts(),
-        openaiResponsesAccountService?.getAllAccounts() || Promise.resolve([]),
-        azureOpenaiAccountService.getAllAccounts(),
-        bedrockAccountService.getAllAccounts(),
-        droidAccountService.getAllAccounts(),
-        grokAccountService.getAllAccounts(true),
-        ccrAccountService.getAllAccounts(),
+        openaiResponsesAccountService.getAllAccounts(),
         accountGroupService.getAllGroups()
       ])
 
-      // 提取结果
       const claudeAccounts = results[0].status === 'fulfilled' ? results[0].value : []
       const claudeConsoleAccounts = results[1].status === 'fulfilled' ? results[1].value : []
-      const geminiAccounts = results[2].status === 'fulfilled' ? results[2].value : []
-      const geminiApiAccounts = results[3].status === 'fulfilled' ? results[3].value : []
-      const openaiAccounts = results[4].status === 'fulfilled' ? results[4].value : []
-      const openaiResponsesAccounts = results[5].status === 'fulfilled' ? results[5].value : []
-      const azureOpenaiAccounts = results[6].status === 'fulfilled' ? results[6].value : []
-      const bedrockResult = results[7].status === 'fulfilled' ? results[7].value : { accounts: [] }
-      const droidAccounts = results[8].status === 'fulfilled' ? results[8].value : []
-      const grokAccounts = results[9].status === 'fulfilled' ? results[9].value : []
-      const ccrAccounts = results[10].status === 'fulfilled' ? results[10].value : []
-      const groups = results[11].status === 'fulfilled' ? results[11].value : []
-
-      // Bedrock 返回格式特殊处理
-      const bedrockAccounts = Array.isArray(bedrockResult)
-        ? bedrockResult
-        : bedrockResult.accounts || []
+      const openaiAccounts = results[2].status === 'fulfilled' ? results[2].value : []
+      const openaiResponsesAccounts = results[3].status === 'fulfilled' ? results[3].value : []
+      const groups = results[4].status === 'fulfilled' ? results[4].value : []
 
       // 填充账户缓存的辅助函数
       const addAccounts = (accounts, platform, prefix = '') => {
@@ -128,15 +89,8 @@ class AccountNameCacheService {
 
       addAccounts(claudeAccounts, 'claude')
       addAccounts(claudeConsoleAccounts, 'claude-console')
-      addAccounts(geminiAccounts, 'gemini')
-      addAccounts(geminiApiAccounts, 'gemini-api', 'api:')
       addAccounts(openaiAccounts, 'openai')
       addAccounts(openaiResponsesAccounts, 'openai-responses', 'responses:')
-      addAccounts(azureOpenaiAccounts, 'azure-openai')
-      addAccounts(bedrockAccounts, 'bedrock')
-      addAccounts(droidAccounts, 'droid')
-      addAccounts(grokAccounts, 'grok')
-      addAccounts(ccrAccounts, 'ccr')
 
       // 填充账户组缓存
       if (Array.isArray(groups)) {
@@ -182,21 +136,15 @@ class AccountNameCacheService {
       return `分组-${groupId.substring(0, 8)}`
     }
 
-    // 直接查找（包括带前缀的 api:xxx, responses:xxx）
+    // 直接查找（包括带前缀的 responses:xxx）
     const cached = this.accountCache.get(accountId)
     if (cached) {
       return cached.name
     }
 
-    // 尝试去掉前缀查找
-    let realId = accountId
-    if (accountId.startsWith('api:')) {
-      realId = accountId.substring(4)
-    } else if (accountId.startsWith('responses:')) {
-      realId = accountId.substring(10)
-    }
-
-    if (realId !== accountId) {
+    // 尝试去掉 responses: 前缀查找
+    if (accountId.startsWith('responses:')) {
+      const realId = accountId.substring(10)
       const cached2 = this.accountCache.get(realId)
       if (cached2) {
         return cached2.name
@@ -218,13 +166,7 @@ class AccountNameCacheService {
     const bindingFields = [
       { field: 'claudeAccountId', platform: 'Claude' },
       { field: 'claudeConsoleAccountId', platform: 'Claude Console' },
-      { field: 'geminiAccountId', platform: 'Gemini' },
-      { field: 'openaiAccountId', platform: 'OpenAI' },
-      { field: 'azureOpenaiAccountId', platform: 'Azure OpenAI' },
-      { field: 'bedrockAccountId', platform: 'Bedrock' },
-      { field: 'droidAccountId', platform: 'Droid' },
-      { field: 'grokAccountId', platform: 'Grok' },
-      { field: 'ccrAccountId', platform: 'CCR' }
+      { field: 'openaiAccountId', platform: 'OpenAI' }
     ]
 
     for (const { field, platform } of bindingFields) {
@@ -260,15 +202,12 @@ class AccountNameCacheService {
 
       // 匹配任一绑定账户
       return bindings.some((binding) => {
-        // 匹配账户名称
         if (binding.name && binding.name.toLowerCase().includes(lowerKeyword)) {
           return true
         }
-        // 匹配平台名称
         if (binding.platform.toLowerCase().includes(lowerKeyword)) {
           return true
         }
-        // 匹配账户 ID
         if (binding.accountId.toLowerCase().includes(lowerKeyword)) {
           return true
         }

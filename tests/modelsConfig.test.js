@@ -1,13 +1,6 @@
-const {
-  CLAUDE_MODELS,
-  GEMINI_MODELS,
-  OPENAI_MODELS,
-  GROK_MODELS,
-  BEDROCK_MODELS,
-  PLATFORM_TEST_MODELS,
-  getModelsByService,
-  getAllModels
-} = require('../config/models')
+const modelsConfig = require('../config/models')
+const { CLAUDE_MODELS, OPENAI_MODELS, PLATFORM_TEST_MODELS, getModelsByService, getAllModels } =
+  modelsConfig
 
 describe('models config', () => {
   it('places Claude 5.x models at the top with Claude Sonnet 5.6 second and preserves 4.6/4.5 models', () => {
@@ -29,7 +22,7 @@ describe('models config', () => {
     expect(values.indexOf('claude-sonnet-4-6')).toBe(values.indexOf('claude-opus-4-6') + 1)
   })
 
-  it('includes late-2026 OpenAI, Gemini, Grok, and Bedrock model lineups without duplicates', () => {
+  it('scopes catalogs exclusively to Claude and OpenAI without duplicates or removed providers', () => {
     const openaiValues = OPENAI_MODELS.map((m) => m.value)
     expect(openaiValues).toEqual(
       expect.arrayContaining([
@@ -52,43 +45,28 @@ describe('models config', () => {
       ])
     )
 
-    const geminiValues = GEMINI_MODELS.map((m) => m.value)
-    expect(geminiValues).toEqual(
-      expect.arrayContaining([
-        'gemini-4-carbon',
-        'gemini-4-neon',
-        'gemini-4-hydrogen',
-        'gemini-3.8-flash',
-        'gemini-3.5-flash',
-        'gemini-3.5-flash-lite',
-        'gemini-3.1-pro-preview',
-        'gemini-3-pro-preview',
-        'gemini-3-flash-preview',
-        'gemini-2.5-pro',
-        'gemini-2.5-flash'
-      ])
-    )
-
-    const bedrockValues = BEDROCK_MODELS.map((m) => m.value)
-    expect(bedrockValues).toEqual(
-      expect.arrayContaining([
-        'us.anthropic.claude-opus-5-6-v1:0',
-        'us.anthropic.claude-sonnet-5-6-v1:0',
-        'us.anthropic.claude-sonnet-4-6-v1:0'
-      ])
-    )
-
-    for (const list of [CLAUDE_MODELS, GEMINI_MODELS, OPENAI_MODELS, GROK_MODELS, BEDROCK_MODELS]) {
+    for (const list of [CLAUDE_MODELS, OPENAI_MODELS]) {
       const ids = list.map((item) => item.value)
       expect(new Set(ids).size).toBe(ids.length)
     }
 
+    expect(modelsConfig.GEMINI_MODELS).toBeUndefined()
+    expect(modelsConfig.GROK_MODELS).toBeUndefined()
+    expect(modelsConfig.BEDROCK_MODELS).toBeUndefined()
+    expect(modelsConfig.OTHER_MODELS).toBeUndefined()
+
+    expect(Object.keys(PLATFORM_TEST_MODELS).sort()).toEqual([
+      'claude',
+      'claude-console',
+      'openai',
+      'openai-responses'
+    ])
     expect(getModelsByService('claude')).toBe(CLAUDE_MODELS)
-    expect(getModelsByService('gemini')).toBe(GEMINI_MODELS)
+    expect(getModelsByService('claude-console')).toBe(CLAUDE_MODELS)
     expect(getModelsByService('openai')).toBe(OPENAI_MODELS)
-    expect(getModelsByService('grok')).toBe(GROK_MODELS)
-    expect(getModelsByService('bedrock')).toBe(BEDROCK_MODELS)
-    expect(PLATFORM_TEST_MODELS.bedrock).toBe(BEDROCK_MODELS)
-    expect(getAllModels().length).toBeGreaterThan(40)
+    expect(getModelsByService('openai-responses')).toBe(OPENAI_MODELS)
+    expect(getModelsByService('gemini')).toEqual([])
+    expect(getModelsByService('bedrock')).toEqual([])
+    expect(getAllModels()).toHaveLength(CLAUDE_MODELS.length + OPENAI_MODELS.length)
   })
 })
