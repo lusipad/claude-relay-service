@@ -1,50 +1,93 @@
 /**
  * Admin Routes - 主入口文件
- * 导入并挂载所有子路由模块（仅保留原生 Claude 与 OpenAI / Codex 渠道）
+ * 按需惰性加载并挂载所有子路由模块（仅保留原生 Claude 与 OpenAI / Codex 渠道），
+ * 避免纯 API 转发进程启动时将 17 个管理路由文件加载进 V8 堆内存。
  */
 
 const express = require('express')
 const router = express.Router()
 
-// 导入所有子路由
-const apiKeysRoutes = require('./apiKeys')
-const accountGroupsRoutes = require('./accountGroups')
-const claudeAccountsRoutes = require('./claudeAccounts')
-const claudeConsoleAccountsRoutes = require('./claudeConsoleAccounts')
-const openaiAccountsRoutes = require('./openaiAccounts')
-const openaiResponsesAccountsRoutes = require('./openaiResponsesAccounts')
-const dashboardRoutes = require('./dashboard')
-const usageStatsRoutes = require('./usageStats')
-const accountBalanceRoutes = require('./accountBalance')
-const systemRoutes = require('./system')
-const concurrencyRoutes = require('./concurrency')
-const claudeRelayConfigRoutes = require('./claudeRelayConfig')
-const syncRoutes = require('./sync')
-const serviceRatesRoutes = require('./serviceRates')
-const quotaCardsRoutes = require('./quotaCards')
-const errorHistoryRoutes = require('./errorHistory')
-const requestDetailsRoutes = require('./requestDetails')
+function lazyRouter(loader) {
+  let cachedRouter = null
+  return (req, res, next) => {
+    if (!cachedRouter) {
+      cachedRouter = loader()
+    }
+    return cachedRouter(req, res, next)
+  }
+}
 
 // 挂载所有子路由
 // 使用完整路径的模块（直接挂载到根路径）
-router.use('/', apiKeysRoutes)
-router.use('/', claudeAccountsRoutes)
-router.use('/', claudeConsoleAccountsRoutes)
-router.use('/', openaiResponsesAccountsRoutes)
-router.use('/', dashboardRoutes)
-router.use('/', usageStatsRoutes)
-router.use('/', accountBalanceRoutes)
-router.use('/', systemRoutes)
-router.use('/', concurrencyRoutes)
-router.use('/', claudeRelayConfigRoutes)
-router.use('/', syncRoutes)
-router.use('/', serviceRatesRoutes)
-router.use('/', quotaCardsRoutes)
-router.use('/', errorHistoryRoutes)
-router.use('/', requestDetailsRoutes)
+router.use(
+  '/',
+  lazyRouter(() => require('./apiKeys'))
+)
+router.use(
+  '/',
+  lazyRouter(() => require('./claudeAccounts'))
+)
+router.use(
+  '/',
+  lazyRouter(() => require('./claudeConsoleAccounts'))
+)
+router.use(
+  '/',
+  lazyRouter(() => require('./openaiResponsesAccounts'))
+)
+router.use(
+  '/',
+  lazyRouter(() => require('./dashboard'))
+)
+router.use(
+  '/',
+  lazyRouter(() => require('./usageStats'))
+)
+router.use(
+  '/',
+  lazyRouter(() => require('./accountBalance'))
+)
+router.use(
+  '/',
+  lazyRouter(() => require('./system'))
+)
+router.use(
+  '/',
+  lazyRouter(() => require('./concurrency'))
+)
+router.use(
+  '/',
+  lazyRouter(() => require('./claudeRelayConfig'))
+)
+router.use(
+  '/',
+  lazyRouter(() => require('./sync'))
+)
+router.use(
+  '/',
+  lazyRouter(() => require('./serviceRates'))
+)
+router.use(
+  '/',
+  lazyRouter(() => require('./quotaCards'))
+)
+router.use(
+  '/',
+  lazyRouter(() => require('./errorHistory'))
+)
+router.use(
+  '/',
+  lazyRouter(() => require('./requestDetails'))
+)
 
 // 使用相对路径的模块（需要指定基础路径前缀）
-router.use('/account-groups', accountGroupsRoutes)
-router.use('/openai-accounts', openaiAccountsRoutes)
+router.use(
+  '/account-groups',
+  lazyRouter(() => require('./accountGroups'))
+)
+router.use(
+  '/openai-accounts',
+  lazyRouter(() => require('./openaiAccounts'))
+)
 
 module.exports = router

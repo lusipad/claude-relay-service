@@ -32,10 +32,7 @@ async function updateRateLimitCounters(
   const cacheReadTokens = toNumber(usageSummary.cacheReadTokens)
 
   const totalTokens = inputTokens + outputTokens + cacheCreateTokens + cacheReadTokens
-
-  if (totalTokens > 0 && rateLimitInfo.tokenCountKey) {
-    await client.incrby(rateLimitInfo.tokenCountKey, Math.round(totalTokens))
-  }
+  const roundedTokens = Math.round(totalTokens)
 
   let totalCost = 0
   let ratedCost = 0
@@ -57,7 +54,16 @@ async function updateRateLimitCounters(
     // 有 realCost 但 ratedCost 为 0 或缺失，使用 realCost
     totalCost = preCalculatedCost.realCost
     ratedCost = preCalculatedCost.realCost
-  } else {
+  } else if (
+    totalTokens > 0 &&
+    !(
+      preCalculatedCost &&
+      typeof preCalculatedCost.ratedCost === 'number' &&
+      typeof preCalculatedCost.realCost === 'number' &&
+      preCalculatedCost.ratedCost === 0 &&
+      preCalculatedCost.realCost === 0
+    )
+  ) {
     // Legacy fallback：调用方未提供费用时自行计算（不支持 1h 缓存等特殊计费）
     const usagePayload = {
       input_tokens: inputTokens,
@@ -103,7 +109,24 @@ async function updateRateLimitCounters(
     }
   }
 
-  if (ratedCost > 0 && rateLimitInfo.costCountKey) {
+  const shouldUpdateTokens = roundedTokens > 0 && Boolean(rateLimitInfo.tokenCountKey)
+  const shouldUpdateCost = ratedCost > 0 && Boolean(rateLimitInfo.costCountKey)
+
+  if (shouldUpdateTokens && shouldUpdateCost) {
+    if (typeof client.pipeline === 'function') {
+      const pipeline = client.pipeline()
+      pipeline.incrby(rateLimitInfo.tokenCountKey, roundedTokens)
+      pipeline.incrbyfloat(rateLimitInfo.costCountKey, ratedCost)
+      await pipeline.exec()
+    } else {
+      await Promise.all([
+        client.incrby(rateLimitInfo.tokenCountKey, roundedTokens),
+        client.incrbyfloat(rateLimitInfo.costCountKey, ratedCost)
+      ])
+    }
+  } else if (shouldUpdateTokens) {
+    await client.incrby(rateLimitInfo.tokenCountKey, roundedTokens)
+  } else if (shouldUpdateCost) {
     await client.incrbyfloat(rateLimitInfo.costCountKey, ratedCost)
   }
 

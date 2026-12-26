@@ -1,7 +1,14 @@
-const ldap = require('ldapjs')
+let ldap = null
 const logger = require('../utils/logger')
 const config = require('../../config/config')
 const userService = require('./userService')
+
+function getLdap() {
+  if (!ldap) {
+    ldap = require('ldapjs')
+  }
+  return ldap
+}
 
 class LdapService {
   constructor() {
@@ -181,7 +188,7 @@ class LdapService {
         })
       }
 
-      const client = ldap.createClient(clientOptions)
+      const client = getLdap().createClient(clientOptions)
 
       // 设置错误处理
       client.on('error', (err) => {
