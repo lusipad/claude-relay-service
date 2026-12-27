@@ -32,6 +32,12 @@ const COMPACT_PRICING_FIELDS = [
   'input_cost_per_token_priority',
   'output_cost_per_token_priority',
   'cache_read_input_token_cost_priority',
+  'input_cost_per_audio_token',
+  'output_cost_per_audio_token',
+  'input_cost_per_second',
+  'output_cost_per_second',
+  'input_cost_per_character',
+  'output_cost_per_image',
   'ephemeral_1h_cost_per_token',
   'supports_service_tier',
   'max_tokens',
@@ -40,9 +46,16 @@ const COMPACT_PRICING_FIELDS = [
   'litellm_provider',
   'mode'
 ]
-const NON_TEXT_RELAY_MODEL_RE =
-  /(?:^|[-_/])(?:audio|realtime|transcribe|tts|whisper|dall-e|embedding|moderation|babbage|davinci)(?:$|[-_/.])/i
-const ALLOWED_PRICING_MODES = new Set(['chat', 'responses', 'completion'])
+const NON_TEXT_RELAY_MODEL_RE = /(?:^|[-_/])(?:embedding|moderation|babbage|davinci)(?:$|[-_/.])/i
+const ALLOWED_PRICING_MODES = new Set([
+  'chat',
+  'responses',
+  'completion',
+  'image_generation',
+  'audio_transcription',
+  'audio_speech',
+  'realtime'
+])
 
 function flattenV8String(str) {
   return typeof str === 'string' ? ` ${str}`.slice(1) : str
@@ -157,6 +170,60 @@ const SYNTHETIC_FAMILY_PRICING = {
     cache_read_input_token_cost: 0.000000005,
     litellm_provider: 'openai',
     mode: 'chat'
+  },
+  gptImage: {
+    input_cost_per_token: 0.000005,
+    output_cost_per_token: 0.00004,
+    cache_read_input_token_cost: 0.00000125,
+    litellm_provider: 'openai',
+    mode: 'image_generation'
+  },
+  gptImageMini: {
+    input_cost_per_token: 0.000002,
+    output_cost_per_token: 0.000008,
+    cache_read_input_token_cost: 0.0000002,
+    litellm_provider: 'openai',
+    mode: 'image_generation'
+  },
+  gptRealtime: {
+    input_cost_per_token: 0.000032,
+    output_cost_per_token: 0.000064,
+    cache_read_input_token_cost: 0.0000004,
+    input_cost_per_audio_token: 0.000032,
+    output_cost_per_audio_token: 0.000064,
+    litellm_provider: 'openai',
+    mode: 'realtime'
+  },
+  gptRealtimeMini: {
+    input_cost_per_token: 0.00001,
+    output_cost_per_token: 0.00002,
+    cache_read_input_token_cost: 0.0000003,
+    input_cost_per_audio_token: 0.00001,
+    output_cost_per_audio_token: 0.00002,
+    litellm_provider: 'openai',
+    mode: 'realtime'
+  },
+  gptAudio: {
+    input_cost_per_token: 0.0000025,
+    output_cost_per_token: 0.00001,
+    input_cost_per_audio_token: 0.00004,
+    output_cost_per_audio_token: 0.00008,
+    litellm_provider: 'openai',
+    mode: 'chat'
+  },
+  gptTranscribe: {
+    input_cost_per_token: 0.0000025,
+    output_cost_per_token: 0.00001,
+    input_cost_per_audio_token: 0.000006,
+    litellm_provider: 'openai',
+    mode: 'audio_transcription'
+  },
+  gptTts: {
+    input_cost_per_token: 0.0000006,
+    output_cost_per_token: 0.000012,
+    output_cost_per_audio_token: 0.000012,
+    litellm_provider: 'openai',
+    mode: 'audio_speech'
   }
 }
 
@@ -249,6 +316,9 @@ class PricingService {
       (lowerKey.includes('gpt') ||
         lowerKey.includes('codex') ||
         lowerKey.includes('chatgpt') ||
+        lowerKey.includes('whisper') ||
+        lowerKey.includes('tts') ||
+        lowerKey.includes('dall-e') ||
         /(?:^|[/-])o[1-9](?:[-.]|$)/.test(lowerKey))
     ) {
       return true
@@ -788,7 +858,51 @@ class PricingService {
       }
     }
 
-    // 2. OpenAI GPT-5.x & Codex Mini 系列
+    // 2. OpenAI 生图 / 实时语音 / 音频转写与合成系列（优先于通用 GPT 分支匹配）
+    if (/^(?:gpt-image|chatgpt-image|dall-e)(?:[.-]|$)/.test(canonical)) {
+      if (/(?:^|-)mini(?:-|$)/.test(canonical)) {
+        return this._pickReferenceOrSynthetic(
+          ['gpt-image-1-mini'],
+          SYNTHETIC_FAMILY_PRICING.gptImageMini
+        )
+      }
+      return this._pickReferenceOrSynthetic(
+        ['gpt-image-1.5', 'gpt-image-1'],
+        SYNTHETIC_FAMILY_PRICING.gptImage
+      )
+    }
+    if (/(?:^|-)realtime(?:-|$)/.test(canonical)) {
+      if (/(?:^|-)mini(?:-|$)/.test(canonical)) {
+        return this._pickReferenceOrSynthetic(
+          ['gpt-realtime-mini', 'gpt-4o-mini-realtime-preview'],
+          SYNTHETIC_FAMILY_PRICING.gptRealtimeMini
+        )
+      }
+      return this._pickReferenceOrSynthetic(
+        ['gpt-realtime', 'gpt-4o-realtime-preview'],
+        SYNTHETIC_FAMILY_PRICING.gptRealtime
+      )
+    }
+    if (/(?:^|-)transcribe(?:-|$)/.test(canonical) || /^whisper(?:-|$)/.test(canonical)) {
+      return this._pickReferenceOrSynthetic(
+        ['gpt-4o-transcribe', 'gpt-4o-mini-transcribe', 'whisper-1'],
+        SYNTHETIC_FAMILY_PRICING.gptTranscribe
+      )
+    }
+    if (/(?:^|-)tts(?:-|$)/.test(canonical)) {
+      return this._pickReferenceOrSynthetic(
+        ['gpt-4o-mini-tts', 'tts-1-hd', 'tts-1'],
+        SYNTHETIC_FAMILY_PRICING.gptTts
+      )
+    }
+    if (/(?:^|-)audio(?:-|$)/.test(canonical)) {
+      return this._pickReferenceOrSynthetic(
+        ['gpt-audio', 'gpt-4o-audio-preview'],
+        SYNTHETIC_FAMILY_PRICING.gptAudio
+      )
+    }
+
+    // 3. OpenAI GPT-5.x & Codex Mini 系列
     if (/^gpt-5(?:[.-]|$)/.test(canonical) || /^codex-mini(?:[.-]|$)/.test(canonical)) {
       if (/(?:^|-)nano(?:-|$)/.test(canonical)) {
         return this._pickReferenceOrSynthetic(

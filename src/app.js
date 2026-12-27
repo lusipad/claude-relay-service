@@ -18,6 +18,7 @@ const { createRelayRawBodyMiddleware } = require('./utils/fastJsonEnvelope')
 const apiRoutes = require('./routes/api')
 const adminRoutes = require('./routes/admin')
 const openaiRoutes = require('./routes/openaiRoutes')
+const { attachRealtimeUpgradeHandler } = require('./services/relay/openaiRealtimeWsService')
 
 function lazyRoute(loader) {
   let cachedRouter = null
@@ -43,6 +44,9 @@ function shouldBypassCompression(reqPath) {
     reqPath.startsWith('/claude/') ||
     reqPath.startsWith('/openai/') ||
     reqPath.startsWith('/v1/') ||
+    reqPath.startsWith('/audio/') ||
+    reqPath.startsWith('/images/') ||
+    reqPath === '/transcribe' ||
     reqPath.startsWith('/api/event_logging')
   )
 }
@@ -640,6 +644,7 @@ class Application {
       const serverTimeout = 600000 // 默认10分钟
       this.server.timeout = serverTimeout
       this.server.keepAliveTimeout = serverTimeout + 5000 // keepAlive 稍长一点
+      attachRealtimeUpgradeHandler(this.server)
       logger.info(`⏱️  Server timeout set to ${serverTimeout}ms (${serverTimeout / 1000}s)`)
 
       // 🔄 定期清理任务

@@ -5,7 +5,7 @@ const crypto = require('crypto')
 const ProxyHelper = require('../../utils/proxyHelper')
 const logger = require('../../utils/logger')
 const { filterForOpenAI } = require('../../utils/headerFilter')
-const { IncrementalSSEParser } = require('../../utils/sseParser')
+const { createOpenAIResponsesSSEParser } = require('../../utils/sseParser')
 const openaiResponsesAccountService = require('../account/openaiResponsesAccountService')
 const apiKeyService = require('../apiKeyService')
 const unifiedOpenAIScheduler = require('../scheduler/unifiedOpenAIScheduler')
@@ -764,7 +764,7 @@ class OpenAIResponsesRelayService {
     let rateLimitResetsInSeconds = null
     let streamEnded = false
 
-    const sseParser = new IncrementalSSEParser()
+    const sseParser = createOpenAIResponsesSSEParser()
 
     const processSSEEvent = (eventData) => {
       if (eventData.type === 'response.completed' && eventData.response) {

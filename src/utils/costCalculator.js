@@ -24,7 +24,14 @@ const TIER_PRICING = {
   gpt5Base: { input: 1.25, output: 10.0, cacheWrite: 1.25, cacheRead: 0.125 },
   gpt5Pro: { input: 21.0, output: 168.0, cacheWrite: 21.0, cacheRead: 2.1 },
   gpt5Mini: { input: 0.25, output: 2.0, cacheWrite: 0.25, cacheRead: 0.025 },
-  gpt5Nano: { input: 0.05, output: 0.4, cacheWrite: 0.05, cacheRead: 0.005 }
+  gpt5Nano: { input: 0.05, output: 0.4, cacheWrite: 0.05, cacheRead: 0.005 },
+  gptImage: { input: 5.0, output: 40.0, cacheWrite: 5.0, cacheRead: 1.25 },
+  gptImageMini: { input: 2.0, output: 8.0, cacheWrite: 2.0, cacheRead: 0.2 },
+  gptRealtime: { input: 32.0, output: 64.0, cacheWrite: 32.0, cacheRead: 0.4 },
+  gptRealtimeMini: { input: 10.0, output: 20.0, cacheWrite: 10.0, cacheRead: 0.3 },
+  gptAudio: { input: 2.5, output: 10.0, cacheWrite: 2.5, cacheRead: 0.25 },
+  gptTranscribe: { input: 2.5, output: 10.0, cacheWrite: 2.5, cacheRead: 0.25 },
+  gptTts: { input: 0.6, output: 12.0, cacheWrite: 0.6, cacheRead: 0.06 }
 }
 
 // 静态备用价格配置 (USD per 1M tokens)
@@ -136,6 +143,24 @@ function matchFamilyTierPricing(canonical) {
       }
       return TIER_PRICING.claudeHaiku5
     }
+  }
+
+  if (/^(?:gpt-image|chatgpt-image|dall-e)(?:[.-]|$)/.test(canonical)) {
+    return /(?:^|-)mini(?:-|$)/.test(canonical) ? TIER_PRICING.gptImageMini : TIER_PRICING.gptImage
+  }
+  if (/(?:^|-)realtime(?:-|$)/.test(canonical)) {
+    return /(?:^|-)mini(?:-|$)/.test(canonical)
+      ? TIER_PRICING.gptRealtimeMini
+      : TIER_PRICING.gptRealtime
+  }
+  if (/(?:^|-)transcribe(?:-|$)/.test(canonical) || /^whisper(?:-|$)/.test(canonical)) {
+    return TIER_PRICING.gptTranscribe
+  }
+  if (/(?:^|-)tts(?:-|$)/.test(canonical)) {
+    return TIER_PRICING.gptTts
+  }
+  if (/(?:^|-)audio(?:-|$)/.test(canonical)) {
+    return TIER_PRICING.gptAudio
   }
 
   if (/^gpt-5(?:[.-]|$)/.test(canonical) || /^codex-mini(?:[.-]|$)/.test(canonical)) {

@@ -49,12 +49,12 @@
 
 ## 支持通道与原生端点
 
-| 通道类型                  | 账户类型标识       | 适用上游                                 | 原生直通路由                                                                                                                          |
-| :------------------------ | :----------------- | :--------------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------ |
-| **Claude Official OAuth** | `claude`           | Claude Pro / Max 官方订阅 OAuth          | `POST /api/v1/messages`（兼容 `/claude/v1/messages`、`/v1/messages`）<br>`POST /api/v1/messages/count_tokens`<br>`GET /api/v1/models` |
-| **Claude Console API**    | `claude-console`   | Anthropic Console API / 兼容端点         | 同上（由统一 Claude 调度器按账号池/专属绑定自动路由）                                                                                 |
-| **OpenAI Codex OAuth**    | `openai`           | ChatGPT Plus / Pro Codex OAuth           | `POST /openai/responses`（兼容 `/openai/v1/responses`）<br>`POST /openai/responses/compact`（兼容 `/openai/v1/responses/compact`）    |
-| **OpenAI Responses API**  | `openai-responses` | OpenAI Platform Responses API / 兼容端点 | 同上（由统一 OpenAI 调度器按账号池/专属绑定自动路由）                                                                                 |
+| 通道类型                  | 账户类型标识       | 适用上游                                 | 原生直通路由                                                                                                                                                                                                                           |
+| :------------------------ | :----------------- | :--------------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Claude Official OAuth** | `claude`           | Claude Pro / Max 官方订阅 OAuth          | `POST /api/v1/messages`（兼容 `/claude/v1/messages`、`/v1/messages`）<br>`POST /api/v1/messages/count_tokens`<br>`GET /api/v1/models`                                                                                                  |
+| **Claude Console API**    | `claude-console`   | Anthropic Console API / 兼容端点         | 同上（由统一 Claude 调度器按账号池/专属绑定自动路由）                                                                                                                                                                                  |
+| **OpenAI Codex OAuth**    | `openai`           | ChatGPT Plus / Pro Codex OAuth           | `POST /openai/responses`（兼容 `/openai/v1/responses`，含原生 `image_generation` 工具）<br>`POST /openai/responses/compact`（兼容 `/openai/v1/responses/compact`）<br>`POST /openai/transcribe` & `POST /openai/v1/images/generations` |
+| **OpenAI Responses API**  | `openai-responses` | OpenAI Platform Responses API / 兼容端点 | 上述全部 + `POST /openai/v1/audio/{transcriptions,translations,speech}`<br>`POST /openai/v1/images/{generations,edits}`<br>`WSS /openai/v1/realtime`（服务端全代理双向语音，内置并发租约/时长保护/实时扣费熔断；拦截 WebRTC 防漏 IP）  |
 
 ---
 

@@ -252,7 +252,7 @@ describe('Pure Native OpenAI Responses & Codex Pass-Through Relay', () => {
   })
 
   describe('route registration & stripped legacy exports', () => {
-    test('registers native /responses and /responses/compact routes and removes /images/generations', () => {
+    test('registers native /responses, /responses/compact, audio, and image routes without legacy /chat/completions converter', () => {
       const registeredRoutes = openaiRoutes.stack
         .filter((layer) => layer.route)
         .map((layer) => ({
@@ -266,19 +266,19 @@ describe('Pure Native OpenAI Responses & Codex Pass-Through Relay', () => {
           { path: '/v1/responses', methods: ['post'] },
           { path: '/responses/compact', methods: ['post'] },
           { path: '/v1/responses/compact', methods: ['post'] },
+          { path: '/transcribe', methods: ['post'] },
+          { path: '/v1/audio/transcriptions', methods: ['post'] },
+          { path: '/v1/images/generations', methods: ['post'] },
           { path: '/usage', methods: ['get'] },
           { path: '/key-info', methods: ['get'] }
         ])
       )
 
       const paths = registeredRoutes.map((r) => r.path)
-      expect(paths).not.toContain('/images/generations')
-      expect(paths).not.toContain('/v1/images/generations')
       expect(paths).not.toContain('/chat/completions')
       expect(paths).not.toContain('/v1/chat/completions')
 
       expect(openaiRoutes.CODEX_CLI_INSTRUCTIONS).toBeUndefined()
-      expect(openaiRoutes.handleImages).toBeUndefined()
       expect(typeof openaiRoutes.handleResponses).toBe('function')
     })
   })

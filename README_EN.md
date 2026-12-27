@@ -40,12 +40,12 @@
 
 ## Supported Channels & Native Endpoints
 
-| Channel                   | Account Type       | Upstream Target                            | Native Pass-Through Endpoints                                                                                                            |
-| :------------------------ | :----------------- | :----------------------------------------- | :--------------------------------------------------------------------------------------------------------------------------------------- |
-| **Claude Official OAuth** | `claude`           | Claude Pro / Max OAuth                     | `POST /api/v1/messages` (aliases: `/claude/v1/messages`, `/v1/messages`)<br>`POST /api/v1/messages/count_tokens`<br>`GET /api/v1/models` |
-| **Claude Console API**    | `claude-console`   | Anthropic Console API / Compatible         | Same as above (routed via unified Claude scheduler)                                                                                      |
-| **OpenAI Codex OAuth**    | `openai`           | ChatGPT Plus / Pro Codex OAuth             | `POST /openai/responses` (alias: `/openai/v1/responses`)<br>`POST /openai/responses/compact` (alias: `/openai/v1/responses/compact`)     |
-| **OpenAI Responses API**  | `openai-responses` | OpenAI Platform Responses API / Compatible | Same as above (routed via unified OpenAI scheduler)                                                                                      |
+| Channel                   | Account Type       | Upstream Target                            | Native Pass-Through Endpoints                                                                                                                                                                                                                  |
+| :------------------------ | :----------------- | :----------------------------------------- | :--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Claude Official OAuth** | `claude`           | Claude Pro / Max OAuth                     | `POST /api/v1/messages` (aliases: `/claude/v1/messages`, `/v1/messages`)<br>`POST /api/v1/messages/count_tokens`<br>`GET /api/v1/models`                                                                                                       |
+| **Claude Console API**    | `claude-console`   | Anthropic Console API / Compatible         | Same as above (routed via unified Claude scheduler)                                                                                                                                                                                            |
+| **OpenAI Codex OAuth**    | `openai`           | ChatGPT Plus / Pro Codex OAuth             | `POST /openai/responses` (alias: `/openai/v1/responses`, incl. native `image_generation` tool)<br>`POST /openai/responses/compact` (alias: `/openai/v1/responses/compact`)<br>`POST /openai/transcribe` & `POST /openai/v1/images/generations` |
+| **OpenAI Responses API**  | `openai-responses` | OpenAI Platform Responses API / Compatible | All above + `POST /openai/v1/audio/{transcriptions,translations,speech}`<br>`POST /openai/v1/images/{generations,edits}`<br>`WSS /openai/v1/realtime` (server-proxied Realtime WS with lease/duration/quota guardrails; WebRTC blocked)        |
 
 ---
 

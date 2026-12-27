@@ -15,7 +15,8 @@ const apiKeyService = require('../services/apiKeyService')
 const redis = require('../models/redis')
 const ProxyHelper = require('../utils/proxyHelper')
 const { updateRateLimitCounters } = require('../utils/rateLimitHelper')
-const { IncrementalSSEParser } = require('../utils/sseParser')
+const { createOpenAIResponsesSSEParser } = require('../utils/sseParser')
+const openaiMediaRelayService = require('../services/relay/openaiMediaRelayService')
 const { getSafeMessage } = require('../utils/errorSanitizer')
 const {
   createRequestDetailMeta,
@@ -862,7 +863,7 @@ const handleResponses = async (req, res) => {
       }
     }
 
-    const sseParser = new IncrementalSSEParser()
+    const sseParser = createOpenAIResponsesSSEParser()
 
     const processSSEEvent = (eventData) => {
       if (eventData.type === 'response.completed' && eventData.response) {
@@ -1141,6 +1142,65 @@ router.post('/responses', authenticateApiKey, handleResponses)
 router.post('/v1/responses', authenticateApiKey, handleResponses)
 router.post('/responses/compact', authenticateApiKey, handleResponses)
 router.post('/v1/responses/compact', authenticateApiKey, handleResponses)
+
+// 多人共享安全拦截：显式禁止 WebRTC 直连媒体握手，防止泄露客户端真实本地 IP
+router.post('/realtime/calls', authenticateApiKey, openaiMediaRelayService.handleBlockedWebRtc)
+router.post('/v1/realtime/calls', authenticateApiKey, openaiMediaRelayService.handleBlockedWebRtc)
+router.post('/realtime/sessions', authenticateApiKey, openaiMediaRelayService.handleBlockedWebRtc)
+router.post(
+  '/v1/realtime/sessions',
+  authenticateApiKey,
+  openaiMediaRelayService.handleBlockedWebRtc
+)
+router.post(
+  '/realtime/client_secrets',
+  authenticateApiKey,
+  openaiMediaRelayService.handleBlockedWebRtc
+)
+router.post(
+  '/v1/realtime/client_secrets',
+  authenticateApiKey,
+  openaiMediaRelayService.handleBlockedWebRtc
+)
+
+// 服务端全代理零缓冲语音直通（支持 Codex OAuth transcribe 与 OpenAI Audio API）
+router.post('/transcribe', authenticateApiKey, openaiMediaRelayService.handleAudioTranscription)
+router.post(
+  '/audio/transcriptions',
+  authenticateApiKey,
+  openaiMediaRelayService.handleAudioTranscription
+)
+router.post(
+  '/v1/audio/transcriptions',
+  authenticateApiKey,
+  openaiMediaRelayService.handleAudioTranscription
+)
+router.post(
+  '/audio/translations',
+  authenticateApiKey,
+  openaiMediaRelayService.handleAudioTranscription
+)
+router.post(
+  '/v1/audio/translations',
+  authenticateApiKey,
+  openaiMediaRelayService.handleAudioTranscription
+)
+router.post('/audio/speech', authenticateApiKey, openaiMediaRelayService.handleAudioSpeech)
+router.post('/v1/audio/speech', authenticateApiKey, openaiMediaRelayService.handleAudioSpeech)
+
+// 服务端全代理生图与改图直通（支持 Codex OAuth 与 OpenAI Images API）
+router.post(
+  '/images/generations',
+  authenticateApiKey,
+  openaiMediaRelayService.handleImageGeneration
+)
+router.post(
+  '/v1/images/generations',
+  authenticateApiKey,
+  openaiMediaRelayService.handleImageGeneration
+)
+router.post('/images/edits', authenticateApiKey, openaiMediaRelayService.handleImageGeneration)
+router.post('/v1/images/edits', authenticateApiKey, openaiMediaRelayService.handleImageGeneration)
 
 router.get('/usage', authenticateApiKey, async (req, res) => {
   try {
