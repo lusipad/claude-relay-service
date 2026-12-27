@@ -424,7 +424,7 @@ class Application {
 
           const health = {
             status: 'healthy',
-            service: 'claude-relay-service',
+            service: 'cc-relay',
             version,
             timestamp: new Date().toISOString(),
             uptime: process.uptime(),
@@ -625,7 +625,7 @@ class Application {
       await this.initialize()
 
       this.server = this.app.listen(config.server.port, config.server.host, () => {
-        logger.start(`Claude Relay Service started on ${config.server.host}:${config.server.port}`)
+        logger.start(`CC Relay started on ${config.server.host}:${config.server.port}`)
         logger.info(
           `🌐 Web interface: http://${config.server.host}:${config.server.port}/admin-next/api-stats`
         )

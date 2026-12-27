@@ -1,13 +1,13 @@
 version: '3.8'
 
-# Claude Relay Service Docker Compose 配置
+# CC Relay Docker Compose 配置
 # 所有配置通过环境变量设置，无需映射 .env 文件
 
 services:
-  # 🚀 Claude Relay Service
-  claude-relay:
+  # 🚀 CC Relay
+  cc-relay:
     build: .
-    image: ghcr.io/lusipad/claude-relay-service:latest
+    image: ghcr.io/lusipad/cc-relay:latest
     restart: unless-stopped
     ports:
       # 绑定地址：生产环境建议使用反向代理，设置 BIND_HOST=127.0.0.1
@@ -69,8 +69,8 @@ services:
       - TIMEZONE_OFFSET=${TIMEZONE_OFFSET:-8}
       
       # 🎨 Web 界面配置
-      - WEB_TITLE=${WEB_TITLE:-Claude Relay Service}
-      - WEB_DESCRIPTION=${WEB_DESCRIPTION:-Multi-account Claude API relay service}
+      - WEB_TITLE=${WEB_TITLE:-CC Relay}
+      - WEB_DESCRIPTION=${WEB_DESCRIPTION:-Pure native pass-through relay for Claude Code and OpenAI Codex}
       - WEB_LOGO_URL=${WEB_LOGO_URL:-/assets/logo.png}
       
       # 🛠️ 开发配置
@@ -80,7 +80,7 @@ services:
     depends_on:
       - redis
     networks:
-      - claude-relay-network
+      - cc-relay-network
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:3000/health"]
       interval: 30s
@@ -101,7 +101,7 @@ services:
       - ./redis_data:/data
     command: redis-server --save 60 1 --appendonly yes --appendfsync everysec
     networks:
-      - claude-relay-network
+      - cc-relay-network
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 30s
@@ -119,7 +119,7 @@ services:
     depends_on:
       - redis
     networks:
-      - claude-relay-network
+      - cc-relay-network
     profiles:
       - monitoring
 
@@ -139,7 +139,7 @@ services:
       - '--web.console.templates=/etc/prometheus/consoles'
       - '--web.enable-lifecycle'
     networks:
-      - claude-relay-network
+      - cc-relay-network
     profiles:
       - monitoring
 
@@ -157,7 +157,7 @@ services:
     depends_on:
       - prometheus
     networks:
-      - claude-relay-network
+      - cc-relay-network
     profiles:
       - monitoring
 
@@ -168,5 +168,5 @@ volumes:
     driver: local
 
 networks:
-  claude-relay-network:
+  cc-relay-network:
     driver: bridge

@@ -201,9 +201,9 @@ jobs:
         
         # 添加 README
         cat > README.md << EOF
-        # Claude Relay Service - Web Frontend Build
+        # CC Relay - Web Frontend Build
         
-        This branch contains the pre-built frontend assets for Claude Relay Service.
+        This branch contains the pre-built frontend assets for CC Relay.
         
         **DO NOT EDIT FILES IN THIS BRANCH DIRECTLY**
         
@@ -274,10 +274,10 @@ jobs:
       run: |
         NEW_TAG="${{ steps.next_version.outputs.new_tag }}"
         NEW_VERSION="${{ steps.next_version.outputs.new_version }}"
-        GHCR_IMAGE=$(echo "ghcr.io/${{ github.repository_owner }}/claude-relay-service" | tr '[:upper:]' '[:lower:]')
+        GHCR_IMAGE=$(echo "ghcr.io/${{ github.repository_owner }}/cc-relay" | tr '[:upper:]' '[:lower:]')
 
         if [ -n "$DOCKERHUB_USERNAME" ] && [ -n "$DOCKERHUB_TOKEN" ]; then
-          DOCKER_IMAGE=$(echo "${DOCKERHUB_USERNAME}/claude-relay-service" | tr '[:upper:]' '[:lower:]')
+          DOCKER_IMAGE=$(echo "${DOCKERHUB_USERNAME}/cc-relay" | tr '[:upper:]' '[:lower:]')
           DOCKERHUB_ENABLED="true"
           IMAGE_TAGS=$(printf '%s\n' \
             "${DOCKER_IMAGE}:${NEW_TAG}" \
@@ -505,7 +505,7 @@ jobs:
         fi
         
         # 构建消息内容
-        MESSAGE="🚀 *Claude Relay Service 新版本发布！*"$'\n'$'\n'
+        MESSAGE="🚀 *CC Relay 新版本发布！*"$'\n'$'\n'
         MESSAGE+="📦 版本号: \`${VERSION}\`"$'\n'$'\n'
         MESSAGE+="📝 *更新内容:*"$'\n'
         MESSAGE+="${CHANGELOG_TRUNCATED}"$'\n'$'\n'
@@ -522,10 +522,10 @@ jobs:
         MESSAGE+="• [GitHub Release](https://github.com/${REPO}/releases/tag/${TAG})"$'\n'
         MESSAGE+="• [完整更新日志](https://github.com/${REPO}/releases)"$'\n'
         if [ -n "$DOCKER_IMAGE" ]; then
-          MESSAGE+="• [Docker Hub](https://hub.docker.com/r/${DOCKER_IMAGE%/*}/claude-relay-service)"$'\n'
+          MESSAGE+="• [Docker Hub](https://hub.docker.com/r/${DOCKER_IMAGE%/*}/cc-relay)"$'\n'
         fi
         MESSAGE+="• [GHCR](https://ghcr.io/${GHCR_IMAGE#ghcr.io/})"$'\n'$'\n'
-        MESSAGE+="#ClaudeRelay #Update #v${VERSION//./_}"
+        MESSAGE+="#CCRelay #Update #v${VERSION//./_}"
         
         # 使用 jq 构建 JSON 并发送
         jq -n \

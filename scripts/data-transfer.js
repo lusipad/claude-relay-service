@@ -665,7 +665,7 @@ async function importData() {
 // 显示帮助信息
 function showHelp() {
   console.log(`
-Data Transfer Tool for Claude Relay Service
+Data Transfer Tool for CC Relay
 
 This tool allows you to export and import data between environments.
 

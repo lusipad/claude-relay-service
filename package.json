@@ -1,5 +1,5 @@
 {
-  "name": "claude-relay-service",
+  "name": "cc-relay",
   "version": "1.0.0",
   "description": "Ultra-low-overhead pure native pass-through API relay for Claude Code and OpenAI Codex with multi-account scheduling and cost accounting",
   "main": "src/app.js",
@@ -32,7 +32,7 @@
     "lint:check": "eslint src/**/*.js cli/**/*.js scripts/**/*.js",
     "format": "prettier --write \"src/**/*.js\" \"cli/**/*.js\" \"scripts/**/*.js\"",
     "format:check": "prettier --check \"src/**/*.js\" \"cli/**/*.js\" \"scripts/**/*.js\"",
-    "docker:build": "docker build -t claude-relay-service .",
+    "docker:build": "docker build -t cc-relay .",
     "docker:up": "docker-compose up -d",
     "docker:down": "docker-compose down",
     "migrate:apikey-expiry": "node scripts/migrate-apikey-expiry.js",
@@ -97,6 +97,6 @@
     "passthrough",
     "zero-copy"
   ],
-  "author": "Claude Relay Service",
+  "author": "CC Relay",
   "license": "MIT"
 }

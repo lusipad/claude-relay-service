@@ -4,7 +4,7 @@ This file provides architectural and coding guidance for AI coding agents workin
 
 ## 项目概述
 
-Claude Relay Service — **极简极致性能的 Claude Code & OpenAI Codex 原生零拷贝直通中继服务**。
+CC Relay — **极简极致性能的 Claude Code & OpenAI Codex 原生零拷贝直通中继服务**。
 仅支持两大原生生态（共 4 种账户类型）：
 
 - **Claude**：`claude`（官方订阅 OAuth）、`claude-console`（Anthropic Console API / 兼容端点）

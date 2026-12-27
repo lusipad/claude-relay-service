@@ -1,6 +1,6 @@
 #!/bin/bash
 
-# Claude Relay Service 管理脚本
+# CC Relay 管理脚本
 # 用于安装、更新、卸载、启动、停止、重启服务
 # 可以使用 crs 快捷命令调用
 
@@ -14,7 +14,7 @@ BOLD='\033[1m'
 NC='\033[0m' # No Color
 
 # 默认配置
-DEFAULT_INSTALL_DIR="$HOME/claude-relay-service"
+DEFAULT_INSTALL_DIR="$HOME/cc-relay"
 DEFAULT_REDIS_HOST="localhost"
 DEFAULT_REDIS_PORT="6379"
 DEFAULT_REDIS_PASSWORD=""
@@ -378,7 +378,7 @@ persist_install_path() {
 
 # 安装服务
 install_service() {
-    print_info "开始安装 Claude Relay Service..."
+    print_info "开始安装 CC Relay..."
     
     # 询问安装目录
     echo -n "安装目录 (默认: $DEFAULT_INSTALL_DIR): "
@@ -422,7 +422,7 @@ install_service() {
         rm -rf "$APP_DIR"
     fi
     
-    if ! git clone https://github.com/lusipad/claude-relay-service.git "$APP_DIR"; then
+    if ! git clone https://github.com/lusipad/cc-relay.git "$APP_DIR"; then
         print_error "克隆项目失败"
         return 1
     fi
@@ -488,7 +488,7 @@ EOF
         
         # 使用 sparse-checkout 来只获取需要的文件
         git clone --depth 1 --branch web-dist --single-branch \
-            https://github.com/lusipad/claude-relay-service.git \
+            https://github.com/lusipad/cc-relay.git \
             "$TEMP_CLONE_DIR" 2>/dev/null || {
             # 如果 HTTPS 失败，尝试使用当前仓库的 remote URL
             REPO_URL=$(git config --get remote.origin.url)
@@ -569,7 +569,7 @@ update_service() {
         return 1
     fi
     
-    print_info "更新 Claude Relay Service..."
+    print_info "更新 CC Relay..."
     
     cd "$APP_DIR"
     
@@ -691,7 +691,7 @@ update_service() {
             print_info "尝试下载前端文件 (第 $attempt 次)..."
             
             if git clone --depth 1 --branch web-dist --single-branch \
-                https://github.com/lusipad/claude-relay-service.git \
+                https://github.com/lusipad/cc-relay.git \
                 "$TEMP_CLONE_DIR" 2>/dev/null; then
                 clone_success=true
                 break
@@ -806,7 +806,7 @@ uninstall_service() {
         return 1
     fi
     
-    print_warning "即将卸载 Claude Relay Service"
+    print_warning "即将卸载 CC Relay"
     echo -n "确定要卸载吗？(y/N): "
     read -n 1 confirm
     echo
@@ -1228,7 +1228,7 @@ switch_branch() {
             
             # 下载前端文件
             if git clone --depth 1 --branch "$web_branch" --single-branch \
-                https://github.com/lusipad/claude-relay-service.git \
+                https://github.com/lusipad/cc-relay.git \
                 "$TEMP_CLONE_DIR" 2>/dev/null; then
                 
                 # 复制文件到目标目录
@@ -1289,7 +1289,7 @@ switch_branch() {
 
 # 显示状态
 show_status() {
-    echo -e "\n${BLUE}=== Claude Relay Service 状态 ===${NC}"
+    echo -e "\n${BLUE}=== CC Relay 状态 ===${NC}"
     
     # 获取实际端口
     local actual_port="$APP_PORT"
@@ -1361,7 +1361,7 @@ show_status() {
 
 # 显示帮助
 show_help() {
-    echo "Claude Relay Service 管理脚本"
+    echo "CC Relay 管理脚本"
     echo ""
     echo "用法: $0 [命令]"
     echo ""
@@ -1384,7 +1384,7 @@ show_help() {
 show_menu() {
     clear
     echo -e "${BOLD}======================================${NC}"
-    echo -e "${BOLD}  Claude Relay Service (CRS) 管理工具  ${NC}"
+    echo -e "${BOLD}  CC Relay (CRS) 管理工具  ${NC}"
     echo -e "${BOLD}======================================${NC}"
     echo ""
     

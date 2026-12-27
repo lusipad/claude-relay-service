@@ -2961,7 +2961,7 @@ function renderMarkdownReport(report) {
     multiTurn256KB_NetworkedRedis
   } = report
   const lines = []
-  lines.push(`# Claude Relay Service — Hot-Path Benchmark Report`)
+  lines.push(`# CC Relay — Hot-Path Benchmark Report`)
   lines.push(
     `- **Node.js**: \`${meta.nodeVersion}\` | **Platform**: \`${meta.platform}/${meta.arch}\` | **GC Exposed**: \`${memoryProfile.gcExposed}\` | **Total Suite Time**: \`${meta.suiteDurationMs} ms\``
   )

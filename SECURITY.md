@@ -2,7 +2,7 @@
 
 ## Supported Versions
 
-Security fixes are released on the rolling `main` branch and tagged `v1.1.x` releases. Always run the latest release image (`ghcr.io/lusipad/claude-relay-service:latest`).
+Security fixes are released on the rolling `main` branch and tagged `v1.1.x` releases. Always run the latest release image (`ghcr.io/lusipad/cc-relay:latest`).
 
 | Version                  | Supported |
 | :----------------------- | :-------: |
@@ -16,4 +16,4 @@ Security fixes are released on the rolling `main` branch and tagged `v1.1.x` rel
 
 ## Reporting a Vulnerability
 
-Please report security vulnerabilities privately via [GitHub Security Advisories](https://github.com/lusipad/claude-relay-service/security/advisories/new) rather than opening a public issue.
+Please report security vulnerabilities privately via [GitHub Security Advisories](https://github.com/lusipad/cc-relay/security/advisories/new) rather than opening a public issue.

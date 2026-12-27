@@ -1194,7 +1194,7 @@ router.get('/health', async (req, res, next) => {
 
     return res.status(healthStatus.healthy ? 200 : 503).json({
       status: healthStatus.healthy ? 'healthy' : 'unhealthy',
-      service: 'claude-relay-service',
+      service: 'cc-relay',
       version: '1.0.0',
       ...healthStatus
     })
@@ -1202,7 +1202,7 @@ router.get('/health', async (req, res, next) => {
     logger.error('❌ Health check error:', error)
     return res.status(503).json({
       status: 'unhealthy',
-      service: 'claude-relay-service',
+      service: 'cc-relay',
       error: error.message,
       timestamp: new Date().toISOString()
     })

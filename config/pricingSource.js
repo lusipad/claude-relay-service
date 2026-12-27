@@ -1,5 +1,5 @@
 const repository =
-  process.env.PRICE_MIRROR_REPO || process.env.GITHUB_REPOSITORY || 'lusipad/claude-relay-service'
+  process.env.PRICE_MIRROR_REPO || process.env.GITHUB_REPOSITORY || 'lusipad/cc-relay'
 const branch = process.env.PRICE_MIRROR_BRANCH || 'price-mirror'
 const pricingFileName = process.env.PRICE_MIRROR_FILENAME || 'model_prices_and_context_window.json'
 const hashFileName =

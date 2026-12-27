@@ -1,16 +1,16 @@
-# Claude Relay Service
+# CC Relay
 
 <div align="center">
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![Node.js](https://img.shields.io/badge/Node.js-18+-green.svg)](https://nodejs.org/)
 [![Redis](https://img.shields.io/badge/Redis-6+-red.svg)](https://redis.io/)
-[![Release Pipeline](https://github.com/lusipad/claude-relay-service/actions/workflows/auto-release-pipeline.yml/badge.svg)](https://github.com/lusipad/claude-relay-service/actions/workflows/auto-release-pipeline.yml)
-[![GHCR](https://img.shields.io/badge/GHCR-ghcr.io%2Flusipad%2Fclaude--relay--service-blue)](https://github.com/lusipad/claude-relay-service/pkgs/container/claude-relay-service)
+[![Release Pipeline](https://github.com/lusipad/cc-relay/actions/workflows/auto-release-pipeline.yml/badge.svg)](https://github.com/lusipad/cc-relay/actions/workflows/auto-release-pipeline.yml)
+[![GHCR](https://img.shields.io/badge/GHCR-ghcr.io%2Flusipad%2Fcc--relay-blue)](https://github.com/lusipad/cc-relay/pkgs/container/cc-relay)
 
 **Ultra-lightweight, zero-copy pure native pass-through relay for Claude Code & OpenAI Codex**
 
-[简体中文](README.md) • [Releases](https://github.com/lusipad/claude-relay-service/releases) • [Issues](https://github.com/lusipad/claude-relay-service/issues)
+[简体中文](README.md) • [Releases](https://github.com/lusipad/cc-relay/releases) • [Issues](https://github.com/lusipad/cc-relay/issues)
 
 </div>
 
@@ -18,7 +18,7 @@
 
 ## Overview
 
-**Claude Relay Service** is a streamlined, high-throughput native API relay built specifically for **Claude Code** and **OpenAI Codex CLI**:
+**CC Relay** is a streamlined, high-throughput native API relay built specifically for **Claude Code** and **OpenAI Codex CLI**:
 
 - **Pure Native Pass-Through**: Zero protocol conversion, zero system-prompt injection, zero tool-definition renaming, and zero parameter truncation. Upstream behavior and native Prompt Caching work identically to direct official connections.
 - **Focused Two-Ecosystem Scope**: Exclusively supports **Claude** (`claude` Official OAuth & `claude-console` Console API) and **OpenAI** (`openai` ChatGPT/Codex OAuth & `openai-responses` Responses API), removing legacy multi-provider bloat.
@@ -58,8 +58,8 @@
 Multi-arch images (`linux/amd64`, `linux/arm64`) are published automatically to GitHub Container Registry:
 
 ```bash
-git clone https://github.com/lusipad/claude-relay-service.git
-cd claude-relay-service
+git clone https://github.com/lusipad/cc-relay.git
+cd cc-relay
 
 export JWT_SECRET=$(openssl rand -hex 32)
 export ENCRYPTION_KEY=$(openssl rand -hex 16)
@@ -74,7 +74,7 @@ docker compose up -d
 ### Option 2: One-Line Management Script (Linux / macOS)
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/lusipad/claude-relay-service/main/scripts/manage.sh -o manage.sh
+curl -fsSL https://raw.githubusercontent.com/lusipad/cc-relay/main/scripts/manage.sh -o manage.sh
 chmod +x manage.sh
 ./manage.sh install
 ```
@@ -82,8 +82,8 @@ chmod +x manage.sh
 ### Option 3: Manual Source Deployment
 
 ```bash
-git clone https://github.com/lusipad/claude-relay-service.git
-cd claude-relay-service
+git clone https://github.com/lusipad/cc-relay.git
+cd cc-relay
 
 npm ci
 cp config/config.example.js config/config.js
@@ -118,7 +118,7 @@ Configure `~/.codex/config.toml`:
 model_provider = "crs"
 
 [model_providers.crs]
-name = "Claude Relay Service (OpenAI Responses)"
+name = "CC Relay (OpenAI Responses)"
 base_url = "https://your-relay.example.com/openai"
 env_key = "CRS_OPENAI_API_KEY"
 wire_api = "responses"

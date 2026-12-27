@@ -1,16 +1,16 @@
-# Claude Relay Service
+# CC Relay
 
 <div align="center">
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![Node.js](https://img.shields.io/badge/Node.js-18+-green.svg)](https://nodejs.org/)
 [![Redis](https://img.shields.io/badge/Redis-6+-red.svg)](https://redis.io/)
-[![Release Pipeline](https://github.com/lusipad/claude-relay-service/actions/workflows/auto-release-pipeline.yml/badge.svg)](https://github.com/lusipad/claude-relay-service/actions/workflows/auto-release-pipeline.yml)
-[![GHCR](https://img.shields.io/badge/GHCR-ghcr.io%2Flusipad%2Fclaude--relay--service-blue)](https://github.com/lusipad/claude-relay-service/pkgs/container/claude-relay-service)
+[![Release Pipeline](https://github.com/lusipad/cc-relay/actions/workflows/auto-release-pipeline.yml/badge.svg)](https://github.com/lusipad/cc-relay/actions/workflows/auto-release-pipeline.yml)
+[![GHCR](https://img.shields.io/badge/GHCR-ghcr.io%2Flusipad%2Fcc--relay-blue)](https://github.com/lusipad/cc-relay/pkgs/container/cc-relay)
 
 **极简、极致性能的 Claude Code & OpenAI Codex 原生零拷贝直通中继服务**
 
-[English](README_EN.md) • [Releases](https://github.com/lusipad/claude-relay-service/releases) • [Issues](https://github.com/lusipad/claude-relay-service/issues)
+[English](README_EN.md) • [Releases](https://github.com/lusipad/cc-relay/releases) • [Issues](https://github.com/lusipad/cc-relay/issues)
 
 </div>
 
@@ -67,8 +67,8 @@
 镜像由 GitHub Actions 自动构建并发布至 GHCR（原生支持 `linux/amd64` 与 `linux/arm64`）：
 
 ```bash
-git clone https://github.com/lusipad/claude-relay-service.git
-cd claude-relay-service
+git clone https://github.com/lusipad/cc-relay.git
+cd cc-relay
 
 # 配置必填密钥（JWT_SECRET 至少 32 位，ENCRYPTION_KEY 固定 32 位）
 export JWT_SECRET=$(openssl rand -hex 32)
@@ -87,7 +87,7 @@ docker compose up -d
 ### 方式二：一键脚本部署（Linux / macOS）
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/lusipad/claude-relay-service/main/scripts/manage.sh -o manage.sh
+curl -fsSL https://raw.githubusercontent.com/lusipad/cc-relay/main/scripts/manage.sh -o manage.sh
 chmod +x manage.sh
 ./manage.sh install
 ```
@@ -97,8 +97,8 @@ chmod +x manage.sh
 ### 方式三：手动源码部署
 
 ```bash
-git clone https://github.com/lusipad/claude-relay-service.git
-cd claude-relay-service
+git clone https://github.com/lusipad/cc-relay.git
+cd cc-relay
 
 npm ci
 cp config/config.example.js config/config.js
@@ -144,7 +144,7 @@ claude
 model_provider = "crs"
 
 [model_providers.crs]
-name = "Claude Relay Service (OpenAI Responses)"
+name = "CC Relay (OpenAI Responses)"
 base_url = "https://your-relay.example.com/openai"
 env_key = "CRS_OPENAI_API_KEY"
 wire_api = "responses"

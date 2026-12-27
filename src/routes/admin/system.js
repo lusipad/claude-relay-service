@@ -128,11 +128,11 @@ router.get('/check-updates', authenticateAdmin, async (req, res) => {
     }
 
     // 请求 GitHub API
-    const githubRepo = process.env.GITHUB_REPO || 'lusipad/claude-relay-service'
+    const githubRepo = process.env.GITHUB_REPO || 'lusipad/cc-relay'
     const response = await axios.get(`https://api.github.com/repos/${githubRepo}/releases/latest`, {
       headers: {
         Accept: 'application/vnd.github.v3+json',
-        'User-Agent': 'Claude-Relay-Service'
+        'User-Agent': 'CC-Relay'
       },
       timeout: 10000
     })
@@ -263,7 +263,7 @@ router.get('/oem-settings', async (req, res) => {
 
     // 默认设置
     const defaultSettings = {
-      siteName: 'Claude Relay Service',
+      siteName: 'CC Relay',
       siteIcon: '',
       siteIconData: '', // Base64编码的图标数据
       showAdminButton: true, // 是否显示管理后台按钮
