@@ -41,7 +41,14 @@ const OPENAI_MODELS = [
   { value: 'gpt-5', label: 'GPT-5' },
   { value: 'gpt-5-mini', label: 'GPT-5 Mini' },
   { value: 'gpt-5-nano', label: 'GPT-5 Nano' },
-  { value: 'codex-mini', label: 'Codex Mini' }
+  { value: 'codex-mini', label: 'Codex Mini' },
+  // 多模态生图与实时语音/转写模型
+  { value: 'gpt-image-2', label: 'GPT Image 2' },
+  { value: 'gpt-image-1.5', label: 'GPT Image 1.5' },
+  { value: 'gpt-realtime', label: 'GPT Realtime' },
+  { value: 'gpt-realtime-mini', label: 'GPT Realtime Mini' },
+  { value: 'gpt-4o-transcribe', label: 'GPT-4o Transcribe' },
+  { value: 'gpt-4o-mini-tts', label: 'GPT-4o Mini TTS' }
 ]
 
 // 各平台测试可用模型

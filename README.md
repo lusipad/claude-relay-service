@@ -111,6 +111,43 @@ npm run build:web      # 构建管理面板静态产物
 npm start              # 启动服务（默认监听 0.0.0.0:3000）
 ```
 
+### 生产环境 Nginx 反向代理配置（重要）
+
+若在服务前部署 Nginx / OpenResty，务必开启 `underscores_in_headers on`（保留 Codex `session_id` 头以命中粘性会话缓存）、关闭 `proxy_buffering`（保证 SSE 零缓冲首字输出）并透传 WebSocket `Upgrade` 头（用于 `/openai/v1/realtime` 双向语音）：
+
+```nginx
+server {
+    listen 443 ssl http2;
+    server_name your-relay.example.com;
+
+    # 关键：允许客户端透传带下划线的请求头（如 Codex 的 session_id）
+    underscores_in_headers on;
+    client_max_body_size 60m;
+
+    location / {
+        proxy_pass http://127.0.0.1:3000;
+        proxy_http_version 1.1;
+
+        # WebSocket 支持（Realtime 实时语音）
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $connection_upgrade;
+
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+
+        # 关键：关闭反代响应缓冲，确保 SSE 与音频流零延迟直通
+        proxy_buffering off;
+        proxy_cache off;
+        proxy_read_timeout 600s;
+        proxy_send_timeout 600s;
+    }
+}
+```
+
+（在 `http {}` 块中配置：`map $http_upgrade $connection_upgrade { default upgrade; '' close; }`）
+
 ---
 
 ## 客户端接入指南

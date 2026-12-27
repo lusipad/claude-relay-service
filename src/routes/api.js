@@ -1168,7 +1168,8 @@ router.get('/v1/models', authenticateApiKey, async (req, res) => {
 
     let filteredModels = models
     if (req.apiKey.enableModelRestriction && req.apiKey.restrictedModels?.length > 0) {
-      filteredModels = models.filter((model) => !req.apiKey.restrictedModels.includes(model.id))
+      const { isModelRestrictedForApiKey } = require('../services/relay/openaiMediaRelayService')
+      filteredModels = models.filter((model) => !isModelRestrictedForApiKey(req.apiKey, model.id))
     }
 
     res.json({

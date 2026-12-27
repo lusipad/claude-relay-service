@@ -78,7 +78,15 @@ class ModelService {
           'gpt-5-2025-08-07',
           'gpt-5-mini',
           'gpt-5-nano',
-          'codex-mini'
+          'codex-mini',
+          'gpt-image-2',
+          'gpt-image-1.5',
+          'gpt-image-1',
+          'gpt-image-1-mini',
+          'gpt-realtime',
+          'gpt-realtime-mini',
+          'gpt-4o-transcribe',
+          'gpt-4o-mini-tts'
         ]
       }
     }

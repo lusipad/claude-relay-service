@@ -34,6 +34,8 @@ const COMPACT_PRICING_FIELDS = [
   'cache_read_input_token_cost_priority',
   'input_cost_per_audio_token',
   'output_cost_per_audio_token',
+  'input_cost_per_image_token',
+  'output_cost_per_image_token',
   'input_cost_per_second',
   'output_cost_per_second',
   'input_cost_per_character',
@@ -335,6 +337,12 @@ class PricingService {
       if (val !== undefined && val !== null) {
         compacted[field] = typeof val === 'string' ? flattenV8String(val) : val
       }
+    }
+    if (
+      compacted.output_cost_per_token === undefined &&
+      typeof entry.output_cost_per_image_token === 'number'
+    ) {
+      compacted.output_cost_per_token = entry.output_cost_per_image_token
     }
     if (
       entry.provider_specific_entry &&

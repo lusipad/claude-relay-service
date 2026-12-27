@@ -390,6 +390,42 @@ describe('Multi-User Safe Voice, Realtime WebSocket, and Image Generation Suite'
         null
       )
     })
+
+    test('serves GET /openai/v1/models filtered by wildcard model restrictions and allows Codex client paths', async () => {
+      const fullRes = await request(app).get('/openai/v1/models')
+      expect(fullRes.status).toBe(200)
+      expect(fullRes.body.object).toBe('list')
+      const fullIds = fullRes.body.data.map((m) => m.id)
+      expect(fullIds).toContain('gpt-5.6')
+      expect(fullIds).toContain('gpt-image-2')
+      expect(fullIds).toContain('gpt-realtime')
+      expect(fullIds).not.toContain('claude-opus-5-6')
+
+      const restrictedRes = await request(app)
+        .get('/openai/v1/models')
+        .set('x-test-restrict-image', '1')
+      expect(restrictedRes.status).toBe(200)
+      const restrictedIds = restrictedRes.body.data.map((m) => m.id)
+      expect(restrictedIds).toContain('gpt-5.6')
+      expect(restrictedIds).not.toContain('gpt-image-2')
+      expect(restrictedIds).not.toContain('gpt-image-1.5')
+
+      const CodexCliValidator = require('../src/validators/clients/codexCliValidator')
+      for (const allowedPath of [
+        '/openai/transcribe',
+        '/openai/v1/audio/transcriptions',
+        '/openai/v1/images/generations',
+        '/openai/v1/models',
+        '/openai/v1/realtime'
+      ]) {
+        expect(
+          CodexCliValidator.validate({
+            path: allowedPath,
+            headers: { 'user-agent': 'codex_cli_rs/0.144.5' }
+          })
+        ).toBe(true)
+      }
+    })
   })
 
   describe('4. Realtime WebSocket Proxy Tunnel & Mid-Call Quota Cutoff', () => {

@@ -47,16 +47,35 @@ const CLIENT_DEFINITIONS = {
     displayName: 'Codex Command Line Tool',
     description: 'OpenAI Codex CLI / Desktop / IDE clients',
     icon: '🔷',
-    // Codex CLI 仅允许访问 OpenAI 原生 Responses 端点
+    // Codex 客户端允许访问的 OpenAI 原生 Responses、模型列表、语音转写与生图端点
     allowedPathPrefixes: [
       '/openai/responses',
       '/openai/v1/responses',
+      '/openai/models',
+      '/openai/v1/models',
+      '/openai/transcribe',
+      '/openai/audio',
+      '/openai/v1/audio',
+      '/openai/images',
+      '/openai/v1/images',
+      '/openai/realtime',
+      '/openai/v1/realtime',
       '/openai/usage',
       '/openai/key-info',
       '/api/responses',
       '/api/v1/responses',
+      '/api/v1/audio',
+      '/api/v1/images',
+      '/api/v1/realtime',
       '/v1/responses',
-      '/responses'
+      '/responses',
+      '/transcribe',
+      '/v1/audio',
+      '/audio',
+      '/v1/images',
+      '/images',
+      '/v1/realtime',
+      '/realtime'
     ]
   }
 }

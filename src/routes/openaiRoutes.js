@@ -1202,6 +1202,45 @@ router.post(
 router.post('/images/edits', authenticateApiKey, openaiMediaRelayService.handleImageGeneration)
 router.post('/v1/images/edits', authenticateApiKey, openaiMediaRelayService.handleImageGeneration)
 
+const handleOpenAIModels = (req, res) => {
+  try {
+    const apiKeyData = req.apiKey || {}
+    if (!checkOpenAIPermissions(apiKeyData)) {
+      return res.status(403).json({
+        error: {
+          message: 'This API key does not have permission to access OpenAI',
+          type: 'permission_denied',
+          code: 'permission_denied'
+        }
+      })
+    }
+
+    const modelService = require('../services/modelService')
+    const allModels = modelService.getAllModels()
+    const openaiModels = allModels.filter(
+      (m) =>
+        m.owned_by === 'openai' &&
+        !openaiMediaRelayService.isModelRestrictedForApiKey(apiKeyData, m.id)
+    )
+
+    return res.json({
+      object: 'list',
+      data: openaiModels
+    })
+  } catch (error) {
+    logger.error('Failed to list OpenAI models:', error)
+    return res.status(500).json({
+      error: {
+        message: 'Failed to retrieve OpenAI models list',
+        type: 'api_error'
+      }
+    })
+  }
+}
+
+router.get('/models', authenticateApiKey, handleOpenAIModels)
+router.get('/v1/models', authenticateApiKey, handleOpenAIModels)
+
 router.get('/usage', authenticateApiKey, async (req, res) => {
   try {
     const keyData = req.apiKey

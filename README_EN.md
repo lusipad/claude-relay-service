@@ -96,6 +96,37 @@ npm run build:web
 npm start
 ```
 
+### Production Nginx Reverse-Proxy Snippet
+
+When running behind Nginx, enable `underscores_in_headers on` (preserves Codex's `session_id` header for sticky prompt caching), disable `proxy_buffering` (zero-latency SSE & audio streaming), and forward WebSocket `Upgrade` headers (for `/openai/v1/realtime`):
+
+```nginx
+# Inside http {}: map $http_upgrade $connection_upgrade { default upgrade; '' close; }
+server {
+    listen 443 ssl http2;
+    server_name your-relay.example.com;
+
+    underscores_in_headers on;
+    client_max_body_size 60m;
+
+    location / {
+        proxy_pass http://127.0.0.1:3000;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $connection_upgrade;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+
+        proxy_buffering off;
+        proxy_cache off;
+        proxy_read_timeout 600s;
+        proxy_send_timeout 600s;
+    }
+}
+```
+
 ---
 
 ## Client Configuration

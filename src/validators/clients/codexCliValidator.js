@@ -187,8 +187,7 @@ class CodexCliValidator {
       }
 
       const lowerPath = rawPath.toLowerCase()
-      const isResponsesPath =
-        !lowerPath || lowerPath.startsWith('/openai') || lowerPath.includes('/responses')
+      const isResponsesPath = !lowerPath || lowerPath.includes('/responses')
 
       if (!isResponsesPath) {
         logger.debug(`Codex CLI detected for path: ${rawPath}, allowing access`)
