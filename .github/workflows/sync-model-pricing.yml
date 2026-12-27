@@ -31,6 +31,8 @@ jobs:
         id: fetch
         run: |
           set -euo pipefail
+          curl -fsSL https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json \
+            -o model_prices_and_context_window.json.new || \
           curl -fsSL https://github.com/Wei-Shaw/model-price-repo/raw/refs/heads/main/model_prices_and_context_window.json \
             -o model_prices_and_context_window.json.new
 
