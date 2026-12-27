@@ -1,7 +1,7 @@
 {
   "name": "claude-relay-service",
   "version": "1.0.0",
-  "description": "Claude Code API relay service with multi-account management, OpenAI compatibility, and API key authentication",
+  "description": "Ultra-low-overhead pure native pass-through API relay for Claude Code and OpenAI Codex with multi-account scheduling and cost accounting",
   "main": "src/app.js",
   "scripts": {
     "start": "npm run lint && node src/app.js",
@@ -89,11 +89,13 @@
   },
   "keywords": [
     "claude",
-    "api",
-    "proxy",
-    "relay",
     "claude-code",
-    "anthropic"
+    "openai",
+    "codex",
+    "responses-api",
+    "api-relay",
+    "passthrough",
+    "zero-copy"
   ],
   "author": "Claude Relay Service",
   "license": "MIT"
