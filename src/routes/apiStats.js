@@ -948,7 +948,7 @@ router.post('/api-key/test', async (req, res) => {
   const { sendStreamTestRequest } = require('../utils/testPayloadHelper')
 
   try {
-    const { apiKey, model = 'claude-sonnet-4-5-20250929', prompt = 'hi' } = req.body
+    const { apiKey, model = 'claude-sonnet-5-6', prompt = 'hi' } = req.body
     const maxTokens = sanitizeMaxTokens(req.body.maxTokens)
 
     if (!apiKey) {
@@ -1013,7 +1013,7 @@ router.post('/api-key/test-openai', async (req, res) => {
   const { createOpenAITestPayload } = require('../utils/testPayloadHelper')
 
   try {
-    const { apiKey, model = 'gpt-5.6', prompt = 'hi' } = req.body
+    const { apiKey, model = 'gpt-6.2-sol', prompt = 'hi' } = req.body
     const maxTokens = sanitizeMaxTokens(req.body.maxTokens)
 
     if (!apiKey) {

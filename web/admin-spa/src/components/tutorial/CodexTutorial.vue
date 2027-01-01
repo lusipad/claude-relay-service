@@ -172,7 +172,7 @@ const authPath = computed(() =>
 
 const configTomlLines = computed(() => [
   'model_provider = "crs"',
-  'model = "gpt-5.6"',
+  'model = "gpt-6.2-sol"',
   'model_reasoning_effort = "high"',
   'disable_response_storage = true',
   'preferred_auth_method = "apikey"',

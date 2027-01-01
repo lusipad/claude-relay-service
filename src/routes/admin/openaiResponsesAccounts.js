@@ -14,7 +14,7 @@ const logger = require('../../utils/logger')
 const webhookNotifier = require('../../utils/webhookNotifier')
 const { formatAccountExpiry, mapExpiryField } = require('./utils')
 const { createOpenAITestPayload, extractErrorMessage } = require('../../utils/testPayloadHelper')
-const { getProxyAgent } = require('../../utils/proxyHelper')
+const ProxyHelper = require('../../utils/proxyHelper')
 
 const router = express.Router()
 
@@ -455,10 +455,61 @@ router.post('/openai-responses-accounts/:id/reset-usage', authenticateAdmin, asy
   }
 })
 
+function extractResponsesTestText(data) {
+  if (!data) {
+    return ''
+  }
+
+  if (typeof data === 'string') {
+    let text = ''
+    for (const rawLine of data.split('\n')) {
+      const line = rawLine.trim()
+      if (!line.startsWith('data:')) {
+        continue
+      }
+      const payloadStr = line.slice(5).trim()
+      if (!payloadStr || payloadStr === '[DONE]') {
+        continue
+      }
+      try {
+        const evt = JSON.parse(payloadStr)
+        if (evt.type === 'response.output_text.delta' && typeof evt.delta === 'string') {
+          text += evt.delta
+        } else if (!text && evt.type === 'response.completed' && evt.response) {
+          text = extractResponsesTestText(evt.response)
+        }
+      } catch {
+        // ignore non-JSON SSE lines
+      }
+    }
+    return text
+  }
+
+  if (typeof data.output_text === 'string' && data.output_text) {
+    return data.output_text
+  }
+
+  let responseText = ''
+  const { output } = data
+  if (Array.isArray(output)) {
+    for (const item of output) {
+      if (item.type === 'message' && Array.isArray(item.content)) {
+        for (const block of item.content) {
+          if ((block.type === 'output_text' || block.type === 'text') && block.text) {
+            responseText += block.text
+          }
+        }
+      }
+    }
+  }
+  return responseText
+}
+
 // 测试 OpenAI-Responses 账户连通性
 router.post('/openai-responses-accounts/:accountId/test', authenticateAdmin, async (req, res) => {
   const { accountId } = req.params
-  const { model = 'gpt-4o-mini' } = req.body
+  const rawModel = typeof req.body?.model === 'string' ? req.body.model.trim() : ''
+  const model = rawModel || 'gpt-6-luna'
   const startTime = Date.now()
 
   try {
@@ -472,54 +523,36 @@ router.post('/openai-responses-accounts/:accountId/test', authenticateAdmin, asy
       return res.status(401).json({ error: 'API Key not found or decryption failed' })
     }
 
-    // 构造测试请求（根据 providerEndpoint 和 baseApi 决定端点路径）
-    const baseUrl = account.baseApi || 'https://api.openai.com'
-    const providerEndpoint = account.providerEndpoint || 'responses'
+    // 构造测试请求（规范化 baseApi 并防止 /v1 或 /responses 路径重复）
+    const baseUrl = (account.baseApi || 'https://api.openai.com').replace(/\/+$/, '')
     let endpointPath = '/responses'
-    if (providerEndpoint === 'auto') {
-      endpointPath = '/responses' // 测试时默认用 responses
-    }
-    // 防止 baseApi 已含 /v1 时路径重复
-    if (!baseUrl.endsWith('/v1')) {
+    if (baseUrl.endsWith('/responses')) {
+      endpointPath = ''
+    } else if (!baseUrl.endsWith('/v1')) {
       endpointPath = `/v1${endpointPath}`
     }
     const apiUrl = `${baseUrl}${endpointPath}`
     const payload = createOpenAITestPayload(model, { stream: false })
 
-    const requestConfig = {
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${account.apiKey}`
-      },
-      timeout: 30000
+    const headers = {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${account.apiKey}`
+    }
+    if (account.userAgent) {
+      headers['User-Agent'] = account.userAgent
     }
 
-    // 配置代理
-    if (account.proxy) {
-      const agent = getProxyAgent(account.proxy)
-      if (agent) {
-        requestConfig.httpsAgent = agent
-        requestConfig.httpAgent = agent
-      }
+    const requestConfig = {
+      headers,
+      timeout: 30000,
+      ...ProxyHelper.getAxiosAgentConfig(account.proxy)
     }
 
     const response = await axios.post(apiUrl, payload, requestConfig)
     const latency = Date.now() - startTime
 
-    // 提取响应文本（Responses API 格式）
-    let responseText = ''
-    const output = response.data?.output
-    if (Array.isArray(output)) {
-      for (const item of output) {
-        if (item.type === 'message' && Array.isArray(item.content)) {
-          for (const block of item.content) {
-            if (block.type === 'output_text' && block.text) {
-              responseText += block.text
-            }
-          }
-        }
-      }
-    }
+    // 提取响应文本（兼容 Responses JSON 与部分上游强制返回的 SSE 文本）
+    const responseText = extractResponsesTestText(response.data)
 
     logger.success(
       `✅ OpenAI-Responses account test passed: ${account.name} (${accountId}), latency: ${latency}ms`

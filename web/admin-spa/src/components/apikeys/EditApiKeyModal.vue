@@ -887,10 +887,12 @@ const removeRestrictedModel = (index) => {
 const commonModels = ref([
   'claude-opus-5-6',
   'claude-fable-5-2',
-  'claude-opus-5-5',
-  'claude-opus-4-6',
-  'gpt-5.6',
-  'gpt-5.4-pro'
+  'claude-mythos-5-2',
+  'claude-opus-4-8',
+  'gpt-6.3-astra',
+  'gpt-6.2-sol',
+  'gpt-6-luna',
+  'gpt-5.6'
 ])
 
 // 可用的快捷模型（过滤掉已在限制列表中的）

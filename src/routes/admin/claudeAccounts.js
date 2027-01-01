@@ -960,10 +960,12 @@ router.put(
 // 测试Claude OAuth账户连通性（流式响应）- 复用 claudeRelayService
 router.post('/claude-accounts/:accountId/test', authenticateAdmin, async (req, res) => {
   const { accountId } = req.params
+  const model =
+    typeof req.body?.model === 'string' && req.body.model.trim() ? req.body.model.trim() : undefined
 
   try {
     // 直接调用服务层的测试方法
-    await claudeRelayService.testAccountConnection(accountId, res)
+    await claudeRelayService.testAccountConnection(accountId, res, model)
   } catch (error) {
     logger.error(`❌ Failed to test Claude OAuth account:`, error)
     // 错误已在服务层处理，这里仅做日志记录
@@ -1011,7 +1013,7 @@ router.get('/claude-accounts/:accountId/test-config', authenticateAdmin, async (
         config: testConfig || {
           enabled: false,
           cronExpression: '0 8 * * *',
-          model: 'claude-sonnet-4-5-20250929'
+          model: 'claude-sonnet-5-6'
         }
       }
     })
@@ -1064,7 +1066,7 @@ router.put('/claude-accounts/:accountId/test-config', authenticateAdmin, async (
     }
 
     // 验证模型参数
-    const testModel = model || 'claude-sonnet-4-5-20250929'
+    const testModel = model || 'claude-sonnet-5-6'
     if (typeof testModel !== 'string' || testModel.length > 256) {
       return res.status(400).json({
         error: 'Invalid parameter',
@@ -1124,10 +1126,15 @@ router.post('/claude-accounts/:accountId/test-sync', authenticateAdmin, async (r
       })
     }
 
+    const model =
+      typeof req.body?.model === 'string' && req.body.model.trim()
+        ? req.body.model.trim()
+        : undefined
+
     logger.info(`🧪 Manual sync test triggered for Claude account: ${accountId}`)
 
     // 执行测试
-    const testResult = await claudeRelayService.testAccountConnectionSync(accountId)
+    const testResult = await claudeRelayService.testAccountConnectionSync(accountId, model)
 
     // 保存测试结果到历史
     await redis.saveAccountTestResult(accountId, 'claude', testResult)

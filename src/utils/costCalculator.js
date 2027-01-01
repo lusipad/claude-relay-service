@@ -13,20 +13,44 @@ const MAX_STATIC_PRICING_CACHE_SIZE = 2048
 const hasOwn = (obj, key) => Boolean(obj) && Object.prototype.hasOwnProperty.call(obj, key)
 
 const TIER_PRICING = {
-  claudeOpus5: { input: 5.0, output: 25.0, cacheWrite: 6.25, cacheRead: 0.5 },
-  claudeFable5: { input: 5.0, output: 25.0, cacheWrite: 6.25, cacheRead: 0.5 },
-  claudeSonnet5: { input: 3.0, output: 15.0, cacheWrite: 3.75, cacheRead: 0.3 },
-  claudeHaiku5: { input: 1.0, output: 5.0, cacheWrite: 1.25, cacheRead: 0.1 },
+  // Claude 5.x（Anthropic 官方 2026 年底定价）
+  claudeOpus5: { input: 4.0, output: 20.0, cacheWrite: 5.0, cacheRead: 0.2 },
+  claudeFable5: { input: 8.0, output: 40.0, cacheWrite: 10.0, cacheRead: 0.2 },
+  claudeSonnet5: { input: 2.0, output: 10.0, cacheWrite: 2.5, cacheRead: 0.1 },
+  claudeHaiku5: { input: 0.1, output: 0.5, cacheWrite: 0.125, cacheRead: 0.01 },
+  // Claude 4.x / 3.x
+  claudeOpus45: { input: 5.0, output: 25.0, cacheWrite: 6.25, cacheRead: 0.5 },
+  claudeSonnet4: { input: 3.0, output: 15.0, cacheWrite: 3.75, cacheRead: 0.3 },
+  claudeHaiku45: { input: 1.0, output: 5.0, cacheWrite: 1.25, cacheRead: 0.1 },
   claudeOpusLegacy: { input: 15.0, output: 75.0, cacheWrite: 18.75, cacheRead: 1.5 },
   claudeHaiku35: { input: 0.8, output: 4.0, cacheWrite: 1.0, cacheRead: 0.08 },
   claudeHaiku3: { input: 0.25, output: 1.25, cacheWrite: 0.3, cacheRead: 0.03 },
+  // OpenAI GPT-6.x（Astra / Sol / Terra / Luna）
+  gpt6Astra: { input: 8.0, output: 40.0, cacheWrite: 10.0, cacheRead: 0.4 },
+  gpt6AstraBase: { input: 10.0, output: 50.0, cacheWrite: 12.5, cacheRead: 1.0 },
+  gpt6Sol: { input: 2.0, output: 10.0, cacheWrite: 2.5, cacheRead: 0.1 },
+  gpt6Terra: { input: 1.0, output: 5.0, cacheWrite: 1.25, cacheRead: 0.05 },
+  gpt6Luna: { input: 0.1, output: 0.5, cacheWrite: 0.125, cacheRead: 0.01 },
+  gpt6Cyber: { input: 20.0, output: 100.0, cacheWrite: 25.0, cacheRead: 2.0 },
+  gpt62Cyber: { input: 40.0, output: 200.0, cacheWrite: 50.0, cacheRead: 2.0 },
+  // OpenAI GPT-5.6 / 5.5 / 5.4 / 5.x & Codex
+  gpt56Sol: { input: 5.0, output: 30.0, cacheWrite: 6.25, cacheRead: 0.5 },
+  gpt56Terra: { input: 2.0, output: 12.0, cacheWrite: 2.5, cacheRead: 0.2 },
+  gpt56Luna: { input: 0.2, output: 1.2, cacheWrite: 0.25, cacheRead: 0.02 },
+  gpt54Base: { input: 2.5, output: 15.0, cacheWrite: 2.5, cacheRead: 0.25 },
+  gpt54Pro: { input: 30.0, output: 180.0, cacheWrite: 30.0, cacheRead: 3.0 },
+  gpt54Mini: { input: 0.75, output: 4.5, cacheWrite: 0.75, cacheRead: 0.075 },
+  gpt54Nano: { input: 0.2, output: 1.25, cacheWrite: 0.2, cacheRead: 0.02 },
   gpt5Modern: { input: 1.75, output: 14.0, cacheWrite: 1.75, cacheRead: 0.175 },
   gpt5Base: { input: 1.25, output: 10.0, cacheWrite: 1.25, cacheRead: 0.125 },
   gpt5Pro: { input: 21.0, output: 168.0, cacheWrite: 21.0, cacheRead: 2.1 },
   gpt5Mini: { input: 0.25, output: 2.0, cacheWrite: 0.25, cacheRead: 0.025 },
   gpt5Nano: { input: 0.05, output: 0.4, cacheWrite: 0.05, cacheRead: 0.005 },
-  gptImage: { input: 5.0, output: 40.0, cacheWrite: 5.0, cacheRead: 1.25 },
+  // Multimodal Image / Realtime / Audio
+  gptImage: { input: 5.0, output: 30.0, cacheWrite: 5.0, cacheRead: 1.25 },
   gptImageMini: { input: 2.0, output: 8.0, cacheWrite: 2.0, cacheRead: 0.2 },
+  gptRealtime2: { input: 4.0, output: 24.0, cacheWrite: 4.0, cacheRead: 0.4 },
+  gptRealtime2Mini: { input: 0.6, output: 2.4, cacheWrite: 0.6, cacheRead: 0.06 },
   gptRealtime: { input: 32.0, output: 64.0, cacheWrite: 32.0, cacheRead: 0.4 },
   gptRealtimeMini: { input: 10.0, output: 20.0, cacheWrite: 10.0, cacheRead: 0.3 },
   gptAudio: { input: 2.5, output: 10.0, cacheWrite: 2.5, cacheRead: 0.25 },
@@ -40,37 +64,67 @@ const MODEL_PRICING = {
   'claude-opus-5-6': TIER_PRICING.claudeOpus5,
   'claude-sonnet-5-6': TIER_PRICING.claudeSonnet5,
   'claude-fable-5-2': TIER_PRICING.claudeFable5,
+  'claude-mythos-5-2': TIER_PRICING.claudeFable5,
   'claude-opus-5-5': TIER_PRICING.claudeOpus5,
   'claude-sonnet-5-5': TIER_PRICING.claudeSonnet5,
   'claude-haiku-5-5': TIER_PRICING.claudeHaiku5,
+  'claude-opus-5': TIER_PRICING.claudeOpus5,
+  'claude-sonnet-5': TIER_PRICING.claudeSonnet5,
+  'claude-fable-5-1': TIER_PRICING.claudeFable5,
+  'claude-fable-5': TIER_PRICING.claudeFable5,
+  'claude-mythos-5-1': TIER_PRICING.claudeFable5,
+  'claude-mythos-5': TIER_PRICING.claudeFable5,
 
   // Claude 4.x
-  'claude-opus-4-6': TIER_PRICING.claudeOpus5,
-  'claude-sonnet-4-6': TIER_PRICING.claudeSonnet5,
-  'claude-opus-4-5-20251101': TIER_PRICING.claudeOpus5,
-  'claude-sonnet-4-5-20250929': TIER_PRICING.claudeSonnet5,
-  'claude-haiku-4-5-20251001': TIER_PRICING.claudeHaiku5,
+  'claude-opus-4-8': TIER_PRICING.claudeOpus45,
+  'claude-opus-4-7': TIER_PRICING.claudeOpus45,
+  'claude-opus-4-6': TIER_PRICING.claudeOpus45,
+  'claude-sonnet-4-6': TIER_PRICING.claudeSonnet4,
+  'claude-opus-4-5-20251101': TIER_PRICING.claudeOpus45,
+  'claude-sonnet-4-5-20250929': TIER_PRICING.claudeSonnet4,
+  'claude-haiku-4-5-20251001': TIER_PRICING.claudeHaiku45,
   'claude-opus-4-1-20250805': TIER_PRICING.claudeOpusLegacy,
   'claude-opus-4-20250514': TIER_PRICING.claudeOpusLegacy,
-  'claude-sonnet-4-20250514': TIER_PRICING.claudeSonnet5,
+  'claude-sonnet-4-20250514': TIER_PRICING.claudeSonnet4,
 
   // Claude 3.x
-  'claude-3-7-sonnet-20250219': TIER_PRICING.claudeSonnet5,
-  'claude-3-5-sonnet-20241022': TIER_PRICING.claudeSonnet5,
+  'claude-3-7-sonnet-20250219': TIER_PRICING.claudeSonnet4,
+  'claude-3-5-sonnet-20241022': TIER_PRICING.claudeSonnet4,
   'claude-3-5-haiku-20241022': TIER_PRICING.claudeHaiku35,
   'claude-3-opus-20240229': TIER_PRICING.claudeOpusLegacy,
-  'claude-3-sonnet-20240229': TIER_PRICING.claudeSonnet5,
+  'claude-3-sonnet-20240229': TIER_PRICING.claudeSonnet4,
   'claude-3-haiku-20240307': TIER_PRICING.claudeHaiku3,
 
+  // OpenAI GPT-6.x
+  'gpt-6.3-astra': TIER_PRICING.gpt6Astra,
+  'gpt-6.2-astra': TIER_PRICING.gpt6Astra,
+  'gpt-6.2-sol': TIER_PRICING.gpt6Sol,
+  'gpt-6.2-cyber': TIER_PRICING.gpt62Cyber,
+  'gpt-6.1-sol': TIER_PRICING.gpt6Sol,
+  'gpt-6.1-terra': TIER_PRICING.gpt6Terra,
+  'gpt-6-astra': TIER_PRICING.gpt6AstraBase,
+  'gpt-6-sol': TIER_PRICING.gpt6Sol,
+  'gpt-6-luna': TIER_PRICING.gpt6Luna,
+  'gpt-6-cyber': TIER_PRICING.gpt6Cyber,
+  'gpt-6-rosalind': TIER_PRICING.gpt6AstraBase,
+
   // OpenAI GPT-5.x & Codex
-  'gpt-5.6': TIER_PRICING.gpt5Modern,
-  'gpt-5.5': TIER_PRICING.gpt5Modern,
-  'gpt-5.4': TIER_PRICING.gpt5Modern,
-  'gpt-5.4-pro': TIER_PRICING.gpt5Pro,
+  'gpt-5.6': TIER_PRICING.gpt56Sol,
+  'gpt-5.6-sol': TIER_PRICING.gpt56Sol,
+  'gpt-5.6-terra': TIER_PRICING.gpt56Terra,
+  'gpt-5.6-luna': TIER_PRICING.gpt56Luna,
+  'gpt-5.6-cyber': TIER_PRICING.gpt6Cyber,
+  'gpt-5.5': TIER_PRICING.gpt56Sol,
+  'gpt-5.5-pro': TIER_PRICING.gpt54Pro,
+  'gpt-5.4': TIER_PRICING.gpt54Base,
+  'gpt-5.4-pro': TIER_PRICING.gpt54Pro,
+  'gpt-5.4-mini': TIER_PRICING.gpt54Mini,
+  'gpt-5.4-nano': TIER_PRICING.gpt54Nano,
   'gpt-5.3-codex': TIER_PRICING.gpt5Modern,
   'gpt-5.3-codex-spark': TIER_PRICING.gpt5Modern,
   'gpt-5.2': TIER_PRICING.gpt5Modern,
   'gpt-5.2-codex': TIER_PRICING.gpt5Modern,
+  'gpt-5.2-pro': TIER_PRICING.gpt5Pro,
   'gpt-5.1': TIER_PRICING.gpt5Base,
   'gpt-5.1-codex': TIER_PRICING.gpt5Base,
   'gpt-5.1-codex-max': TIER_PRICING.gpt5Base,
@@ -127,21 +181,26 @@ function matchFamilyTierPricing(canonical) {
     const family = parsed?.family
     const major = parsed?.major ?? null
     const minor = parsed?.minor ?? 0
-    if (family === 'fable') {
+    if (family === 'fable' || family === 'mythos') {
       return TIER_PRICING.claudeFable5
     }
     if (family === 'opus') {
-      const isModernOpus = major === null || major > 4 || (major === 4 && minor >= 5)
-      return isModernOpus ? TIER_PRICING.claudeOpus5 : TIER_PRICING.claudeOpusLegacy
+      if (major === null || major >= 5) {
+        return TIER_PRICING.claudeOpus5
+      }
+      return major === 4 && minor >= 5 ? TIER_PRICING.claudeOpus45 : TIER_PRICING.claudeOpusLegacy
     }
     if (family === 'sonnet') {
-      return TIER_PRICING.claudeSonnet5
+      return major === null || major >= 5 ? TIER_PRICING.claudeSonnet5 : TIER_PRICING.claudeSonnet4
     }
     if (family === 'haiku') {
-      if (major !== null && major < 4) {
+      if (major === null || major >= 5) {
+        return TIER_PRICING.claudeHaiku5
+      }
+      if (major < 4) {
         return minor >= 5 ? TIER_PRICING.claudeHaiku35 : TIER_PRICING.claudeHaiku3
       }
-      return TIER_PRICING.claudeHaiku5
+      return TIER_PRICING.claudeHaiku45
     }
   }
 
@@ -149,9 +208,11 @@ function matchFamilyTierPricing(canonical) {
     return /(?:^|-)mini(?:-|$)/.test(canonical) ? TIER_PRICING.gptImageMini : TIER_PRICING.gptImage
   }
   if (/(?:^|-)realtime(?:-|$)/.test(canonical)) {
-    return /(?:^|-)mini(?:-|$)/.test(canonical)
-      ? TIER_PRICING.gptRealtimeMini
-      : TIER_PRICING.gptRealtime
+    const isRealtime2 = /realtime-2(?:\.\d+)?(?:-|$)/.test(canonical)
+    if (/(?:^|-)mini(?:-|$)/.test(canonical)) {
+      return isRealtime2 ? TIER_PRICING.gptRealtime2Mini : TIER_PRICING.gptRealtimeMini
+    }
+    return isRealtime2 ? TIER_PRICING.gptRealtime2 : TIER_PRICING.gptRealtime
   }
   if (/(?:^|-)transcribe(?:-|$)/.test(canonical) || /^whisper(?:-|$)/.test(canonical)) {
     return TIER_PRICING.gptTranscribe
@@ -163,7 +224,60 @@ function matchFamilyTierPricing(canonical) {
     return TIER_PRICING.gptAudio
   }
 
+  if (/^gpt-6(?:[.-]|$)/.test(canonical)) {
+    if (/(?:^|-)cyber(?:-|$)/.test(canonical)) {
+      return /^gpt-6\.(?:[2-9]|\d{2,})(?:-|$)/.test(canonical)
+        ? TIER_PRICING.gpt62Cyber
+        : TIER_PRICING.gpt6Cyber
+    }
+    if (/(?:^|-)rosalind(?:-|$)/.test(canonical)) {
+      return TIER_PRICING.gpt6AstraBase
+    }
+    if (/(?:^|-)astra(?:-|$)/.test(canonical)) {
+      return /^gpt-6\.(?:[2-9]|\d{2,})(?:-|$)/.test(canonical)
+        ? TIER_PRICING.gpt6Astra
+        : TIER_PRICING.gpt6AstraBase
+    }
+    if (/(?:^|-)luna(?:-|$)/.test(canonical)) {
+      return TIER_PRICING.gpt6Luna
+    }
+    if (/(?:^|-)terra(?:-|$)/.test(canonical)) {
+      return TIER_PRICING.gpt6Terra
+    }
+    return TIER_PRICING.gpt6Sol
+  }
+
   if (/^gpt-5(?:[.-]|$)/.test(canonical) || /^codex-mini(?:[.-]|$)/.test(canonical)) {
+    if (/^gpt-5\.6(?:-|$)/.test(canonical)) {
+      if (/(?:^|-)luna(?:-|$)/.test(canonical)) {
+        return TIER_PRICING.gpt56Luna
+      }
+      if (/(?:^|-)terra(?:-|$)/.test(canonical)) {
+        return TIER_PRICING.gpt56Terra
+      }
+      if (/(?:^|-)cyber(?:-|$)/.test(canonical)) {
+        return TIER_PRICING.gpt6Cyber
+      }
+      return TIER_PRICING.gpt56Sol
+    }
+    if (/^gpt-5\.5(?:-|$)/.test(canonical)) {
+      if (/(?:^|-)pro(?:-|$)/.test(canonical)) {
+        return TIER_PRICING.gpt54Pro
+      }
+      return TIER_PRICING.gpt56Sol
+    }
+    if (/^gpt-5\.4(?:-|$)/.test(canonical)) {
+      if (/(?:^|-)pro(?:-|$)/.test(canonical)) {
+        return TIER_PRICING.gpt54Pro
+      }
+      if (/(?:^|-)mini(?:-|$)/.test(canonical)) {
+        return TIER_PRICING.gpt54Mini
+      }
+      if (/(?:^|-)nano(?:-|$)/.test(canonical)) {
+        return TIER_PRICING.gpt54Nano
+      }
+      return TIER_PRICING.gpt54Base
+    }
     if (/(?:^|-)nano(?:-|$)/.test(canonical)) {
       return TIER_PRICING.gpt5Nano
     }
@@ -356,7 +470,12 @@ class CostCalculator {
     let usingDynamicPricing = false
 
     if (pricingData) {
-      const usePriority = serviceTier === 'priority' && pricingData.supports_service_tier
+      const usePriority =
+        serviceTier === 'priority' &&
+        (pricingData.supports_service_tier ||
+          Boolean(
+            pricingData.input_cost_per_token_priority || pricingData.output_cost_per_token_priority
+          ))
 
       const inputPrice =
         ((usePriority && pricingData.input_cost_per_token_priority) ||
@@ -365,6 +484,7 @@ class CostCalculator {
       const outputPrice =
         ((usePriority && pricingData.output_cost_per_token_priority) ||
           pricingData.output_cost_per_token ||
+          pricingData.output_cost_per_image_token ||
           0) * 1000000
       const cacheReadPrice =
         ((usePriority && pricingData.cache_read_input_token_cost_priority) ||

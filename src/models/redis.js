@@ -5827,7 +5827,7 @@ redisClient.saveAccountTestConfig = async function (accountId, platform, testCon
     await client.hset(key, {
       enabled: testConfig.enabled ? 'true' : 'false',
       cronExpression: testConfig.cronExpression || '0 8 * * *', // 默认每天早上8点
-      model: testConfig.model || 'claude-sonnet-4-5-20250929', // 默认模型
+      model: testConfig.model || 'claude-sonnet-5-6', // 默认模型
       updatedAt: new Date().toISOString()
     })
     // 设置过期时间（1年）
@@ -5860,7 +5860,7 @@ redisClient.getAccountTestConfig = async function (accountId, platform) {
     return {
       enabled: testConfig.enabled === 'true',
       cronExpression: cronExpression || '0 8 * * *',
-      model: testConfig.model || 'claude-sonnet-4-5-20250929',
+      model: testConfig.model || 'claude-sonnet-5-6',
       updatedAt: testConfig.updatedAt
     }
   } catch (error) {
@@ -5903,7 +5903,7 @@ redisClient.getEnabledTestAccounts = async function (platform) {
           accountIds.push({
             accountId,
             cronExpression: cronExpression || '0 8 * * *',
-            model: testConfig.model || 'claude-sonnet-4-5-20250929'
+            model: testConfig.model || 'claude-sonnet-5-6'
           })
         }
       }

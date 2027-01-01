@@ -38,19 +38,27 @@ const bundledPricingData = JSON.parse(fs.readFileSync(fallbackPricingPath, 'utf8
 
 describe('Late-2026 Models & Protocol Validators Suite', () => {
   describe('modelService catalog & indexed lookup', () => {
-    it('supports Claude 5.x/4.x and GPT-5.6/5.5/5.4/Codex models while rejecting pruned providers', () => {
+    it('supports Claude 5.x/4.x and GPT-6.x/5.x/Codex models while rejecting pruned providers', () => {
       const expectedByProvider = {
         anthropic: [
           'claude-opus-5-6',
           'claude-sonnet-5-6',
           'claude-fable-5-2',
+          'claude-mythos-5-2',
           'claude-opus-5-5',
           'claude-sonnet-5-5',
           'claude-haiku-5-5',
+          'claude-opus-4-8',
+          'claude-opus-4-7',
           'claude-opus-4-6',
           'claude-sonnet-4-6'
         ],
         openai: [
+          'gpt-6.3-astra',
+          'gpt-6.2-astra',
+          'gpt-6.2-sol',
+          'gpt-6.1-terra',
+          'gpt-6-luna',
           'gpt-5.6',
           'gpt-5.6-sol',
           'gpt-5.5',
@@ -333,9 +341,9 @@ describe('Late-2026 Models & Protocol Validators Suite', () => {
       const opus56 = pricingService.calculateCost(usage, 'claude-opus-5-6[1m]')
       expect(opus56.hasPricing).toBe(true)
       expect(opus56.isLongContextRequest).toBe(false)
-      // Base $5/$25 * 6x fast mode = $30/$150 per 1M tokens
-      expect(opus56.pricing.input).toBeCloseTo(0.00003, 12)
-      expect(opus56.pricing.output).toBeCloseTo(0.00015, 12)
+      // Base $4/$20 * 6x fast mode = $24/$120 per 1M tokens
+      expect(opus56.pricing.input).toBeCloseTo(0.000024, 12)
+      expect(opus56.pricing.output).toBeCloseTo(0.00012, 12)
 
       // Claude Sonnet 4.5 [1m] above 200K also uses flat official pricing ($3/$15 per 1M)
       const sonnet45 = pricingService.calculateCost(
@@ -347,22 +355,31 @@ describe('Late-2026 Models & Protocol Validators Suite', () => {
       expect(sonnet45.pricing.input).toBeCloseTo(0.000003, 12)
       expect(sonnet45.pricing.output).toBeCloseTo(0.000015, 12)
 
-      // OpenAI GPT-5.6 priority serviceTier applies 2x pricing ($3.5/$28 vs standard $1.75/$14 per 1M)
+      // OpenAI GPT-6.2 Sol priority serviceTier applies 2x pricing ($4/$20 vs standard $2/$10 per 1M)
+      const gpt6Priority = CostCalculator.calculateCost(
+        { input_tokens: 1000000, output_tokens: 1000000 },
+        'gpt-6.2-sol',
+        'priority'
+      )
+      expect(gpt6Priority.costs.input).toBeCloseTo(4, 6)
+      expect(gpt6Priority.costs.output).toBeCloseTo(20, 6)
+
+      // OpenAI GPT-5.6 priority serviceTier applies 2x pricing ($10/$60 vs standard $5/$30 per 1M)
       const gptPriority = CostCalculator.calculateCost(
         { input_tokens: 1000000, output_tokens: 1000000 },
         'gpt-5.6',
         'priority'
       )
-      expect(gptPriority.costs.input).toBeCloseTo(3.5, 6)
-      expect(gptPriority.costs.output).toBeCloseTo(28, 6)
+      expect(gptPriority.costs.input).toBeCloseTo(10, 6)
+      expect(gptPriority.costs.output).toBeCloseTo(60, 6)
     })
 
     it('memoizes resolved lookups in a Map and invalidates automatically on pricingData reload', () => {
       const spy = jest.spyOn(pricingService, '_buildExactLookupCandidates')
 
-      const first = pricingService.getModelPricing('claude-opus-5-6')
-      const second = pricingService.getModelPricing('claude-opus-5-6')
-      const third = pricingService.getModelPricing('claude-opus-5-6')
+      const first = pricingService.getModelPricing('claude-opus-5-6-20261221')
+      const second = pricingService.getModelPricing('claude-opus-5-6-20261221')
+      const third = pricingService.getModelPricing('claude-opus-5-6-20261221')
 
       expect(first).toBe(second)
       expect(second).toBe(third)
@@ -397,17 +414,33 @@ describe('Late-2026 Models & Protocol Validators Suite', () => {
         'claude-opus-5-6'
       )
       expect(opus.usingDynamicPricing).toBe(false)
-      expect(opus.pricing.input).toBe(5)
-      expect(opus.pricing.output).toBe(25)
+      expect(opus.pricing.input).toBe(4)
+      expect(opus.pricing.output).toBe(20)
       expect(opus.debug.pricingSource).toBe('static')
       expect(opus.debug.usedFallbackPricing).toBe(false)
+
+      const gpt6Luna = CostCalculator.calculateCost(
+        { input_tokens: 1000000, output_tokens: 1000000 },
+        'gpt-6-luna'
+      )
+      expect(gpt6Luna.pricing.input).toBe(0.1)
+      expect(gpt6Luna.pricing.output).toBe(0.5)
+      expect(gpt6Luna.debug.pricingSource).toBe('static')
+
+      const gpt6Astra = CostCalculator.calculateCost(
+        { input_tokens: 1000000, output_tokens: 1000000 },
+        'gpt-6.3-astra'
+      )
+      expect(gpt6Astra.pricing.input).toBe(8)
+      expect(gpt6Astra.pricing.output).toBe(40)
+      expect(gpt6Astra.debug.pricingSource).toBe('static')
 
       const gptPro = CostCalculator.calculateCost(
         { input_tokens: 1000000, output_tokens: 1000000 },
         'gpt-5.4-pro'
       )
-      expect(gptPro.pricing.input).toBe(21)
-      expect(gptPro.pricing.output).toBe(168)
+      expect(gptPro.pricing.input).toBe(30)
+      expect(gptPro.pricing.output).toBe(180)
 
       const unknown = CostCalculator.calculateCost(
         { input_tokens: 1000000, output_tokens: 1000000 },

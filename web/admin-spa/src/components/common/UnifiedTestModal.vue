@@ -314,8 +314,8 @@ const availableModels = computed(() => {
 const platformFallbackModels = {
   claude: 'claude-sonnet-5-6',
   'claude-console': 'claude-sonnet-5-6',
-  openai: 'gpt-5.6',
-  'openai-responses': 'gpt-5.6'
+  openai: 'gpt-6.2-sol',
+  'openai-responses': 'gpt-6.2-sol'
 }
 
 const defaultModel = computed(() => {
@@ -352,7 +352,7 @@ const apikeyServiceConfigs = {
   openai: {
     name: 'OpenAI (Codex)',
     endpoint: '/api-key/test-openai',
-    defaultModel: 'gpt-5.6',
+    defaultModel: 'gpt-6.2-sol',
     displayEndpoint: '/openai/responses'
   }
 }

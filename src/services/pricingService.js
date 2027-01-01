@@ -66,16 +66,44 @@ function flattenV8String(str) {
 // 当 LiteLLM model_pricing.json 尚未收录新一代模型时的内置家族级兜底单价（USD / token）
 const SYNTHETIC_FAMILY_PRICING = {
   claudeOpus5: {
-    input_cost_per_token: 0.000005,
-    output_cost_per_token: 0.000025,
-    cache_creation_input_token_cost: 0.00000625,
-    cache_creation_input_token_cost_above_1hr: 0.00001,
-    cache_read_input_token_cost: 0.0000005,
+    input_cost_per_token: 0.000004,
+    output_cost_per_token: 0.00002,
+    cache_creation_input_token_cost: 0.000005,
+    cache_creation_input_token_cost_above_1hr: 0.000008,
+    cache_read_input_token_cost: 0.0000002,
     litellm_provider: 'anthropic',
     mode: 'chat',
-    provider_specific_entry: { fast: 6 }
+    provider_specific_entry: { fast: 2 }
   },
   claudeFable5: {
+    input_cost_per_token: 0.000008,
+    output_cost_per_token: 0.00004,
+    cache_creation_input_token_cost: 0.00001,
+    cache_creation_input_token_cost_above_1hr: 0.000016,
+    cache_read_input_token_cost: 0.0000002,
+    litellm_provider: 'anthropic',
+    mode: 'chat',
+    provider_specific_entry: { fast: 2 }
+  },
+  claudeSonnet5: {
+    input_cost_per_token: 0.000002,
+    output_cost_per_token: 0.00001,
+    cache_creation_input_token_cost: 0.0000025,
+    cache_creation_input_token_cost_above_1hr: 0.000004,
+    cache_read_input_token_cost: 0.0000001,
+    litellm_provider: 'anthropic',
+    mode: 'chat'
+  },
+  claudeHaiku5: {
+    input_cost_per_token: 0.0000001,
+    output_cost_per_token: 0.0000005,
+    cache_creation_input_token_cost: 0.000000125,
+    cache_creation_input_token_cost_above_1hr: 0.0000002,
+    cache_read_input_token_cost: 0.00000001,
+    litellm_provider: 'anthropic',
+    mode: 'chat'
+  },
+  claudeOpus45: {
     input_cost_per_token: 0.000005,
     output_cost_per_token: 0.000025,
     cache_creation_input_token_cost: 0.00000625,
@@ -85,7 +113,7 @@ const SYNTHETIC_FAMILY_PRICING = {
     mode: 'chat',
     provider_specific_entry: { fast: 6 }
   },
-  claudeSonnet5: {
+  claudeSonnet4: {
     input_cost_per_token: 0.000003,
     output_cost_per_token: 0.000015,
     cache_creation_input_token_cost: 0.00000375,
@@ -94,7 +122,7 @@ const SYNTHETIC_FAMILY_PRICING = {
     litellm_provider: 'anthropic',
     mode: 'chat'
   },
-  claudeHaiku5: {
+  claudeHaiku45: {
     input_cost_per_token: 0.000001,
     output_cost_per_token: 0.000005,
     cache_creation_input_token_cost: 0.00000125,
@@ -128,6 +156,153 @@ const SYNTHETIC_FAMILY_PRICING = {
     cache_creation_input_token_cost_above_1hr: 0.0000005,
     cache_read_input_token_cost: 0.00000003,
     litellm_provider: 'anthropic',
+    mode: 'chat'
+  },
+  gpt6Astra: {
+    input_cost_per_token: 0.000008,
+    output_cost_per_token: 0.00004,
+    cache_creation_input_token_cost: 0.00001,
+    cache_read_input_token_cost: 0.0000004,
+    input_cost_per_token_priority: 0.000016,
+    output_cost_per_token_priority: 0.00008,
+    cache_read_input_token_cost_priority: 0.0000008,
+    supports_service_tier: true,
+    litellm_provider: 'openai',
+    mode: 'chat'
+  },
+  gpt6AstraBase: {
+    input_cost_per_token: 0.00001,
+    output_cost_per_token: 0.00005,
+    cache_creation_input_token_cost: 0.0000125,
+    cache_read_input_token_cost: 0.000001,
+    input_cost_per_token_priority: 0.00002,
+    output_cost_per_token_priority: 0.0001,
+    cache_read_input_token_cost_priority: 0.000002,
+    supports_service_tier: true,
+    litellm_provider: 'openai',
+    mode: 'chat'
+  },
+  gpt6Sol: {
+    input_cost_per_token: 0.000002,
+    output_cost_per_token: 0.00001,
+    cache_creation_input_token_cost: 0.0000025,
+    cache_read_input_token_cost: 0.0000001,
+    input_cost_per_token_priority: 0.000004,
+    output_cost_per_token_priority: 0.00002,
+    cache_read_input_token_cost_priority: 0.0000002,
+    supports_service_tier: true,
+    litellm_provider: 'openai',
+    mode: 'chat'
+  },
+  gpt6Terra: {
+    input_cost_per_token: 0.000001,
+    output_cost_per_token: 0.000005,
+    cache_creation_input_token_cost: 0.00000125,
+    cache_read_input_token_cost: 0.00000005,
+    input_cost_per_token_priority: 0.000002,
+    output_cost_per_token_priority: 0.00001,
+    cache_read_input_token_cost_priority: 0.0000001,
+    supports_service_tier: true,
+    litellm_provider: 'openai',
+    mode: 'chat'
+  },
+  gpt6Luna: {
+    input_cost_per_token: 0.0000001,
+    output_cost_per_token: 0.0000005,
+    cache_creation_input_token_cost: 0.000000125,
+    cache_read_input_token_cost: 0.00000001,
+    input_cost_per_token_priority: 0.0000002,
+    output_cost_per_token_priority: 0.000001,
+    cache_read_input_token_cost_priority: 0.00000002,
+    supports_service_tier: true,
+    litellm_provider: 'openai',
+    mode: 'chat'
+  },
+  gpt6Cyber: {
+    input_cost_per_token: 0.00002,
+    output_cost_per_token: 0.0001,
+    cache_creation_input_token_cost: 0.000025,
+    cache_read_input_token_cost: 0.000002,
+    litellm_provider: 'openai',
+    mode: 'chat'
+  },
+  gpt62Cyber: {
+    input_cost_per_token: 0.00004,
+    output_cost_per_token: 0.0002,
+    cache_creation_input_token_cost: 0.00005,
+    cache_read_input_token_cost: 0.000002,
+    litellm_provider: 'openai',
+    mode: 'responses'
+  },
+  gpt56Sol: {
+    input_cost_per_token: 0.000005,
+    output_cost_per_token: 0.00003,
+    cache_creation_input_token_cost: 0.00000625,
+    cache_read_input_token_cost: 0.0000005,
+    input_cost_per_token_priority: 0.00001,
+    output_cost_per_token_priority: 0.00006,
+    cache_read_input_token_cost_priority: 0.000001,
+    supports_service_tier: true,
+    litellm_provider: 'openai',
+    mode: 'chat'
+  },
+  gpt56Terra: {
+    input_cost_per_token: 0.000002,
+    output_cost_per_token: 0.000012,
+    cache_creation_input_token_cost: 0.0000025,
+    cache_read_input_token_cost: 0.0000002,
+    input_cost_per_token_priority: 0.000004,
+    output_cost_per_token_priority: 0.000024,
+    cache_read_input_token_cost_priority: 0.0000004,
+    supports_service_tier: true,
+    litellm_provider: 'openai',
+    mode: 'chat'
+  },
+  gpt56Luna: {
+    input_cost_per_token: 0.0000002,
+    output_cost_per_token: 0.0000012,
+    cache_creation_input_token_cost: 0.00000025,
+    cache_read_input_token_cost: 0.00000002,
+    input_cost_per_token_priority: 0.0000004,
+    output_cost_per_token_priority: 0.0000024,
+    cache_read_input_token_cost_priority: 0.00000004,
+    supports_service_tier: true,
+    litellm_provider: 'openai',
+    mode: 'chat'
+  },
+  gpt54Base: {
+    input_cost_per_token: 0.0000025,
+    output_cost_per_token: 0.000015,
+    cache_read_input_token_cost: 0.00000025,
+    input_cost_per_token_priority: 0.000005,
+    output_cost_per_token_priority: 0.00003,
+    cache_read_input_token_cost_priority: 0.0000005,
+    supports_service_tier: true,
+    litellm_provider: 'openai',
+    mode: 'chat'
+  },
+  gpt54Pro: {
+    input_cost_per_token: 0.00003,
+    output_cost_per_token: 0.00018,
+    cache_read_input_token_cost: 0.000003,
+    litellm_provider: 'openai',
+    mode: 'responses'
+  },
+  gpt54Mini: {
+    input_cost_per_token: 0.00000075,
+    output_cost_per_token: 0.0000045,
+    cache_read_input_token_cost: 0.000000075,
+    input_cost_per_token_priority: 0.0000015,
+    output_cost_per_token_priority: 0.000009,
+    supports_service_tier: true,
+    litellm_provider: 'openai',
+    mode: 'chat'
+  },
+  gpt54Nano: {
+    input_cost_per_token: 0.0000002,
+    output_cost_per_token: 0.00000125,
+    cache_read_input_token_cost: 0.00000002,
+    litellm_provider: 'openai',
     mode: 'chat'
   },
   gpt5Modern: {
@@ -175,7 +350,7 @@ const SYNTHETIC_FAMILY_PRICING = {
   },
   gptImage: {
     input_cost_per_token: 0.000005,
-    output_cost_per_token: 0.00004,
+    output_cost_per_token: 0.00003,
     cache_read_input_token_cost: 0.00000125,
     litellm_provider: 'openai',
     mode: 'image_generation'
@@ -186,6 +361,24 @@ const SYNTHETIC_FAMILY_PRICING = {
     cache_read_input_token_cost: 0.0000002,
     litellm_provider: 'openai',
     mode: 'image_generation'
+  },
+  gptRealtime2: {
+    input_cost_per_token: 0.000004,
+    output_cost_per_token: 0.000024,
+    cache_read_input_token_cost: 0.0000004,
+    input_cost_per_audio_token: 0.000032,
+    output_cost_per_audio_token: 0.000064,
+    litellm_provider: 'openai',
+    mode: 'realtime'
+  },
+  gptRealtime2Mini: {
+    input_cost_per_token: 0.0000006,
+    output_cost_per_token: 0.0000024,
+    cache_read_input_token_cost: 0.00000006,
+    input_cost_per_audio_token: 0.00001,
+    output_cost_per_audio_token: 0.00002,
+    litellm_provider: 'openai',
+    mode: 'realtime'
   },
   gptRealtime: {
     input_cost_per_token: 0.000032,
@@ -816,25 +1009,31 @@ class PricingService {
       return null
     }
 
-    // 1. Claude 家族（opus / sonnet / haiku / fable）
+    // 1. Claude 家族（opus / sonnet / haiku / fable / mythos）
     if (isClaudeFamilyModel(canonical)) {
       const parsed = parseClaudeModelVersion(canonical)
       const family = parsed?.family
       const major = parsed?.major ?? null
       const minor = parsed?.minor ?? 0
 
-      if (family === 'fable') {
+      if (family === 'fable' || family === 'mythos') {
         return this._pickReferenceOrSynthetic(
-          ['claude-fable-5-2', 'claude-opus-4-6', 'claude-opus-4-5'],
+          ['claude-fable-5-2', 'claude-mythos-5-2'],
           SYNTHETIC_FAMILY_PRICING.claudeFable5
         )
       }
       if (family === 'opus') {
-        const isModernOpus = major === null || major > 4 || (major === 4 && minor >= 5)
-        return isModernOpus
+        if (major === null || major >= 5) {
+          return this._pickReferenceOrSynthetic(
+            ['claude-opus-5-6', 'claude-opus-5-5', 'claude-opus-5'],
+            SYNTHETIC_FAMILY_PRICING.claudeOpus5
+          )
+        }
+        const isOpus45Plus = major === 4 && minor >= 5
+        return isOpus45Plus
           ? this._pickReferenceOrSynthetic(
-              ['claude-opus-4-6', 'claude-opus-4-5', 'claude-opus-4-5-20251101'],
-              SYNTHETIC_FAMILY_PRICING.claudeOpus5
+              ['claude-opus-4-8', 'claude-opus-4-7', 'claude-opus-4-6', 'claude-opus-4-5'],
+              SYNTHETIC_FAMILY_PRICING.claudeOpus45
             )
           : this._pickReferenceOrSynthetic(
               ['claude-opus-4-1', 'claude-opus-4-1-20250805', 'claude-3-opus-20240229'],
@@ -842,13 +1041,25 @@ class PricingService {
             )
       }
       if (family === 'sonnet') {
+        if (major === null || major >= 5) {
+          return this._pickReferenceOrSynthetic(
+            ['claude-sonnet-5-6', 'claude-sonnet-5-5', 'claude-sonnet-5'],
+            SYNTHETIC_FAMILY_PRICING.claudeSonnet5
+          )
+        }
         return this._pickReferenceOrSynthetic(
           ['claude-sonnet-4-6', 'claude-sonnet-4-5', 'claude-sonnet-4-5-20250929'],
-          SYNTHETIC_FAMILY_PRICING.claudeSonnet5
+          SYNTHETIC_FAMILY_PRICING.claudeSonnet4
         )
       }
       if (family === 'haiku') {
-        if (major !== null && major < 4) {
+        if (major === null || major >= 5) {
+          return this._pickReferenceOrSynthetic(
+            ['claude-haiku-5-5'],
+            SYNTHETIC_FAMILY_PRICING.claudeHaiku5
+          )
+        }
+        if (major < 4) {
           return minor >= 5
             ? this._pickReferenceOrSynthetic(
                 ['claude-3-5-haiku-20241022'],
@@ -861,7 +1072,7 @@ class PricingService {
         }
         return this._pickReferenceOrSynthetic(
           ['claude-haiku-4-5', 'claude-haiku-4-5-20251001'],
-          SYNTHETIC_FAMILY_PRICING.claudeHaiku5
+          SYNTHETIC_FAMILY_PRICING.claudeHaiku45
         )
       }
     }
@@ -875,21 +1086,32 @@ class PricingService {
         )
       }
       return this._pickReferenceOrSynthetic(
-        ['gpt-image-1.5', 'gpt-image-1'],
+        ['gpt-image-2.6-flare', 'gpt-image-2', 'gpt-image-1.5', 'gpt-image-1'],
         SYNTHETIC_FAMILY_PRICING.gptImage
       )
     }
     if (/(?:^|-)realtime(?:-|$)/.test(canonical)) {
+      const isRealtime2 = /realtime-2(?:\.\d+)?(?:-|$)/.test(canonical)
       if (/(?:^|-)mini(?:-|$)/.test(canonical)) {
-        return this._pickReferenceOrSynthetic(
-          ['gpt-realtime-mini', 'gpt-4o-mini-realtime-preview'],
-          SYNTHETIC_FAMILY_PRICING.gptRealtimeMini
-        )
+        return isRealtime2
+          ? this._pickReferenceOrSynthetic(
+              ['gpt-realtime-2.1-mini'],
+              SYNTHETIC_FAMILY_PRICING.gptRealtime2Mini
+            )
+          : this._pickReferenceOrSynthetic(
+              ['gpt-realtime-mini', 'gpt-4o-mini-realtime-preview'],
+              SYNTHETIC_FAMILY_PRICING.gptRealtimeMini
+            )
       }
-      return this._pickReferenceOrSynthetic(
-        ['gpt-realtime', 'gpt-4o-realtime-preview'],
-        SYNTHETIC_FAMILY_PRICING.gptRealtime
-      )
+      return isRealtime2
+        ? this._pickReferenceOrSynthetic(
+            ['gpt-realtime-2.1', 'gpt-realtime-2'],
+            SYNTHETIC_FAMILY_PRICING.gptRealtime2
+          )
+        : this._pickReferenceOrSynthetic(
+            ['gpt-realtime', 'gpt-4o-realtime-preview'],
+            SYNTHETIC_FAMILY_PRICING.gptRealtime
+          )
     }
     if (/(?:^|-)transcribe(?:-|$)/.test(canonical) || /^whisper(?:-|$)/.test(canonical)) {
       return this._pickReferenceOrSynthetic(
@@ -905,13 +1127,100 @@ class PricingService {
     }
     if (/(?:^|-)audio(?:-|$)/.test(canonical)) {
       return this._pickReferenceOrSynthetic(
-        ['gpt-audio', 'gpt-4o-audio-preview'],
+        ['gpt-audio-1.5', 'gpt-audio', 'gpt-4o-audio-preview'],
         SYNTHETIC_FAMILY_PRICING.gptAudio
       )
     }
 
-    // 3. OpenAI GPT-5.x & Codex Mini 系列
+    // 3. OpenAI GPT-6.x 系列（Astra / Sol / Terra / Luna / Cyber / Rosalind）
+    if (/^gpt-6(?:[.-]|$)/.test(canonical)) {
+      if (/(?:^|-)cyber(?:-|$)/.test(canonical)) {
+        return /^gpt-6\.(?:[2-9]|\d{2,})(?:-|$)/.test(canonical)
+          ? this._pickReferenceOrSynthetic(['gpt-6.2-cyber'], SYNTHETIC_FAMILY_PRICING.gpt62Cyber)
+          : this._pickReferenceOrSynthetic(['gpt-6-cyber'], SYNTHETIC_FAMILY_PRICING.gpt6Cyber)
+      }
+      if (/(?:^|-)rosalind(?:-|$)/.test(canonical)) {
+        return this._pickReferenceOrSynthetic(
+          ['gpt-6-rosalind', 'gpt-6-astra'],
+          SYNTHETIC_FAMILY_PRICING.gpt6AstraBase
+        )
+      }
+      if (/(?:^|-)astra(?:-|$)/.test(canonical)) {
+        return /^gpt-6\.(?:[2-9]|\d{2,})(?:-|$)/.test(canonical)
+          ? this._pickReferenceOrSynthetic(
+              ['gpt-6.3-astra', 'gpt-6.2-astra'],
+              SYNTHETIC_FAMILY_PRICING.gpt6Astra
+            )
+          : this._pickReferenceOrSynthetic(['gpt-6-astra'], SYNTHETIC_FAMILY_PRICING.gpt6AstraBase)
+      }
+      if (/(?:^|-)luna(?:-|$)/.test(canonical)) {
+        return this._pickReferenceOrSynthetic(['gpt-6-luna'], SYNTHETIC_FAMILY_PRICING.gpt6Luna)
+      }
+      if (/(?:^|-)terra(?:-|$)/.test(canonical)) {
+        return this._pickReferenceOrSynthetic(['gpt-6.1-terra'], SYNTHETIC_FAMILY_PRICING.gpt6Terra)
+      }
+      return this._pickReferenceOrSynthetic(
+        ['gpt-6.2-sol', 'gpt-6.1-sol', 'gpt-6-sol'],
+        SYNTHETIC_FAMILY_PRICING.gpt6Sol
+      )
+    }
+
+    // 4. OpenAI GPT-5.x & Codex Mini 系列
     if (/^gpt-5(?:[.-]|$)/.test(canonical) || /^codex-mini(?:[.-]|$)/.test(canonical)) {
+      if (/^gpt-5\.6(?:-|$)/.test(canonical)) {
+        if (/(?:^|-)luna(?:-|$)/.test(canonical)) {
+          return this._pickReferenceOrSynthetic(
+            ['gpt-5.6-luna'],
+            SYNTHETIC_FAMILY_PRICING.gpt56Luna
+          )
+        }
+        if (/(?:^|-)terra(?:-|$)/.test(canonical)) {
+          return this._pickReferenceOrSynthetic(
+            ['gpt-5.6-terra'],
+            SYNTHETIC_FAMILY_PRICING.gpt56Terra
+          )
+        }
+        if (/(?:^|-)cyber(?:-|$)/.test(canonical)) {
+          return this._pickReferenceOrSynthetic(
+            ['gpt-5.6-cyber', 'gpt-6-cyber'],
+            SYNTHETIC_FAMILY_PRICING.gpt6Cyber
+          )
+        }
+        return this._pickReferenceOrSynthetic(
+          ['gpt-5.6-sol', 'gpt-5.6'],
+          SYNTHETIC_FAMILY_PRICING.gpt56Sol
+        )
+      }
+      if (/^gpt-5\.5(?:-|$)/.test(canonical)) {
+        if (/(?:^|-)pro(?:-|$)/.test(canonical)) {
+          return this._pickReferenceOrSynthetic(
+            ['gpt-5.5-pro', 'gpt-5.4-pro'],
+            SYNTHETIC_FAMILY_PRICING.gpt54Pro
+          )
+        }
+        return this._pickReferenceOrSynthetic(
+          ['gpt-5.5', 'gpt-5.6'],
+          SYNTHETIC_FAMILY_PRICING.gpt56Sol
+        )
+      }
+      if (/^gpt-5\.4(?:-|$)/.test(canonical)) {
+        if (/(?:^|-)pro(?:-|$)/.test(canonical)) {
+          return this._pickReferenceOrSynthetic(['gpt-5.4-pro'], SYNTHETIC_FAMILY_PRICING.gpt54Pro)
+        }
+        if (/(?:^|-)mini(?:-|$)/.test(canonical)) {
+          return this._pickReferenceOrSynthetic(
+            ['gpt-5.4-mini'],
+            SYNTHETIC_FAMILY_PRICING.gpt54Mini
+          )
+        }
+        if (/(?:^|-)nano(?:-|$)/.test(canonical)) {
+          return this._pickReferenceOrSynthetic(
+            ['gpt-5.4-nano'],
+            SYNTHETIC_FAMILY_PRICING.gpt54Nano
+          )
+        }
+        return this._pickReferenceOrSynthetic(['gpt-5.4'], SYNTHETIC_FAMILY_PRICING.gpt54Base)
+      }
       if (/(?:^|-)nano(?:-|$)/.test(canonical)) {
         return this._pickReferenceOrSynthetic(
           ['gpt-5-nano', 'gpt-5-nano-2025-08-07'],

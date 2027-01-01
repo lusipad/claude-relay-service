@@ -7,7 +7,7 @@ const {
   DEFAULT_ANTHROPIC_VERSION
 } = require('../services/claudeCodeHeadersService')
 
-const DEFAULT_CLAUDE_TEST_MODEL = 'claude-sonnet-4-6'
+const DEFAULT_CLAUDE_TEST_MODEL = 'claude-sonnet-5-6'
 
 // Persistent keep-alive agents for direct (non-proxy) axios upstream calls,
 // eliminating per-request TCP + TLS handshakes when ProxyHelper returns null.
@@ -253,7 +253,7 @@ async function sendStreamTestRequest(options) {
 /**
  * Build a minimal native OpenAI Responses connectivity test payload.
  */
-function createOpenAITestPayload(model = 'gpt-5', options = {}) {
+function createOpenAITestPayload(model = 'gpt-6-luna', options = {}) {
   const { prompt = 'hi', maxTokens = 100, stream = true } = options
   return {
     model,

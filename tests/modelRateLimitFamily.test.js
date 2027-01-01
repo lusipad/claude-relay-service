@@ -23,6 +23,6 @@ describe('getRateLimitModelFamily', () => {
   })
 
   it('exposes the family list used for per-model rate-limit buckets', () => {
-    expect(RATE_LIMITED_MODEL_FAMILIES).toEqual(['opus', 'sonnet', 'haiku', 'fable'])
+    expect(RATE_LIMITED_MODEL_FAMILIES).toEqual(['opus', 'sonnet', 'haiku', 'fable', 'mythos'])
   })
 })

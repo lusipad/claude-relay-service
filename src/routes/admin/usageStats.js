@@ -245,8 +245,8 @@ router.get('/accounts/:accountId/usage-history', authenticateAdmin, async (req, 
     const fallbackModelMap = {
       claude: 'claude-sonnet-5-6',
       'claude-console': 'claude-sonnet-5-6',
-      openai: 'gpt-5.6',
-      'openai-responses': 'gpt-5.6'
+      openai: 'gpt-6.2-sol',
+      'openai-responses': 'gpt-6.2-sol'
     }
 
     // 获取账户信息以获取创建时间
@@ -1284,7 +1284,7 @@ router.get('/account-usage-trend', authenticateAdmin, async (req, res) => {
 
     const fallbackModelByGroup = {
       claude: 'claude-sonnet-5-6',
-      openai: 'gpt-5.6'
+      openai: 'gpt-6.2-sol'
     }
     const fallbackModel = fallbackModelByGroup[group] || 'unknown'
 

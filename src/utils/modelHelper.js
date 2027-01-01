@@ -10,9 +10,9 @@
 const SUPPORTED_VENDOR_PREFIXES = ['ccr']
 
 /**
- * Claude 模型家族关键词（含 2026 年新增的 Fable 家族）。
+ * Claude 模型家族关键词（含 2026 年新增的 Fable / Mythos 家族）。
  */
-const CLAUDE_FAMILY_KEYWORDS = ['opus', 'sonnet', 'haiku', 'fable']
+const CLAUDE_FAMILY_KEYWORDS = ['opus', 'sonnet', 'haiku', 'fable', 'mythos']
 
 /**
  * Parse vendor-prefixed model string
@@ -241,9 +241,10 @@ function isClaudeFamilyModel(modelName) {
 
 // 新命名：claude-{family}-{major}[-{minor}][-date|-v1:0|-thinking|[1m]|@date]
 // minor 限定 1~2 位且后面不能紧跟数字，避免把 8 位日期误识别为 minor。
-const CLAUDE_NEW_FORMAT_RE = /(opus|sonnet|haiku|fable)[-. ]?(\d+)(?:[-.](\d{1,2})(?!\d))?/
+const CLAUDE_NEW_FORMAT_RE = /(opus|sonnet|haiku|fable|mythos)[-. ]?(\d+)(?:[-.](\d{1,2})(?!\d))?/
 // 旧命名：claude-{major}[-{minor}]-{family}，例如 claude-3-5-haiku-20241022
-const CLAUDE_OLD_FORMAT_RE = /claude[- ](\d+)(?:[-.](\d{1,2})(?!\d))?[- ](opus|sonnet|haiku|fable)/
+const CLAUDE_OLD_FORMAT_RE =
+  /claude[- ](\d+)(?:[-.](\d{1,2})(?!\d))?[- ](opus|sonnet|haiku|fable|mythos)/
 
 /**
  * 解析 Claude 模型名中的家族与版本号（会先去除 vendor 前缀）。
@@ -327,7 +328,7 @@ function getModelProvider(modelName) {
  * 只代表该模型不可用，不代表整个账号耗尽配额。因此必须记入该家族专属的限流桶，
  * 而不能改写为账号级限流（那会把账号上的其它模型一并停掉）。
  */
-const RATE_LIMITED_MODEL_FAMILIES = ['opus', 'sonnet', 'haiku', 'fable']
+const RATE_LIMITED_MODEL_FAMILIES = ['opus', 'sonnet', 'haiku', 'fable', 'mythos']
 
 /**
  * 解析模型名所属的限流家族（会先去除 vendor 前缀）。
